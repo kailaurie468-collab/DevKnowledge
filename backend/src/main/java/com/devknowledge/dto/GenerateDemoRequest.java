@@ -2,6 +2,7 @@ package com.devknowledge.dto;
 
 import lombok.Data;
 
+import java.util.Locale;
 import java.util.UUID;
 
 /**
@@ -25,6 +26,25 @@ public class GenerateDemoRequest {
     /** 关联知识库 ID（可选，传入后 ReActAgent 会使用知识库搜索工具） */
     private UUID kbId;
 
-    /** RAG 预检索数量（默认 3） */
+    /** RAG / Wiki 预检索数量（默认 5） */
     private Integer topK;
+
+    /** 知识检索来源：none | rag | wiki（缺省时按原有 kbId 是否非空兼容推断） */
+    private String retrievalSource;
+
+    /** 挂载的 Skill ID（可选，验权后将该 Skill 方法论步骤注入 System Prompt） */
+    private UUID skillId;
+
+    /**
+     * 解析有效的检索来源模式，保持对未传 retrievalSource 旧请求的向后兼容。
+     */
+    public String resolveRetrievalSource() {
+        if (retrievalSource != null && !retrievalSource.isBlank()) {
+            String normalized = retrievalSource.trim().toLowerCase(Locale.ROOT);
+            if ("none".equals(normalized) || "rag".equals(normalized) || "wiki".equals(normalized)) {
+                return normalized;
+            }
+        }
+        return kbId != null ? "rag" : "none";
+    }
 }

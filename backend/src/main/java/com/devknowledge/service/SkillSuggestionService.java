@@ -4,12 +4,13 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.devknowledge.mapper.SkillSuggestionMapper;
 import com.devknowledge.mapper.UserActivityMapper;
 import com.devknowledge.model.Skill;
-import com.devknowledge.model.SkillSuggestion;
 import com.devknowledge.model.SkillStep;
+import com.devknowledge.model.SkillSuggestion;
 import com.devknowledge.model.UserActivity;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -21,7 +22,7 @@ import java.util.stream.Collectors;
 
 /**
  * Skill 推荐服务
- * Phase 1: 规则引擎推荐 + 推荐 CRUD
+ * 规则引擎推荐 + 推荐 CRUD（按模板名/标题全状态去重，避免重复生成相同 pending 推荐）
  */
 @Service
 @RequiredArgsConstructor
@@ -61,16 +62,29 @@ public class SkillSuggestionService {
     // ==================== 推荐 CRUD ====================
 
     /**
-     * 获取用户的推荐列表（pending 状态）
+     * 获取用户的推荐列表（pending 状态，并按规范化名称兜底去重避免历史重复卡片）
      */
     public Mono<List<SkillSuggestion>> getSuggestions(UUID userId) {
-        return Mono.fromCallable(() ->
-            suggestionMapper.selectList(
+        return Mono.fromCallable(() -> {
+            List<SkillSuggestion> rows = suggestionMapper.selectList(
                 new LambdaQueryWrapper<SkillSuggestion>()
                     .eq(SkillSuggestion::getUserId, userId)
                     .eq(SkillSuggestion::getStatus, "pending")
-                    .orderByDesc(SkillSuggestion::getCreatedAt))
-        ).subscribeOn(Schedulers.boundedElastic());
+                    .orderByDesc(SkillSuggestion::getCreatedAt));
+            if (rows == null || rows.isEmpty()) {
+                return List.<SkillSuggestion>of();
+            }
+            Set<String> seenNames = new HashSet<>();
+            List<SkillSuggestion> deduplicated = new ArrayList<>(rows.size());
+            for (SkillSuggestion item : rows) {
+                if (item == null) continue;
+                String key = normalizeTitle(item.getName());
+                if (key.isEmpty() || seenNames.add(key)) {
+                    deduplicated.add(item);
+                }
+            }
+            return deduplicated;
+        }).subscribeOn(Schedulers.boundedElastic());
     }
 
     /**
@@ -79,8 +93,8 @@ public class SkillSuggestionService {
     public Mono<SkillSuggestion> updateSuggestion(UUID id, UUID userId, SkillSuggestion partial) {
         return Mono.fromCallable(() -> {
             SkillSuggestion existing = suggestionMapper.selectById(id);
-            if (existing == null) throw new RuntimeException("推荐不存在");
-            if (!existing.getUserId().equals(userId)) throw new RuntimeException("无权修改此推荐");
+            if (existing == null) throw new NoSuchElementException("推荐不存在");
+            if (!existing.getUserId().equals(userId)) throw new AccessDeniedException("无权修改此推荐");
 
             if (partial.getName() != null) existing.setName(partial.getName());
             if (partial.getDescription() != null) existing.setDescription(partial.getDescription());
@@ -94,25 +108,22 @@ public class SkillSuggestionService {
     }
 
     /**
-     * 采纳推荐 → 转为正式 Skill + 删除推荐
+     * 采纳推荐 -> 转为正式 Skill + 更新推荐状态（数据库更新在 boundedElastic 执行）
      */
     public Mono<Skill> acceptSuggestion(UUID id, UUID userId) {
         return Mono.fromCallable(() -> {
             SkillSuggestion suggestion = suggestionMapper.selectById(id);
-            if (suggestion == null) throw new RuntimeException("推荐不存在");
-            if (!suggestion.getUserId().equals(userId)) throw new RuntimeException("无权操作此推荐");
-
+            if (suggestion == null) throw new NoSuchElementException("推荐不存在");
+            if (!suggestion.getUserId().equals(userId)) throw new AccessDeniedException("无权操作此推荐");
             return suggestion;
         }).subscribeOn(Schedulers.boundedElastic())
         .flatMap(suggestion -> {
-            // 构建 Skill 对象
             Skill skill = new Skill();
             skill.setName(suggestion.getName());
             skill.setDescription(suggestion.getDescription());
             skill.setTriggerDescription(suggestion.getTriggerDescription());
             skill.setCategory(suggestion.getCategory());
 
-            // 构建步骤列表
             List<SkillStep> steps = new ArrayList<>();
             if (suggestion.getSuggestedSteps() != null) {
                 for (int i = 0; i < suggestion.getSuggestedSteps().size(); i++) {
@@ -132,14 +143,13 @@ public class SkillSuggestionService {
             }
 
             return skillService.createSkill(userId, skill, steps)
-                .flatMap(createdSkill -> {
-                    // 标记推荐为已采纳
+                .flatMap(createdSkill -> Mono.fromCallable(() -> {
                     suggestion.setStatus("accepted");
                     suggestion.setUpdatedAt(Instant.now());
                     suggestionMapper.updateById(suggestion);
                     log.info("推荐已采纳: suggestionId={}, skillId={}", id, createdSkill.getId());
-                    return Mono.just(createdSkill);
-                });
+                    return createdSkill;
+                }).subscribeOn(Schedulers.boundedElastic()));
         });
     }
 
@@ -149,8 +159,8 @@ public class SkillSuggestionService {
     public Mono<Void> dismissSuggestion(UUID id, UUID userId) {
         return Mono.fromRunnable(() -> {
             SkillSuggestion suggestion = suggestionMapper.selectById(id);
-            if (suggestion == null) throw new RuntimeException("推荐不存在");
-            if (!suggestion.getUserId().equals(userId)) throw new RuntimeException("无权操作此推荐");
+            if (suggestion == null) throw new NoSuchElementException("推荐不存在");
+            if (!suggestion.getUserId().equals(userId)) throw new AccessDeniedException("无权操作此推荐");
 
             suggestion.setStatus("dismissed");
             suggestion.setUpdatedAt(Instant.now());
@@ -162,76 +172,70 @@ public class SkillSuggestionService {
     // ==================== 规则引擎 ====================
 
     /**
-     * 基于规则引擎生成推荐
-     * 1. 分析用户近 30 天行为数据
-     * 2. 频率分析 + 模式识别 + 模板匹配
-     * 3. 去重（排除已 dismissed 的推荐）
-     * 4. 保存新推荐
+     * 基于规则引擎生成推荐（对已有 pending / accepted / dismissed 全部历史同名推荐去重）
      */
+    @SuppressWarnings("unchecked")
     public Mono<List<SkillSuggestion>> generateSuggestions(UUID userId) {
         return Mono.fromCallable(() -> {
             Instant thirtyDaysAgo = Instant.now().minus(30, ChronoUnit.DAYS);
 
-            // 1. 获取用户近 30 天行为数据
             List<UserActivity> activities = activityMapper.selectList(
                 new LambdaQueryWrapper<UserActivity>()
                     .eq(UserActivity::getUserId, userId)
                     .ge(UserActivity::getCreatedAt, thirtyDaysAgo));
 
-            if (activities.isEmpty()) {
+            if (activities == null || activities.isEmpty()) {
                 log.info("用户无行为数据，无法生成推荐: userId={}", userId);
                 return new ArrayList<SkillSuggestion>();
             }
 
-            // 2. 频率分析
             Map<String, Integer> frameworkFreq = new HashMap<>();
             Map<String, Integer> keywordFreq = new HashMap<>();
             for (UserActivity a : activities) {
                 if (a.getFramework() != null && !a.getFramework().isBlank()) {
-                    frameworkFreq.merge(a.getFramework().toLowerCase(), 1, Integer::sum);
+                    frameworkFreq.merge(a.getFramework().toLowerCase(Locale.ROOT), 1, Integer::sum);
                 }
                 if (a.getKeywords() != null) {
                     for (String kw : a.getKeywords()) {
-                        keywordFreq.merge(kw.toLowerCase(), 1, Integer::sum);
+                        if (kw != null && !kw.isBlank()) {
+                            keywordFreq.merge(kw.toLowerCase(Locale.ROOT), 1, Integer::sum);
+                        }
                     }
                 }
             }
 
-            // 3. 模式识别：同一操作类型重复 3+ 次
-            Map<String, Long> typeCount = activities.stream()
-                .collect(Collectors.groupingBy(UserActivity::getType, Collectors.counting()));
-
-            // 4. 获取已 dismissed 的推荐名称，用于去重
-            Set<String> dismissedNames = suggestionMapper.selectList(
+            // 获取该用户全部已有推荐名称（含 pending / accepted / dismissed），彻底杜绝重复生成相同 pending 记录
+            List<SkillSuggestion> existingRecords = suggestionMapper.selectList(
                 new LambdaQueryWrapper<SkillSuggestion>()
-                    .eq(SkillSuggestion::getUserId, userId)
-                    .eq(SkillSuggestion::getStatus, "dismissed"))
+                    .eq(SkillSuggestion::getUserId, userId));
+            Set<String> existingNames = (existingRecords == null ? List.<SkillSuggestion>of() : existingRecords)
                 .stream()
-                .map(SkillSuggestion::getName)
-                .collect(Collectors.toSet());
+                .filter(Objects::nonNull)
+                .map(s -> normalizeTitle(s.getName()))
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toCollection(HashSet::new));
 
-            // 5. 模板匹配
             List<SkillSuggestion> newSuggestions = new ArrayList<>();
             for (Map<String, Object> template : TEMPLATES) {
                 String templateName = (String) template.get("name");
-                // 跳过已 dismissed 的模板
-                if (dismissedNames.contains(templateName)) continue;
+                String normalizedName = normalizeTitle(templateName);
+                if (normalizedName.isEmpty() || existingNames.contains(normalizedName)) {
+                    continue;
+                }
 
-                String tplFramework = ((String) template.get("framework")).toLowerCase();
+                String tplFramework = ((String) template.get("framework")).toLowerCase(Locale.ROOT);
                 List<String> tplKeywords = (List<String>) template.get("keywords");
 
-                // 检查框架匹配
                 boolean frameworkMatch = !tplFramework.isBlank()
                         && frameworkFreq.getOrDefault(tplFramework, 0) >= 2;
 
-                // 检查关键词匹配（至少命中 2 个）
                 long keywordHits = tplKeywords.stream()
                         .filter(kw -> keywordFreq.getOrDefault(kw, 0) >= 1)
                         .count();
                 boolean keywordMatch = keywordHits >= 2;
 
                 if (frameworkMatch || keywordMatch) {
-                    // 构建推荐
+                    existingNames.add(normalizedName);
                     SkillSuggestion suggestion = new SkillSuggestion();
                     suggestion.setId(UUID.randomUUID());
                     suggestion.setUserId(userId);
@@ -251,7 +255,6 @@ public class SkillSuggestionService {
                 }
             }
 
-            // 6. 保存新推荐
             for (SkillSuggestion s : newSuggestions) {
                 suggestionMapper.insert(s);
             }
@@ -259,5 +262,9 @@ public class SkillSuggestionService {
             log.info("规则引擎生成推荐: userId={}, count={}", userId, newSuggestions.size());
             return newSuggestions;
         }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private static String normalizeTitle(String name) {
+        return name == null ? "" : name.trim().toLowerCase(Locale.ROOT);
     }
 }

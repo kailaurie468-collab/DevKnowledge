@@ -34,6 +34,11 @@ public class AiChunk {
         this.reasoningContent = reasoningContent;
     }
 
+    /** 创建思考过程块 */
+    public static AiChunk thought(String content) {
+        return new AiChunk(AiChunkType.THOUGHT, content, null, null, content);
+    }
+
     /** 创建文本块 */
     public static AiChunk text(String content) {
         return new AiChunk(AiChunkType.TEXT, content, null, null, null);
@@ -47,6 +52,16 @@ public class AiChunk {
     /** 创建工具调用块（思考模式下带 reasoning_content） */
     public static AiChunk toolCall(String functionName, String arguments, String reasoningContent) {
         return new AiChunk(AiChunkType.TOOL_CALL, null, functionName, arguments, reasoningContent);
+    }
+
+    /** 创建工具执行结果块 */
+    public static AiChunk toolResult(String functionName, String content) {
+        return new AiChunk(AiChunkType.TOOL_RESULT, content, functionName, null, null);
+    }
+
+    /** 创建引用来源列表块（JSON 数组字符串） */
+    public static AiChunk sources(String sourcesJson) {
+        return new AiChunk(AiChunkType.SOURCES, sourcesJson, null, null, null);
     }
 
     /** 创建完成标记块 */

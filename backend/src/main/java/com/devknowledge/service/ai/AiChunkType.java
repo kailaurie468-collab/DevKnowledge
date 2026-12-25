@@ -18,6 +18,9 @@ public enum AiChunkType {
     /** 工具返回结果（注入到对话上下文中） */
     TOOL_RESULT,
 
+    /** RAG / Wiki 检索命中的引用来源列表（JSON 数组） */
+    SOURCES,
+
     /** 生成完成 */
     DONE,
 

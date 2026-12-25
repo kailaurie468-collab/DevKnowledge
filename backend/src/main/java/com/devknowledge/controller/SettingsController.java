@@ -4,21 +4,27 @@ import com.devknowledge.dto.AiConfigRequest;
 import com.devknowledge.dto.AiConfigResponse;
 import com.devknowledge.dto.ProviderInfo;
 import com.devknowledge.dto.RagMetricResponse;
-import com.devknowledge.security.JwtTokenProvider;
 import com.devknowledge.service.AiConfigService;
 import com.devknowledge.service.DemoService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.List;
 import java.util.UUID;
 
 /**
  * 设置相关接口
- * 包含 AI 配置的查询、更新、测试，以及服务商列表
+ * 统一从 ReactiveSecurityContextHolder 提取已认证 userId（未认证返回 401）；
+ * /api/providers 保持公开访问。
  */
 @RestController
 @RequestMapping("/api")
@@ -27,7 +33,6 @@ public class SettingsController {
 
     private final AiConfigService aiConfigService;
     private final DemoService demoService;
-    private final JwtTokenProvider jwtTokenProvider;
 
     // ==================== AI 配置 ====================
 
@@ -35,36 +40,30 @@ public class SettingsController {
      * 获取当前激活的 AI 配置（API Key 脱敏返回）
      */
     @GetMapping("/user/ai-config")
-    public Mono<ResponseEntity<AiConfigResponse>> getActiveAiConfig(
-            @RequestHeader("Authorization") String authHeader) {
-        UUID userId = extractUserId(authHeader);
-        return aiConfigService.getActiveConfig(userId)
-                .map(config -> config != null
-                        ? ResponseEntity.ok(config)
-                        : ResponseEntity.ok().build());
+    public Mono<ResponseEntity<AiConfigResponse>> getActiveAiConfig() {
+        return resolveCurrentUserId()
+                .flatMap(userId -> aiConfigService.getActiveConfig(userId)
+                        .map(ResponseEntity::ok)
+                        .defaultIfEmpty(ResponseEntity.ok().build()));
     }
 
     /**
      * 获取用户所有 AI 配置列表
      */
     @GetMapping("/user/ai-configs")
-    public Mono<ResponseEntity<List<AiConfigResponse>>> getAllConfigs(
-            @RequestHeader("Authorization") String authHeader) {
-        UUID userId = extractUserId(authHeader);
-        return aiConfigService.getAllConfigs(userId)
+    public Mono<ResponseEntity<List<AiConfigResponse>>> getAllConfigs() {
+        return resolveCurrentUserId()
+                .flatMap(aiConfigService::getAllConfigs)
                 .map(ResponseEntity::ok);
     }
 
     /**
      * 创建或更新 AI 配置
-     * 保存后自动设为激活状态
      */
     @PutMapping("/user/ai-config")
-    public Mono<ResponseEntity<AiConfigResponse>> updateAiConfig(
-            @RequestHeader("Authorization") String authHeader,
-            @Valid @RequestBody AiConfigRequest req) {
-        UUID userId = extractUserId(authHeader);
-        return aiConfigService.updateConfig(userId, req)
+    public Mono<ResponseEntity<AiConfigResponse>> updateAiConfig(@Valid @RequestBody AiConfigRequest req) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> aiConfigService.updateConfig(userId, req))
                 .map(ResponseEntity::ok);
     }
 
@@ -72,11 +71,9 @@ public class SettingsController {
      * 切换激活配置
      */
     @PostMapping("/user/ai-configs/{id}/activate")
-    public Mono<ResponseEntity<Void>> switchConfig(
-            @RequestHeader("Authorization") String authHeader,
-            @PathVariable UUID id) {
-        UUID userId = extractUserId(authHeader);
-        return aiConfigService.switchConfig(userId, id)
+    public Mono<ResponseEntity<Void>> switchConfig(@PathVariable UUID id) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> aiConfigService.switchConfig(userId, id))
                 .then(Mono.just(ResponseEntity.ok().<Void>build()));
     }
 
@@ -84,11 +81,9 @@ public class SettingsController {
      * 删除指定配置
      */
     @DeleteMapping("/user/ai-configs/{id}")
-    public Mono<ResponseEntity<Void>> deleteConfig(
-            @RequestHeader("Authorization") String authHeader,
-            @PathVariable UUID id) {
-        UUID userId = extractUserId(authHeader);
-        return aiConfigService.deleteConfig(userId, id)
+    public Mono<ResponseEntity<Void>> deleteConfig(@PathVariable UUID id) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> aiConfigService.deleteConfig(userId, id))
                 .then(Mono.just(ResponseEntity.noContent().<Void>build()));
     }
 
@@ -96,10 +91,9 @@ public class SettingsController {
      * 测试当前激活配置的连通性
      */
     @PostMapping("/user/ai-config/test")
-    public Mono<ResponseEntity<AiConfigResponse.TestResult>> testAiConfig(
-            @RequestHeader("Authorization") String authHeader) {
-        UUID userId = extractUserId(authHeader);
-        return aiConfigService.testConfig(userId)
+    public Mono<ResponseEntity<AiConfigResponse.TestResult>> testAiConfig() {
+        return resolveCurrentUserId()
+                .flatMap(aiConfigService::testConfig)
                 .map(ResponseEntity::ok);
     }
 
@@ -109,11 +103,10 @@ public class SettingsController {
      * 获取近 7 天 Token 消耗统计
      */
     @GetMapping("/user/token-usage")
-    public Mono<ResponseEntity<List<AiConfigResponse.TokenUsage>>> getTokenUsage(
-            @RequestHeader("Authorization") String authHeader) {
-        UUID userId = extractUserId(authHeader);
-        return Mono.fromCallable(() -> demoService.getTokenUsage(userId))
-                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+    public Mono<ResponseEntity<List<AiConfigResponse.TokenUsage>>> getTokenUsage() {
+        return resolveCurrentUserId()
+                .flatMap(userId -> Mono.fromCallable(() -> demoService.getTokenUsage(userId))
+                        .subscribeOn(Schedulers.boundedElastic()))
                 .map(ResponseEntity::ok);
     }
 
@@ -123,23 +116,15 @@ public class SettingsController {
      * 获取近 7 天 RAG 检索指标
      */
     @GetMapping("/user/rag-metrics")
-    public Mono<ResponseEntity<List<RagMetricResponse>>> getRagMetrics(
-            @RequestHeader("Authorization") String authHeader) {
-        UUID userId = extractUserId(authHeader);
-        return Mono.fromCallable(() -> demoService.getRagMetrics(userId))
-                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+    public Mono<ResponseEntity<List<RagMetricResponse>>> getRagMetrics() {
+        return resolveCurrentUserId()
+                .flatMap(userId -> Mono.fromCallable(() -> demoService.getRagMetrics(userId))
+                        .subscribeOn(Schedulers.boundedElastic()))
                 .map(ResponseEntity::ok);
     }
 
-    // ==================== 服务商列表 ====================
+    // ==================== 服务商列表（公开） ====================
 
-    /**
-     * 获取支持的 AI 服务商列表
-     * 包含各服务商的默认 Base URL 和支持的模型
-     * 无需登录即可访问
-     *
-     * @return 服务商信息列表
-     */
     @GetMapping("/providers")
     public Mono<ResponseEntity<List<ProviderInfo>>> getProviders() {
         return Mono.just(ResponseEntity.ok(aiConfigService.getProviders()));
@@ -147,11 +132,26 @@ public class SettingsController {
 
     // ==================== 工具方法 ====================
 
-    /**
-     * 从 Authorization 头解析用户 ID
-     */
-    private UUID extractUserId(String authHeader) {
-        String token = authHeader.replace("Bearer ", "");
-        return jwtTokenProvider.getUserId(token);
+    private Mono<UUID> resolveCurrentUserId() {
+        return ReactiveSecurityContextHolder.getContext()
+                .map(SecurityContext::getAuthentication)
+                .filter(auth -> auth != null && auth.isAuthenticated() && auth.getPrincipal() != null)
+                .mapNotNull(this::extractUuidPrincipal)
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED, "未登录或登录已过期")));
+    }
+
+    private UUID extractUuidPrincipal(Authentication authentication) {
+        Object principal = authentication.getPrincipal();
+        if (principal instanceof UUID uuid) {
+            return uuid;
+        }
+        if (principal instanceof String text) {
+            try {
+                return UUID.fromString(text);
+            } catch (IllegalArgumentException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 }

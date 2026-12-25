@@ -1,20 +1,21 @@
 package com.devknowledge.service.ai;
 
 import com.devknowledge.dto.KbChunkSearchResult;
-import com.devknowledge.model.KnowledgeBase;
 import com.devknowledge.service.KbService;
 import com.devknowledge.service.KnowledgeService;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import reactor.core.publisher.Mono;
 
 import java.util.*;
 
 /**
  * Demo 生成工具提供者
- * 将工具定义（AiFunction）和执行逻辑（ToolHandler）封装在一起，
- * 按需组装工具列表，避免 DemoService 中堆砌静态字段。
+ * 将工具定义（AiFunction）和响应式执行逻辑（ToolHandler）封装在一起，
+ * 全程非阻塞返回 Mono，严禁在 Reactor / Netty 线程调用 block()。
  */
 @Component
 public class DemoToolProvider {
@@ -80,8 +81,7 @@ public class DemoToolProvider {
     // ==================== 工具组装 ====================
 
     /**
-     * 构建基础工具列表（始终包含）
-     * 已移除 search_links 和 get_framework_info，Demo 生成不需要这些工具
+     * 构建基础工具列表（默认不开启外部公共链接工具）
      */
     public List<AiFunction> getBaseTools() {
         return List.of();
@@ -102,90 +102,112 @@ public class DemoToolProvider {
     }
 
     /**
-     * 构建知识库工具处理器
+     * 构建知识库响应式工具处理器
      */
     public ToolHandler getKbHandler(UUID userId, UUID kbId) {
         return buildSearchKbHandler(userId, kbId);
     }
 
-    // ==================== Handler 实现 ====================
+    // ==================== Handler 实现（纯响应式，无 block） ====================
 
     private ToolHandler buildSearchLinksHandler() {
-        return args -> {
-            try {
-                String query = extractJsonString(args, "query");
-                log.info("工具 search_links 执行，queryLength={}", query != null ? query.length() : 0);
-                var results = knowledgeService.searchLinks(query).block();
-                if (results == null || results.isEmpty()) return "未找到相关文档";
-
-                StringBuilder sb = new StringBuilder();
-                for (var r : results) {
-                    sb.append("- ").append(r.getLink().getTitle())
-                            .append(": ").append(r.getLink().getUrl());
-                    if (r.getLink().getDescription() != null) {
-                        sb.append(" (").append(r.getLink().getDescription()).append(")");
-                    }
-                    sb.append("\n");
-                }
-                return sb.toString();
-            } catch (Exception e) {
-                return "搜索失败: " + e.getMessage();
+        return argumentsJson -> Mono.defer(() -> {
+            String query = extractJsonString(argumentsJson, "query");
+            if (query.isBlank()) {
+                return Mono.just("未找到相关文档");
             }
-        };
+            log.info("工具 search_links 执行，queryLength={}", query.length());
+            return knowledgeService.searchLinks(query)
+                    .map(results -> {
+                        if (results == null || results.isEmpty()) {
+                            return "未找到相关文档";
+                        }
+                        StringBuilder sb = new StringBuilder();
+                        for (var r : results) {
+                            sb.append("- ").append(r.getLink().getTitle())
+                                    .append(": ").append(r.getLink().getUrl());
+                            if (r.getLink().getDescription() != null) {
+                                sb.append(" (").append(r.getLink().getDescription()).append(")");
+                            }
+                            sb.append("\n");
+                        }
+                        return sb.toString();
+                    })
+                    .defaultIfEmpty("未找到相关文档");
+        }).onErrorResume(e -> Mono.just("搜索失败: " + e.getMessage()));
     }
 
     private ToolHandler buildGetFrameworkInfoHandler() {
-        return args -> {
-            try {
-                String slug = extractJsonString(args, "slug");
-                log.info("工具 get_framework_info 执行，slug={}", slug);
-                var results = knowledgeService.searchLinks(slug).block();
-                if (results == null || results.isEmpty()) return "未找到框架: " + slug;
-
-                StringBuilder sb = new StringBuilder();
-                for (var r : results) {
-                    sb.append("- ").append(r.getLink().getTitle())
-                            .append(": ").append(r.getLink().getUrl());
-                    if (r.getLink().getDescription() != null) {
-                        sb.append(" (").append(r.getLink().getDescription()).append(")");
-                    }
-                    sb.append("\n");
-                }
-                return sb.toString();
-            } catch (Exception e) {
-                return "获取框架信息失败: " + e.getMessage();
+        return argumentsJson -> Mono.defer(() -> {
+            String slug = extractJsonString(argumentsJson, "slug");
+            if (slug.isBlank()) {
+                return Mono.just("未找到框架");
             }
-        };
+            log.info("工具 get_framework_info 执行，slug={}", slug);
+            return knowledgeService.searchLinks(slug)
+                    .map(results -> {
+                        if (results == null || results.isEmpty()) {
+                            return "未找到框架: " + slug;
+                        }
+                        StringBuilder sb = new StringBuilder();
+                        for (var r : results) {
+                            sb.append("- ").append(r.getLink().getTitle())
+                                    .append(": ").append(r.getLink().getUrl());
+                            if (r.getLink().getDescription() != null) {
+                                sb.append(" (").append(r.getLink().getDescription()).append(")");
+                            }
+                            sb.append("\n");
+                        }
+                        return sb.toString();
+                    })
+                    .defaultIfEmpty("未找到框架: " + slug);
+        }).onErrorResume(e -> Mono.just("获取框架信息失败: " + e.getMessage()));
     }
+
     private ToolHandler buildSearchKbHandler(UUID userId, UUID kbId) {
-        return args -> {
-            try {
-                String query = extractJsonString(args, "query");
-                log.info("工具 search_kb 执行，kbId={}, queryLength={}", kbId, query != null ? query.length() : 0);
-
-                var results = kbService.searchKbVector(userId, kbId, query, 5).block();
-                if (results == null || results.isEmpty()) return "知识库中未找到相关内容";
-
-                StringBuilder sb = new StringBuilder();
-                for (var chunk : results) {
-                    sb.append("【").append(chunk.getFilename() != null ? chunk.getFilename() : "文档").append("】");
-                    sb.append(" 相关度: ").append(String.format("%.0f%%", chunk.getScore() * 100)).append("\n");
-                    sb.append(chunk.getContent()).append("\n\n");
-                }
-                return sb.toString();
-            } catch (Exception e) {
-                return "知识库搜索失败: " + e.getMessage();
+        return argumentsJson -> Mono.defer(() -> {
+            String query = extractJsonString(argumentsJson, "query");
+            if (query.isBlank()) {
+                return Mono.just("知识库中未找到相关内容");
             }
-        };
+            log.info("工具 search_kb 执行，kbId={}, queryLength={}", kbId, query.length());
+
+            return kbService.searchKbVector(userId, kbId, query, 5)
+                    .map(results -> {
+                        if (results == null || results.isEmpty()) {
+                            return "知识库中未找到相关内容";
+                        }
+                        StringBuilder sb = new StringBuilder();
+                        for (KbChunkSearchResult chunk : results) {
+                            sb.append("【")
+                                    .append(chunk.getFilename() != null ? chunk.getFilename() : "文档")
+                                    .append("】");
+                            double score = Double.isFinite(chunk.getScore()) ? chunk.getScore() : 0.0;
+                            sb.append(" 相关度: ")
+                                    .append(String.format("%.0f%%", score * 100))
+                                    .append("\n");
+                            sb.append(chunk.getContent() != null ? chunk.getContent() : "")
+                                    .append("\n\n");
+                        }
+                        return sb.toString();
+                    })
+                    .defaultIfEmpty("知识库中未找到相关内容");
+        }).onErrorResume(e -> {
+            log.warn("工具 search_kb 执行失败: {}", e.getMessage());
+            return Mono.just("知识库搜索失败: " + e.getMessage());
+        });
     }
 
     // ==================== 工具方法 ====================
 
     private String extractJsonString(String json, String field) {
+        if (json == null || json.isBlank()) {
+            return "";
+        }
         try {
-            return objectMapper.readTree(json).has(field)
-                    ? objectMapper.readTree(json).get(field).asText()
-                    : "";
+            JsonNode root = objectMapper.readTree(json);
+            JsonNode valueNode = root != null ? root.get(field) : null;
+            return (valueNode != null && !valueNode.isNull()) ? valueNode.asText("") : "";
         } catch (Exception e) {
             return "";
         }
