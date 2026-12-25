@@ -10,7 +10,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 @Data
-@TableName("wiki_index")
+@TableName(value = "wiki_index", autoResultMap = true)
 public class WikiIndex {
 
     @TableId(type = IdType.INPUT)
@@ -29,8 +29,8 @@ public class WikiIndex {
 
     private String summary;
 
-    @TableField(typeHandler = StringArrayTypeHandler.class)
-    private String[] docIds;
+    @TableField(typeHandler = UuidArrayTypeHandler.class)
+    private UUID[] docIds;
 
     private Instant updatedAt;
 }

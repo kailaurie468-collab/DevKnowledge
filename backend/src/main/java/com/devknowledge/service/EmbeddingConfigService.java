@@ -6,9 +6,9 @@ import com.devknowledge.dto.EmbeddingConfigRequest;
 import com.devknowledge.dto.EmbeddingConfigResponse;
 import com.devknowledge.mapper.UserEmbeddingConfigMapper;
 import com.devknowledge.model.UserEmbeddingConfig;
-import com.devknowledge.security.AesUtil;
+import com.devknowledge.security.EncryptionService;
 import lombok.RequiredArgsConstructor;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -24,9 +24,7 @@ public class EmbeddingConfigService {
     private final UserEmbeddingConfigMapper configMapper;
     private final EmbeddingService embeddingService;
     private final EmbeddingUsageService usageService;
-
-    @Value("${jwt.secret}")
-    private String aesSecret;
+    private final EncryptionService encryptionService;
 
     public UserEmbeddingConfig getActiveConfig(UUID userId) {
         return configMapper.selectOne(
@@ -54,14 +52,13 @@ public class EmbeddingConfigService {
 
     public Mono<EmbeddingConfigResponse> updateConfig(UUID userId, EmbeddingConfigRequest req) {
         return Mono.fromCallable(() -> {
-            AesUtil aes = new AesUtil(aesSecret);
             Instant now = Instant.now();
             UserEmbeddingConfig target = null;
 
             if (req.getConfigId() != null) {
                 target = configMapper.selectById(req.getConfigId());
-                if (target != null && !target.getUserId().equals(userId)) {
-                    throw new RuntimeException("无权修改此配置");
+                if (target != null && !userId.equals(target.getUserId())) {
+                    throw new AccessDeniedException("无权修改此配置");
                 }
             }
 
@@ -71,19 +68,19 @@ public class EmbeddingConfigService {
                 target.setModelName(req.getModelName());
                 target.setUpdatedAt(now);
                 if (req.getApiKey() != null && !req.getApiKey().isBlank()) {
-                    target.setApiKey(aes.encrypt(req.getApiKey()));
+                    target.setApiKey(encryptionService.encrypt(req.getApiKey()));
                 }
                 configMapper.updateById(target);
             } else {
                 if (req.getApiKey() == null || req.getApiKey().isBlank()) {
-                    throw new RuntimeException("新建配置必须提供 API Key");
+                    throw new IllegalArgumentException("新建配置必须提供 API Key");
                 }
                 deactivateAll(userId);
                 target = new UserEmbeddingConfig();
                 target.setId(UUID.randomUUID());
                 target.setUserId(userId);
                 target.setName(req.getName() != null ? req.getName() : "OpenAI Embedding");
-                target.setApiKey(aes.encrypt(req.getApiKey()));
+                target.setApiKey(encryptionService.encrypt(req.getApiKey()));
                 target.setBaseUrl(req.getBaseUrl() != null ? req.getBaseUrl() : "https://api.openai.com/v1");
                 target.setModelName(req.getModelName() != null ? req.getModelName() : "text-embedding-3-small");
                 target.setIsActive(true);
@@ -100,8 +97,8 @@ public class EmbeddingConfigService {
     public Mono<Void> switchConfig(UUID userId, UUID configId) {
         return Mono.fromRunnable(() -> {
             UserEmbeddingConfig config = configMapper.selectById(configId);
-            if (config == null || !config.getUserId().equals(userId)) {
-                throw new RuntimeException("配置不存在");
+            if (config == null || !userId.equals(config.getUserId())) {
+                throw new AccessDeniedException("配置不存在或无权操作");
             }
             activateConfig(userId, configId);
         }).subscribeOn(Schedulers.boundedElastic()).then();
@@ -110,14 +107,14 @@ public class EmbeddingConfigService {
     public Mono<Void> deleteConfig(UUID userId, UUID configId) {
         return Mono.fromRunnable(() -> {
             UserEmbeddingConfig config = configMapper.selectById(configId);
-            if (config == null || !config.getUserId().equals(userId)) {
-                throw new RuntimeException("配置不存在");
+            if (config == null || !userId.equals(config.getUserId())) {
+                throw new AccessDeniedException("配置不存在或无权操作");
             }
             long count = configMapper.selectCount(
                     new LambdaQueryWrapper<UserEmbeddingConfig>()
                             .eq(UserEmbeddingConfig::getUserId, userId));
             if (count <= 1) {
-                throw new RuntimeException("至少保留一个 Embedding 配置");
+                throw new IllegalArgumentException("至少保留一个 Embedding 配置");
             }
             boolean wasActive = Boolean.TRUE.equals(config.getIsActive());
             configMapper.deleteById(configId);
@@ -135,10 +132,9 @@ public class EmbeddingConfigService {
         return Mono.fromCallable(() -> {
             UserEmbeddingConfig config = getActiveConfig(userId);
             if (config == null) {
-                throw new RuntimeException("请先配置 Embedding AI");
+                throw new IllegalArgumentException("请先配置 Embedding AI");
             }
-            AesUtil aes = new AesUtil(aesSecret);
-            String apiKey = aes.decrypt(config.getApiKey());
+            String apiKey = encryptionService.decrypt(config.getApiKey());
             boolean ok = embeddingService.testConnection(config.getBaseUrl(), apiKey, config.getModelName());
             return ok ? new EmbeddingConfigResponse.TestResult(true, "连接成功！")
                     : new EmbeddingConfigResponse.TestResult(false, "连接失败，请检查 API Key、Base URL、Model Name");
@@ -170,7 +166,6 @@ public class EmbeddingConfigService {
     }
 
     private EmbeddingConfigResponse toResponse(UserEmbeddingConfig config) {
-        AesUtil aes = new AesUtil(aesSecret);
         EmbeddingConfigResponse resp = new EmbeddingConfigResponse();
         resp.setId(config.getId());
         resp.setName(config.getName());
@@ -178,8 +173,8 @@ public class EmbeddingConfigService {
         resp.setModelName(config.getModelName());
         resp.setIsActive(Boolean.TRUE.equals(config.getIsActive()));
         try {
-            String plainKey = aes.decrypt(config.getApiKey());
-            resp.setApiKeyMasked(AesUtil.mask(plainKey));
+            String plainKey = encryptionService.decrypt(config.getApiKey());
+            resp.setApiKeyMasked(encryptionService.mask(plainKey));
         } catch (Exception e) {
             resp.setApiKeyMasked("****");
         }

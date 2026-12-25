@@ -1,13 +1,18 @@
 package com.devknowledge.service;
 
+import com.devknowledge.security.OutboundUrlValidator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
+import org.springframework.web.reactive.function.client.ExchangeStrategies;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 
+import java.time.Duration;
 import java.util.*;
 
 /**
@@ -18,7 +23,25 @@ import java.util.*;
 public class RerankerService {
 
     private static final Logger log = LoggerFactory.getLogger(RerankerService.class);
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
+    private static final ExchangeStrategies EXCHANGE_STRATEGIES = ExchangeStrategies.builder()
+            .codecs(c -> c.defaultCodecs().maxInMemorySize(2 * 1024 * 1024))
+            .build();
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final OutboundUrlValidator outboundUrlValidator;
+
+    @Autowired
+    public RerankerService(OutboundUrlValidator outboundUrlValidator) {
+        this.outboundUrlValidator = Objects.requireNonNull(outboundUrlValidator, "outboundUrlValidator 不能为空");
+    }
+
+    /**
+     * 仅限同包单元测试直接实例化使用（默认仅放行 localhost mock server，仍拦截内网与元数据网段）。
+     * Spring 容器运行时会通过 @Autowired 构造器注入全局 OutboundUrlValidator。
+     */
+    RerankerService() {
+        this(new OutboundUrlValidator("localhost"));
+    }
 
     /**
      * 调用 Reranker API 对候选集进行精排
@@ -37,10 +60,14 @@ public class RerankerService {
             return List.of();
         }
 
+        // 出站请求前强制执行 SSRF 校验（IllegalArgumentException 直接上抛映射 HTTP 400）
+        outboundUrlValidator.validate(baseUrl);
+
         WebClient client = WebClient.builder()
                 .baseUrl(baseUrl)
                 .defaultHeader("Authorization", "Bearer " + apiKey)
                 .defaultHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                .exchangeStrategies(EXCHANGE_STRATEGIES)
                 .build();
 
         Map<String, Object> body = new LinkedHashMap<>();
@@ -57,13 +84,21 @@ public class RerankerService {
                     .bodyValue(body)
                     .retrieve()
                     .bodyToMono(String.class)
+                    .timeout(REQUEST_TIMEOUT)
                     .block();
 
             JsonNode root = objectMapper.readTree(responseStr);
-            JsonNode results = root.get("results");
+            JsonNode results = root != null ? root.get("results") : null;
+            if (results == null || !results.isArray()) {
+                log.warn("Reranker 响应缺少有效 results 数组");
+                return List.of();
+            }
 
             List<RerankResult> rerankResults = new ArrayList<>();
             for (JsonNode item : results) {
+                if (!item.has("index") || !item.has("relevance_score")) {
+                    continue;
+                }
                 int index = item.get("index").asInt();
                 double score = item.get("relevance_score").asDouble();
                 rerankResults.add(new RerankResult(index, score));
@@ -72,13 +107,20 @@ public class RerankerService {
             log.info("Reranker 完成: {} 条结果", rerankResults.size());
             return rerankResults;
 
-        } catch (Exception e) {
-            String msg = e.getMessage();
-            log.error("Reranker 调用失败: {}", msg);
-            if (msg != null && msg.contains("401")) {
+        } catch (WebClientResponseException e) {
+            int status = e.getStatusCode().value();
+            log.error("Reranker API 响应异常: status={}", status);
+            if (status == 401) {
                 throw new RuntimeException("Reranker API Key 无效");
             }
-            throw new RuntimeException("Reranker 调用失败: " + msg);
+            throw new RuntimeException("Reranker 调用失败 [" + status + "]");
+        } catch (Exception e) {
+            String sanitized = SensitiveDataSanitizer.sanitize(e.getMessage());
+            log.error("Reranker 调用失败: {}", sanitized);
+            if (sanitized.contains("401")) {
+                throw new RuntimeException("Reranker API Key 无效");
+            }
+            throw new RuntimeException("Reranker 调用失败: " + sanitized);
         }
     }
 

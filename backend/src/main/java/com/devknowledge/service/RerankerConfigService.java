@@ -5,9 +5,9 @@ import com.devknowledge.dto.RerankerConfigRequest;
 import com.devknowledge.dto.RerankerConfigResponse;
 import com.devknowledge.mapper.UserRerankerConfigMapper;
 import com.devknowledge.model.UserRerankerConfig;
-import com.devknowledge.security.AesUtil;
+import com.devknowledge.security.EncryptionService;
 import lombok.RequiredArgsConstructor;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -26,9 +26,7 @@ public class RerankerConfigService {
 
     private final UserRerankerConfigMapper configMapper;
     private final RerankerService rerankerService;
-
-    @Value("${jwt.secret}")
-    private String aesSecret;
+    private final EncryptionService encryptionService;
 
     /** 获取用户当前激活的 Reranker 配置（阻塞调用，供检索流程内部使用） */
     public UserRerankerConfig getActiveConfig(UUID userId) {
@@ -57,14 +55,13 @@ public class RerankerConfigService {
 
     public Mono<RerankerConfigResponse> updateConfig(UUID userId, RerankerConfigRequest req) {
         return Mono.fromCallable(() -> {
-            AesUtil aes = new AesUtil(aesSecret);
             Instant now = Instant.now();
             UserRerankerConfig target = null;
 
             if (req.getConfigId() != null) {
                 target = configMapper.selectById(req.getConfigId());
-                if (target != null && !target.getUserId().equals(userId)) {
-                    throw new RuntimeException("无权修改此配置");
+                if (target != null && !userId.equals(target.getUserId())) {
+                    throw new AccessDeniedException("无权修改此配置");
                 }
             }
 
@@ -75,20 +72,20 @@ public class RerankerConfigService {
                 if (req.getModel() != null) target.setModel(req.getModel());
                 target.setUpdatedAt(now);
                 if (req.getApiKey() != null && !req.getApiKey().isBlank()) {
-                    target.setApiKey(aes.encrypt(req.getApiKey()));
+                    target.setApiKey(encryptionService.encrypt(req.getApiKey()));
                 }
                 configMapper.updateById(target);
             } else {
                 // 新建配置
                 if (req.getApiKey() == null || req.getApiKey().isBlank()) {
-                    throw new RuntimeException("新建配置必须提供 API Key");
+                    throw new IllegalArgumentException("新建配置必须提供 API Key");
                 }
                 deactivateAll(userId);
                 target = new UserRerankerConfig();
                 target.setId(UUID.randomUUID());
                 target.setUserId(userId);
                 target.setName(req.getName() != null ? req.getName() : "Qwen3 Reranker");
-                target.setApiKey(aes.encrypt(req.getApiKey()));
+                target.setApiKey(encryptionService.encrypt(req.getApiKey()));
                 target.setBaseUrl(req.getBaseUrl() != null ? req.getBaseUrl() : "https://api.siliconflow.cn/v1");
                 target.setModel(req.getModel() != null ? req.getModel() : "Qwen/Qwen3-Reranker-0.6B");
                 target.setIsActive(true);
@@ -105,8 +102,8 @@ public class RerankerConfigService {
     public Mono<Void> switchConfig(UUID userId, UUID configId) {
         return Mono.fromRunnable(() -> {
             UserRerankerConfig config = configMapper.selectById(configId);
-            if (config == null || !config.getUserId().equals(userId)) {
-                throw new RuntimeException("配置不存在");
+            if (config == null || !userId.equals(config.getUserId())) {
+                throw new AccessDeniedException("配置不存在或无权操作");
             }
             activateConfig(userId, configId);
         }).subscribeOn(Schedulers.boundedElastic()).then();
@@ -115,14 +112,14 @@ public class RerankerConfigService {
     public Mono<Void> deleteConfig(UUID userId, UUID configId) {
         return Mono.fromRunnable(() -> {
             UserRerankerConfig config = configMapper.selectById(configId);
-            if (config == null || !config.getUserId().equals(userId)) {
-                throw new RuntimeException("配置不存在");
+            if (config == null || !userId.equals(config.getUserId())) {
+                throw new AccessDeniedException("配置不存在或无权操作");
             }
             long count = configMapper.selectCount(
                     new LambdaQueryWrapper<UserRerankerConfig>()
                             .eq(UserRerankerConfig::getUserId, userId));
             if (count <= 1) {
-                throw new RuntimeException("至少保留一个 Reranker 配置");
+                throw new IllegalArgumentException("至少保留一个 Reranker 配置");
             }
             boolean wasActive = Boolean.TRUE.equals(config.getIsActive());
             configMapper.deleteById(configId);
@@ -141,10 +138,9 @@ public class RerankerConfigService {
         return Mono.fromCallable(() -> {
             UserRerankerConfig config = getActiveConfig(userId);
             if (config == null) {
-                throw new RuntimeException("请先配置 Reranker");
+                throw new IllegalArgumentException("请先配置 Reranker");
             }
-            AesUtil aes = new AesUtil(aesSecret);
-            String apiKey = aes.decrypt(config.getApiKey());
+            String apiKey = encryptionService.decrypt(config.getApiKey());
             boolean ok = rerankerService.testConnection(config.getBaseUrl(), apiKey, config.getModel());
             return ok ? new RerankerConfigResponse.TestResult(true, "连接成功！")
                     : new RerankerConfigResponse.TestResult(false, "连接失败，请检查 API Key 和 Base URL");
@@ -171,7 +167,6 @@ public class RerankerConfigService {
     }
 
     private RerankerConfigResponse toResponse(UserRerankerConfig config) {
-        AesUtil aes = new AesUtil(aesSecret);
         RerankerConfigResponse resp = new RerankerConfigResponse();
         resp.setId(config.getId());
         resp.setName(config.getName());
@@ -179,8 +174,8 @@ public class RerankerConfigService {
         resp.setModel(config.getModel());
         resp.setIsActive(Boolean.TRUE.equals(config.getIsActive()));
         try {
-            String plainKey = aes.decrypt(config.getApiKey());
-            resp.setApiKeyMasked(AesUtil.mask(plainKey));
+            String plainKey = encryptionService.decrypt(config.getApiKey());
+            resp.setApiKeyMasked(encryptionService.mask(plainKey));
         } catch (Exception e) {
             resp.setApiKeyMasked("****");
         }

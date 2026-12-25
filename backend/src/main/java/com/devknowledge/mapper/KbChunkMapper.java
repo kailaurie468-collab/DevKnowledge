@@ -18,7 +18,7 @@ public interface KbChunkMapper extends BaseMapper<KbChunk> {
             "1 - (c.embedding <=> #{vector}::vector) as score " +
             "FROM kb_chunks c " +
             "JOIN kb_documents d ON c.doc_id = d.id " +
-            "WHERE c.kb_id = #{kbId} " +
+            "WHERE c.kb_id = #{kbId} AND c.embedding IS NOT NULL AND d.status = 'ready' " +
             "ORDER BY c.embedding <=> #{vector}::vector " +
             "LIMIT #{topK}")
     List<KbChunkSearchResult> searchByVector(
@@ -48,7 +48,7 @@ public interface KbChunkMapper extends BaseMapper<KbChunk> {
             "ts_rank_cd(c.tsv, to_tsquery('simple', #{tsQuery}), 33) as score " +
             "FROM kb_chunks c " +
             "JOIN kb_documents d ON c.doc_id = d.id " +
-            "WHERE c.kb_id = #{kbId} AND c.tsv @@ to_tsquery('simple', #{tsQuery}) " +
+            "WHERE c.kb_id = #{kbId} AND d.status = 'ready' AND c.tsv @@ to_tsquery('simple', #{tsQuery}) " +
             "ORDER BY ts_rank_cd(c.tsv, to_tsquery('simple', #{tsQuery}), 33) DESC " +
             "LIMIT #{topK}")
     List<KbChunkSearchResult> searchByBm25(

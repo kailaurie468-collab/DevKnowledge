@@ -3,6 +3,7 @@ package com.devknowledge.config;
 import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
 import com.devknowledge.model.StringArrayTypeHandler;
+import com.devknowledge.model.UuidArrayTypeHandler;
 import com.devknowledge.model.UuidTypeHandler;
 import com.devknowledge.model.VectorTypeHandler;
 import org.apache.ibatis.session.SqlSessionFactory;
@@ -32,8 +33,14 @@ public class MyBatisPlusConfig {
         // PostgreSQL text[] 数组类型处理器
         registry.register(String[].class, StringArrayTypeHandler.class);
 
+        // PostgreSQL uuid[] 数组类型处理器
+        registry.register(UUID[].class, UuidArrayTypeHandler.class);
+
         // pgvector vector 类型处理器
         registry.register(VectorTypeHandler.class);
+
+        // PgJsonbTypeHandler 通过实体字段 @TableField(typeHandler = PgJsonbTypeHandler.class) 显式绑定，
+        // 避免全局接管普通 String/Map/List 查询参数
 
         return registry;
     }

@@ -1,15 +1,18 @@
 package com.devknowledge.service;
 
+import com.devknowledge.security.OutboundUrlValidator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.ExchangeStrategies;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 
+import java.time.Duration;
 import java.util.*;
 
 @Service
@@ -22,7 +25,22 @@ public class EmbeddingService {
     private static final int MAX_INPUT_TOKENS = 8000;
     /** 粗略估算：中文约 1.5 字符/token，英文约 4 字符/token */
     private static final int MAX_CHARS_PER_TEXT = MAX_INPUT_TOKENS * 2;
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final OutboundUrlValidator outboundUrlValidator;
+
+    @Autowired
+    public EmbeddingService(OutboundUrlValidator outboundUrlValidator) {
+        this.outboundUrlValidator = Objects.requireNonNull(outboundUrlValidator, "outboundUrlValidator 不能为空");
+    }
+
+    /**
+     * 仅限同包单元测试直接实例化使用（默认仅放行 localhost mock server，仍拦截内网与元数据网段）。
+     * Spring 容器运行时会通过 @Autowired 构造器注入全局 OutboundUrlValidator。
+     */
+    EmbeddingService() {
+        this(new OutboundUrlValidator("localhost"));
+    }
 
     /**
      * 批量 Embedding
@@ -36,6 +54,9 @@ public class EmbeddingService {
      */
     public EmbeddingResult embedBatch(List<String> texts, String baseUrl, String apiKey,
                                        String model, Integer dimensions) {
+        // 出站请求前强制执行 SSRF 校验（IllegalArgumentException 直接上抛映射 HTTP 400）
+        outboundUrlValidator.validate(baseUrl);
+
         // 提升 maxInMemorySize 到 2MB：批量嵌入(15×1024维)响应体可达 400KB+，
         // 默认 256KB 会导致 "200 OK" WebClientResponseException
         ExchangeStrategies strategies = ExchangeStrategies.builder()
@@ -73,11 +94,15 @@ public class EmbeddingService {
                     .bodyValue(body)
                     .retrieve() // ← 在这里实际发出 HTTP 请求
                     .bodyToMono(String.class)
+                    .timeout(REQUEST_TIMEOUT)
                     .block();
 
             JsonNode root = objectMapper.readTree(responseStr);
-            JsonNode data = root.get("data");
-            int promptTokens = root.has("usage")
+            JsonNode data = root != null ? root.get("data") : null;
+            if (data == null || !data.isArray()) {
+                throw new RuntimeException("Embedding API 响应缺少有效 data 数组");
+            }
+            int promptTokens = root.has("usage") && root.get("usage").has("prompt_tokens")
                     ? root.get("usage").get("prompt_tokens").asInt()
                     : 0;
 
