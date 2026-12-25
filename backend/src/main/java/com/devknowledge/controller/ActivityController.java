@@ -2,11 +2,15 @@ package com.devknowledge.controller;
 
 import com.devknowledge.dto.ActivityRequest;
 import com.devknowledge.model.UserActivity;
-import com.devknowledge.security.JwtTokenProvider;
 import com.devknowledge.service.ActivityService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
@@ -22,21 +26,15 @@ import java.util.UUID;
 public class ActivityController {
 
     private final ActivityService activityService;
-    private final JwtTokenProvider jwtTokenProvider;
 
     /**
      * 记录用户行为
      * 内置 5 分钟去重，异步写入不阻塞主流程
      */
     @PostMapping
-    public Mono<ResponseEntity<Void>> recordActivity(
-            @RequestHeader("Authorization") String authHeader,
-            @RequestBody ActivityRequest req) {
-        UUID userId = extractUserId(authHeader);
-        if (userId == null) {
-            return Mono.just(ResponseEntity.status(401).<Void>build());
-        }
-        return activityService.recordActivity(userId, req)
+    public Mono<ResponseEntity<Void>> recordActivity(@RequestBody ActivityRequest req) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> activityService.recordActivity(userId, req))
                 .then(Mono.just(ResponseEntity.ok().<Void>build()));
     }
 
@@ -45,14 +43,10 @@ public class ActivityController {
      */
     @GetMapping
     public Mono<ResponseEntity<List<UserActivity>>> getActivities(
-            @RequestHeader("Authorization") String authHeader,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {
-        UUID userId = extractUserId(authHeader);
-        if (userId == null) {
-            return Mono.just(ResponseEntity.status(401).build());
-        }
-        return activityService.getUserActivities(userId, page, size)
+        return resolveCurrentUserId()
+                .flatMap(userId -> activityService.getUserActivities(userId, page, size))
                 .map(ResponseEntity::ok);
     }
 
@@ -63,28 +57,32 @@ public class ActivityController {
      * @return 删除的记录数
      */
     @DeleteMapping("/cleanup")
-    public Mono<ResponseEntity<Integer>> cleanup(
-            @RequestHeader("Authorization") String authHeader,
-            @RequestParam(defaultValue = "90") int keepDays) {
-        UUID userId = extractUserId(authHeader);
-        if (userId == null) {
-            return Mono.just(ResponseEntity.status(401).build());
-        }
-        return activityService.cleanup(userId, keepDays)
+    public Mono<ResponseEntity<Integer>> cleanup(@RequestParam(defaultValue = "90") int keepDays) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> activityService.cleanup(userId, keepDays))
                 .map(ResponseEntity::ok);
     }
 
-    /**
-     * 从 Authorization Header 提取用户 ID
-     */
-    private UUID extractUserId(String authHeader) {
-        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            return null;
+    private Mono<UUID> resolveCurrentUserId() {
+        return ReactiveSecurityContextHolder.getContext()
+                .map(SecurityContext::getAuthentication)
+                .filter(auth -> auth != null && auth.isAuthenticated() && auth.getPrincipal() != null)
+                .mapNotNull(this::extractUuidPrincipal)
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED, "未登录或登录已过期")));
+    }
+
+    private UUID extractUuidPrincipal(Authentication authentication) {
+        Object principal = authentication.getPrincipal();
+        if (principal instanceof UUID uuid) {
+            return uuid;
         }
-        try {
-            return jwtTokenProvider.getUserId(authHeader.replace("Bearer ", ""));
-        } catch (Exception e) {
-            return null;
+        if (principal instanceof String text) {
+            try {
+                return UUID.fromString(text);
+            } catch (IllegalArgumentException ignored) {
+                return null;
+            }
         }
+        return null;
     }
 }

@@ -1,0 +1,22 @@
+# 仅用于 test profile 的占位测试配置，严禁在生产环境使用
+spring:
+  datasource:
+    url: jdbc:postgresql://127.0.0.1:5432/devknowledge_test
+    username: test_user
+    password: test-only-placeholder-db-password
+  flyway:
+    clean-disabled: true
+
+jwt:
+  secret: test-only-jwt-secret-placeholder-minimum-32-bytes-long
+
+app:
+  admin:
+    emails: ""
+  cors:
+    allowed-origins: http://localhost:5173
+  security:
+    aes-master-key: test-only-aes-master-key-placeholder-32-bytes
+    aes-legacy-key: ""
+    outbound-allowed-hosts: ""
+    trust-forwarded-headers: false

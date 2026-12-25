@@ -10,12 +10,15 @@ import com.devknowledge.model.User;
 import com.devknowledge.security.AdminAccessService;
 import com.devknowledge.security.JwtTokenProvider;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import java.time.Instant;
+import java.util.NoSuchElementException;
 import java.util.UUID;
 
 @Service
@@ -33,7 +36,7 @@ public class AuthService {
             Long count = userMapper.selectCount(
                     new LambdaQueryWrapper<User>().eq(User::getEmail, req.getEmail()));
             if (count > 0) {
-                throw new RuntimeException("邮箱已被注册");
+                throw new IllegalArgumentException("邮箱已被注册");
             }
 
             User user = new User();
@@ -54,7 +57,7 @@ public class AuthService {
             User user = userMapper.selectOne(
                     new LambdaQueryWrapper<User>().eq(User::getEmail, req.getEmail()));
             if (user == null || !passwordEncoder.matches(req.getPassword(), user.getPasswordHash())) {
-                throw new RuntimeException("邮箱或密码错误");
+                throw new IllegalArgumentException("邮箱或密码错误");
             }
             return buildAuthResponse(user);
         }).subscribeOn(Schedulers.boundedElastic());
@@ -62,8 +65,10 @@ public class AuthService {
 
     public Mono<AuthResponse> refresh(String refreshToken) {
         return Mono.fromCallable(() -> {
-            if (!jwtTokenProvider.validateToken(refreshToken)) {
-                throw new RuntimeException("Refresh token 无效或已过期");
+            // 仅接受 type=refresh 的刷新令牌，拒绝使用 access token 无限续期
+            if (refreshToken == null || refreshToken.isBlank()
+                    || !jwtTokenProvider.isRefreshToken(refreshToken)) {
+                throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Refresh token 无效或已过期");
             }
             UUID userId = jwtTokenProvider.getUserId(refreshToken);
             String email = jwtTokenProvider.getEmail(refreshToken);
@@ -79,7 +84,7 @@ public class AuthService {
         return Mono.fromCallable(() -> {
             User user = userMapper.selectById(userId);
             if (user == null) {
-                throw new RuntimeException("用户不存在");
+                throw new NoSuchElementException("用户不存在");
             }
             UserResponse resp = new UserResponse();
             resp.setId(user.getId());

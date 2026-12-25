@@ -36,7 +36,11 @@ public class AdminAccessService {
             return false;
         }
         try {
-            String email = jwtTokenProvider.getEmail(authorization.substring(7));
+            String token = authorization.substring(7).trim();
+            if (!jwtTokenProvider.isAccessToken(token)) {
+                return false;
+            }
+            String email = jwtTokenProvider.getEmail(token);
             return email != null && isAdminEmail(email);
         } catch (Exception ignored) {
             return false;

@@ -1,0 +1,25 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: devknowledge-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-devknowledge}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      # 密码严格通过根目录 .env 或环境变量注入，禁止在仓库中硬编码明文密码
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?请在根目录 .env 或环境变量中设置 DB_PASSWORD}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - devknowledge-pgdata:/var/lib/postgresql/data
+      # 全新空卷首次启动时自动执行 V22 等价基线脚本（跳过非标 zhparser 扩展依赖）
+      - ./backend/src/main/resources/db/baseline/V22__baseline_schema.sql:/docker-entrypoint-initdb.d/01-v22-baseline.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-devknowledge}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  devknowledge-pgdata:

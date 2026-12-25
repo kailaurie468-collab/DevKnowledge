@@ -14,14 +14,19 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
+import java.util.UUID;
 
 /**
  * 开发者后台接口。
- * 不出现在普通用户导航中，仅允许配置邮箱白名单中的账号访问。
+ * 不出现在普通用户导航中，先校验已登录（401），再校验配置邮箱白名单（403）。
  */
 @RestController
 @RequestMapping("/api/admin")
@@ -34,10 +39,9 @@ public class AdminController {
     @GetMapping("/overview")
     public Mono<ResponseEntity<AdminOverviewResponse>> overview(
             @RequestHeader(value = "Authorization", required = false) String authorization) {
-        if (!adminAccessService.isAdmin(authorization)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.FORBIDDEN).build());
-        }
-        return adminService.getOverview().map(ResponseEntity::ok);
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.getOverview())
+                .map(ResponseEntity::ok);
     }
 
     @GetMapping("/errors")
@@ -45,13 +49,11 @@ public class AdminController {
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @RequestParam(defaultValue = "50") int limit,
             @RequestParam(required = false) String requestId) {
-        if (!adminAccessService.isAdmin(authorization)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.FORBIDDEN).build());
-        }
-        if (requestId != null && !requestId.isBlank()) {
-            return adminService.listErrorsByRequestId(requestId).map(ResponseEntity::ok);
-        }
-        return adminService.listErrors(limit).map(ResponseEntity::ok);
+        return requireAdmin(authorization)
+                .flatMap(ignored -> (requestId != null && !requestId.isBlank())
+                        ? adminService.listErrorsByRequestId(requestId)
+                        : adminService.listErrors(limit))
+                .map(ResponseEntity::ok);
     }
 
     /** 单条错误详情（含完整堆栈） */
@@ -59,10 +61,9 @@ public class AdminController {
     public Mono<ResponseEntity<AdminErrorResponse>> errorDetail(
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @PathVariable String id) {
-        if (!adminAccessService.isAdmin(authorization)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.FORBIDDEN).build());
-        }
-        return adminService.getError(id).map(ResponseEntity::ok);
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.getError(id))
+                .map(ResponseEntity::ok);
     }
 
     /** requestId 对应的请求链路（trace + spans） */
@@ -70,10 +71,9 @@ public class AdminController {
     public Mono<ResponseEntity<AdminTraceDetailResponse>> traceDetail(
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @RequestParam String requestId) {
-        if (!adminAccessService.isAdmin(authorization)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.FORBIDDEN).build());
-        }
-        return adminService.getTraceDetail(requestId).map(ResponseEntity::ok);
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.getTraceDetail(requestId))
+                .map(ResponseEntity::ok);
     }
 
     /** 用户列表（分页） */
@@ -82,10 +82,9 @@ public class AdminController {
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {
-        if (!adminAccessService.isAdmin(authorization)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.FORBIDDEN).build());
-        }
-        return adminService.listUsers(page, size).map(ResponseEntity::ok);
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.listUsers(page, size))
+                .map(ResponseEntity::ok);
     }
 
     @GetMapping("/traces")
@@ -93,10 +92,9 @@ public class AdminController {
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {
-        if (!adminAccessService.isAdmin(authorization)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.FORBIDDEN).build());
-        }
-        return adminService.listTraces(page, size).map(ResponseEntity::ok);
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.listTraces(page, size))
+                .map(ResponseEntity::ok);
     }
 
     /** 反馈分页 + 状态筛选 */
@@ -106,10 +104,9 @@ public class AdminController {
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size,
             @RequestParam(required = false) String status) {
-        if (!adminAccessService.isAdmin(authorization)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.FORBIDDEN).build());
-        }
-        return adminService.listFeedbackPage(page, size, status).map(ResponseEntity::ok);
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.listFeedbackPage(page, size, status))
+                .map(ResponseEntity::ok);
     }
 
     /** 反馈状态流转 */
@@ -118,12 +115,43 @@ public class AdminController {
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @PathVariable String id,
             @Valid @RequestBody FeedbackStatusRequest request) {
-        if (!adminAccessService.isAdmin(authorization)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.FORBIDDEN).build());
-        }
-        return adminService.updateFeedbackStatus(id, request.getStatus())
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.updateFeedbackStatus(id, request.getStatus()))
                 .map(updated -> updated > 0
                         ? ResponseEntity.ok().<Void>build()
                         : ResponseEntity.status(HttpStatus.NOT_FOUND).<Void>build());
+    }
+
+    private Mono<UUID> requireAdmin(String authorization) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> {
+                    if (!adminAccessService.isAdmin(authorization)) {
+                        return Mono.error(new ResponseStatusException(HttpStatus.FORBIDDEN, "需要管理员权限"));
+                    }
+                    return Mono.just(userId);
+                });
+    }
+
+    private Mono<UUID> resolveCurrentUserId() {
+        return ReactiveSecurityContextHolder.getContext()
+                .map(SecurityContext::getAuthentication)
+                .filter(auth -> auth != null && auth.isAuthenticated() && auth.getPrincipal() != null)
+                .mapNotNull(this::extractUuidPrincipal)
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED, "未登录或登录已过期")));
+    }
+
+    private UUID extractUuidPrincipal(Authentication authentication) {
+        Object principal = authentication.getPrincipal();
+        if (principal instanceof UUID uuid) {
+            return uuid;
+        }
+        if (principal instanceof String text) {
+            try {
+                return UUID.fromString(text);
+            } catch (IllegalArgumentException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 }

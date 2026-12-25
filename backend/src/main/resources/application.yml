@@ -2,26 +2,24 @@ server:
   port: 8080
 
 spring:
-  servlet:
-    multipart:
-      enabled: true
-      max-file-size: 10MB
-      max-request-size: 50MB
+  config:
+    import: optional:file:.env[.properties],optional:file:../.env[.properties]
   codec:
     multipart:
       max-parts: 20
       max-disk-usage-per-part: 10MB
   datasource:
-    url: jdbc:postgresql://127.0.0.1:5432/devknowledge
-    username: postgres
-    password: 132639
+    url: ${DB_URL:jdbc:postgresql://127.0.0.1:5432/devknowledge}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
 
   flyway:
     enabled: true
     locations: classpath:db/migration
-    clean-on-validation-error: true
-    clean-disabled: false
+    clean-disabled: true
+    baseline-on-migrate: ${FLYWAY_BASELINE_ON_MIGRATE:false}
+    baseline-version: ${FLYWAY_BASELINE_VERSION:22}
   mail:
     host: ${MAIL_HOST:}
     port: ${MAIL_PORT:587}
@@ -36,16 +34,12 @@ mybatis-plus:
   type-handlers-package: com.devknowledge.model
   configuration:
     map-underscore-to-camel-case: true
-    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
   global-config:
     db-config:
       id-type: assign_uuid
-      logic-delete-field: deleted
-      logic-delete-value: true
-      logic-not-delete-value: false
 
 jwt:
-  secret: dkYmFzZTY0U2VjcmV0S2V5Rm9yRGV2S25vd2xlZGdlQXBwbGljYXRpb24yMDI2
+  secret: ${JWT_SECRET}
   access-token-expiration: 7200000    # 2 hours
   refresh-token-expiration: 604800000 # 7 days
 
@@ -64,8 +58,17 @@ observability:
 app:
   # 管理后台使用邮箱白名单鉴权，多个邮箱用逗号分隔
   admin:
-    emails: ${DEVKNOWLEDGE_ADMIN_EMAILS:2573774516@qq.com}
+    emails: ${DEVKNOWLEDGE_ADMIN_EMAILS:}
+  # 允许跨域访问的前端 Origin 白名单，多个用逗号分隔
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
+  # 安全配置：独立 AES 主密钥、存量兼容密钥、出站 SSRF 主机白名单
+  security:
+    aes-master-key: ${AES_MASTER_KEY}
+    aes-legacy-key: ${AES_LEGACY_KEY:}
+    outbound-allowed-hosts: ${OUTBOUND_ALLOWED_HOSTS:}
+    outbound-allow-fake-ip: ${OUTBOUND_ALLOW_FAKE_IP:false}
+    trust-forwarded-headers: ${TRUST_FORWARDED_HEADERS:false}
   # 邮件 SMTP 配置通过环境变量提供，避免把凭据提交到仓库
   notifications:
     developer-email: ${DEVKNOWLEDGE_DEVELOPER_EMAIL:}
-
