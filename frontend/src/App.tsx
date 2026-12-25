@@ -1,58 +1,86 @@
-import { useState } from 'react'
+import { lazy, Suspense } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { Layout } from '@/components/layout/Layout'
-import { ParticleContext } from '@/stores/particleContext'
 import { NotifyProvider } from '@/stores/notify'
-import { HomePage } from '@/pages/HomePage'
-import { KnowledgePage } from '@/pages/KnowledgePage'
-import { DemoPage } from '@/pages/DemoPage'
-import { SkillsPage } from '@/pages/SkillsPage'
-import { KbPage } from '@/pages/KbPage'
-import { LoginPage } from '@/pages/LoginPage'
-import { SettingsPage } from '@/pages/SettingsPage'
-import { AiSettings } from '@/pages/settings/AiSettings'
-import { EmbeddingSettings } from '@/pages/settings/EmbeddingSettings'
-import { RerankerSettings } from '@/pages/settings/RerankerSettings'
-import { StorageSettings } from '@/pages/settings/StorageSettings'
-import { RagMetricsPage } from '@/pages/RagMetricsPage'
-import { WikiPage } from '@/pages/WikiPage'
-import { AdminPage } from '@/pages/AdminPage'
 import { ClientErrorReporter } from '@/components/ClientErrorReporter'
+// 确保在直接访问 /login 等独立路由时也能尽早初始化亮/暗主题 class
+import '@/stores/themeStore'
+
+// 路由级按需懒加载，显著降低首屏 JS 体积（并隔离 WikiGraph3D / three 依赖）
+const HomePage = lazy(() => import('@/pages/HomePage').then((m) => ({ default: m.HomePage })))
+const KnowledgePage = lazy(() =>
+  import('@/pages/KnowledgePage').then((m) => ({ default: m.KnowledgePage }))
+)
+const DemoPage = lazy(() => import('@/pages/DemoPage').then((m) => ({ default: m.DemoPage })))
+const SkillsPage = lazy(() =>
+  import('@/pages/SkillsPage').then((m) => ({ default: m.SkillsPage }))
+)
+const KbPage = lazy(() => import('@/pages/KbPage').then((m) => ({ default: m.KbPage })))
+const WikiPage = lazy(() => import('@/pages/WikiPage').then((m) => ({ default: m.WikiPage })))
+const AdminPage = lazy(() => import('@/pages/AdminPage').then((m) => ({ default: m.AdminPage })))
+const LoginPage = lazy(() => import('@/pages/LoginPage').then((m) => ({ default: m.LoginPage })))
+const SettingsPage = lazy(() =>
+  import('@/pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+)
+const AiSettings = lazy(() =>
+  import('@/pages/settings/AiSettings').then((m) => ({ default: m.AiSettings }))
+)
+const EmbeddingSettings = lazy(() =>
+  import('@/pages/settings/EmbeddingSettings').then((m) => ({ default: m.EmbeddingSettings }))
+)
+const RerankerSettings = lazy(() =>
+  import('@/pages/settings/RerankerSettings').then((m) => ({ default: m.RerankerSettings }))
+)
+const StorageSettings = lazy(() =>
+  import('@/pages/settings/StorageSettings').then((m) => ({ default: m.StorageSettings }))
+)
+const RagMetricsPage = lazy(() =>
+  import('@/pages/RagMetricsPage').then((m) => ({ default: m.RagMetricsPage }))
+)
+
+function RouteFallback() {
+  return (
+    <div className="flex items-center justify-center min-h-[240px] w-full text-sm text-[var(--text-muted)]">
+      <div className="inline-flex items-center gap-2.5">
+        <span className="w-2 h-2 rounded-full bg-[var(--accent-primary)]/70 animate-pulse" />
+        <span>正在加载页面…</span>
+      </div>
+    </div>
+  )
+}
 
 export default function App() {
-  const [particleVisible, setParticleVisible] = useState(true)
-
   return (
-    <ParticleContext.Provider value={{ visible: particleVisible, setVisible: setParticleVisible }}>
-      <NotifyProvider>
+    <NotifyProvider>
       <ClientErrorReporter />
-      <div className="app-root">
-      <BrowserRouter>
-        <Routes>
-          <Route path="/login" element={<LoginPage />} />
-          <Route element={<Layout />}>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/knowledge" element={<KnowledgePage />} />
-            <Route path="/demos" element={<DemoPage />} />
-            <Route path="/skills" element={<SkillsPage />} />
-            <Route path="/kb" element={<KbPage />} />
-            <Route path="/wiki" element={<WikiPage />} />
-            <Route path="/admin/*" element={<AdminPage />} />
+      <div className="app-root min-h-screen bg-[var(--surface-canvas)] text-[var(--text-primary)]">
+        <BrowserRouter>
+          <Suspense fallback={<RouteFallback />}>
+            <Routes>
+              <Route path="/login" element={<LoginPage />} />
+              <Route element={<Layout />}>
+                <Route path="/" element={<HomePage />} />
+                <Route path="/knowledge" element={<KnowledgePage />} />
+                <Route path="/demos" element={<DemoPage />} />
+                <Route path="/skills" element={<SkillsPage />} />
+                <Route path="/kb" element={<KbPage />} />
+                <Route path="/wiki" element={<WikiPage />} />
+                <Route path="/admin/*" element={<AdminPage />} />
 
-            {/* 设置嵌套路由 */}
-            <Route path="/settings" element={<SettingsPage />}>
-              <Route index element={<Navigate to="ai" replace />} />
-              <Route path="ai" element={<AiSettings />} />
-              <Route path="embedding" element={<EmbeddingSettings />} />
-              <Route path="reranker" element={<RerankerSettings />} />
-              <Route path="storage" element={<StorageSettings />} />
-              <Route path="rag-metrics" element={<RagMetricsPage />} />
-            </Route>
-          </Route>
-        </Routes>
-      </BrowserRouter>
+                {/* 设置嵌套路由 */}
+                <Route path="/settings" element={<SettingsPage />}>
+                  <Route index element={<Navigate to="ai" replace />} />
+                  <Route path="ai" element={<AiSettings />} />
+                  <Route path="embedding" element={<EmbeddingSettings />} />
+                  <Route path="reranker" element={<RerankerSettings />} />
+                  <Route path="storage" element={<StorageSettings />} />
+                  <Route path="rag-metrics" element={<RagMetricsPage />} />
+                </Route>
+              </Route>
+            </Routes>
+          </Suspense>
+        </BrowserRouter>
       </div>
-      </NotifyProvider>
-    </ParticleContext.Provider>
+    </NotifyProvider>
   )
 }

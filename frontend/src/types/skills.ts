@@ -4,7 +4,15 @@
  */
 
 // 从 api.ts 复用核心类型
-export type { Skill, SkillStep, SkillSuggestion, ExtractSkillRequest } from './api'
+export type {
+  Skill,
+  SkillStep,
+  SkillSuggestion,
+  ExtractSkillRequest,
+  SkillStepUpdate,
+  CreateSkillRequest,
+} from './api'
+import type { SkillStepUpdate } from './api'
 
 // ---- 查询参数 ----
 
@@ -26,18 +34,6 @@ export interface SkillUpdateRequest {
   category?: string
   triggerDescription?: string
   steps?: SkillStepUpdate[]
-}
-
-/** Skill 步骤更新项（有 id 为更新，无 id 为新增） */
-export interface SkillStepUpdate {
-  id?: string
-  stepOrder: number
-  title: string
-  description: string
-  stepType: 'action' | 'decision' | 'validation' | 'reference'
-  codeTemplate?: string
-  expectedOutput?: string
-  notes?: string
 }
 
 // ---- 行为记录 ----

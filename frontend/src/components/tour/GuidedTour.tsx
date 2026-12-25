@@ -36,25 +36,26 @@ function waitForElement(selector: string, timeout = 3000): Promise<boolean> {
   })
 }
 
-/** 居中卡片与 popover 共用的按钮样式 */
+/** 居中卡片与 popover 共用的按钮样式（统一温暖纸感语义 Token） */
 const BTN_SKIP =
-  'px-3 py-1.5 rounded-md text-sm text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 transition-colors'
+  'px-3 py-1.5 rounded-lg text-sm text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors duration-150 cursor-pointer'
 const BTN_PREV =
-  'px-3 py-1.5 rounded-md text-sm border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors'
+  'px-3 py-1.5 rounded-lg text-sm border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-subtle)] transition-colors duration-150 cursor-pointer'
 const BTN_NEXT =
-  'px-4 py-1.5 rounded-md text-sm font-medium bg-primary-600 text-white hover:bg-primary-700 transition-colors'
+  'px-4 py-1.5 rounded-lg text-sm font-medium bg-[var(--accent-primary)] text-[var(--text-inverse)] hover:bg-[var(--accent-primary-hover)] transition-colors duration-150 cursor-pointer'
 
-/** popover 容器样式：Tailwind v4 尾缀 ! 覆盖 driver.css 默认主题，适配暗色 */
+/** popover 容器样式：Tailwind v4 尾缀 ! 覆盖 driver.css 默认主题，适配亮暗温暖纸感 */
 const POPOVER_CLASS =
-  'bg-white! dark:bg-gray-900! text-gray-900! dark:text-gray-100! ' +
-  'border border-gray-200! dark:border-gray-700! rounded-xl! shadow-2xl! p-4! w-80!'
+  'bg-[var(--surface-card)]! text-[var(--text-primary)]! ' +
+  'border! border-[var(--border-default)]! rounded-2xl! shadow-[var(--shadow-popover)]! p-5! w-80! ' +
+  '[&_.driver-popover-title]:text-[var(--text-primary)]! [&_.driver-popover-description]:text-[var(--text-secondary)]!'
 
 /** 往 driver popover 里注入进度与控制按钮（默认按钮已由 showButtons: [] 关闭） */
 function renderPopoverControls(popoverWrapper: HTMLElement, index: number, total: number): void {
   const isLast = index === total - 1
 
   const progress = document.createElement('div')
-  progress.className = 'text-xs text-gray-400 dark:text-gray-500 mb-3'
+  progress.className = 'text-xs font-mono tabular-nums text-[var(--text-muted)] mb-3'
   progress.textContent = `第 ${index + 1} 步 / 共 ${total} 步`
 
   const controls = document.createElement('div')
@@ -96,22 +97,22 @@ function TourCenterCard({ step, index, total }: { step: TourStep; index: number;
   const isLast = index === total - 1
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 px-4">
-      <div className="w-full max-w-sm bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700 shadow-2xl p-6">
-        <div className="text-xs text-gray-400 dark:text-gray-500 mb-2">{`第 ${index + 1} 步 / 共 ${total} 步`}</div>
-        <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100 mb-2">{step.title}</h2>
-        <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">{step.content}</p>
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/35 dark:bg-black/55 backdrop-blur-[2px] px-4 animate-editorial-in">
+      <div className="w-full max-w-sm bg-[var(--surface-card)] text-[var(--text-primary)] rounded-2xl border border-[var(--border-default)] shadow-[var(--shadow-popover)] p-6">
+        <div className="text-xs font-mono tabular-nums text-[var(--text-muted)] mb-2">{`第 ${index + 1} 步 / 共 ${total} 步`}</div>
+        <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-2">{step.title}</h2>
+        <p className="text-sm text-[var(--text-secondary)] leading-relaxed">{step.content}</p>
         <div className="flex items-center justify-between mt-6">
-          <button onClick={skip} className={BTN_SKIP}>
+          <button type="button" onClick={skip} className={BTN_SKIP}>
             跳过
           </button>
           <div className="flex items-center gap-2">
             {index > 0 && (
-              <button onClick={prev} className={BTN_PREV}>
+              <button type="button" onClick={prev} className={BTN_PREV}>
                 上一步
               </button>
             )}
-            <button onClick={isLast ? finish : next} className={BTN_NEXT}>
+            <button type="button" onClick={isLast ? finish : next} className={BTN_NEXT}>
               {isLast ? '完成' : '下一步'}
             </button>
           </div>

@@ -75,7 +75,24 @@ export interface GenerateDemoRequest {
   maxIterations?: number
   kbId?: string
   topK?: number
-  retrievalSource?: 'rag' | 'wiki' | 'none'
+  retrievalSource?: 'none' | 'rag' | 'wiki'
+  skillId?: string
+}
+
+/** Demo 生成过程中的检索溯源条目（RAG 分块或 Wiki 页面） */
+export interface DemoSourceItem {
+  sourceType: 'rag' | 'wiki'
+  title: string
+  snippet: string
+  score?: number
+  /** Wiki 页面路径（用于跳转 /wiki?path=...） */
+  pagePath?: string
+  /** Wiki 实体/概念/来源分类 */
+  category?: string
+  /** RAG 文档文件名 */
+  filename?: string
+  /** 兼容后端可能返回的 type 字段 */
+  type?: 'rag' | 'wiki'
 }
 
 export interface Demo {
@@ -96,6 +113,28 @@ export interface ExtractSkillRequest {
   description: string
   frameworkId?: string
   category?: string
+}
+
+/** Skill 步骤输入项（创建或更新用，有 id 为更新，无 id 为新增） */
+export interface SkillStepUpdate {
+  id?: string
+  stepOrder: number
+  title: string
+  description: string
+  stepType: 'action' | 'decision' | 'validation' | 'reference'
+  codeTemplate?: string
+  expectedOutput?: string
+  notes?: string
+}
+
+/** 手工创建 Skill 请求体（POST /api/skills） */
+export interface CreateSkillRequest {
+  name: string
+  description?: string
+  category?: string
+  frameworkId?: string
+  triggerDescription?: string
+  steps?: SkillStepUpdate[]
 }
 
 export interface SkillStep {
@@ -203,14 +242,18 @@ export interface TokenUsage {
   tokens: number
 }
 
-// SSE — 支持 ReAct 推理过程可视化
+// SSE — 支持 ReAct 推理过程与溯源可视化
 export type SSEEventType =
   | 'thought'      // AI 推理过程
   | 'tool_call'    // 工具调用请求
   | 'tool_result'  // 工具返回结果
+  | 'sources'      // RAG / Wiki 检索溯源列表
+  | 'text'         // 正文文本增量
   | 'code'         // 代码块
   | 'explanation'  // 解释文本
   | 'metadata'     // 元数据
+  | 'saved'        // Skill 提取保存完成
+  | 'warning'      // 非致命提示
   | 'done'         // 完成
   | 'error'        // 错误
 

@@ -90,3 +90,13 @@ export interface WikiLintResult {
   missingLinks: { from: string; to: string; reason: string }[]
   suggestions: string[]
 }
+
+/** Wiki 检索命中的来源页条目 */
+export interface WikiSourceItem {
+  title: string
+  pagePath: string
+  category?: string
+  summary?: string
+  snippet?: string
+  score?: number
+}

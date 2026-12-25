@@ -1,72 +1,42 @@
-import { motion } from 'motion/react'
+import { FiMoon, FiSun } from 'react-icons/fi'
 import { useThemeStore } from '@/stores/themeStore'
 
-export function ThemeToggle() {
+export interface ThemeToggleProps {
+  /** 是否在图标旁显示当前主题文案（适用于侧栏底部） */
+  showLabel?: boolean
+  className?: string
+}
+
+/**
+ * 克制温暖纸感主题切换按钮（浅色石纸 / 深色炭纸）
+ */
+export function ThemeToggle({ showLabel = false, className = '' }: ThemeToggleProps) {
   const { theme, toggleTheme } = useThemeStore()
   const isDark = theme === 'dark'
 
   return (
     <button
+      type="button"
       onClick={toggleTheme}
-      className="relative w-14 h-7 rounded-full transition-colors duration-300 cursor-pointer focus:outline-none focus:ring-2 focus:ring-primary-400 focus:ring-offset-2 dark:focus:ring-offset-gray-900"
-      style={{
-        background: isDark
-          ? 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)'
-          : 'linear-gradient(135deg, #bae6fd 0%, #38bdf8 100%)',
-        boxShadow: isDark
-          ? 'inset 0 1px 3px rgba(0,0,0,0.4), 0 1px 2px rgba(0,0,0,0.2)'
-          : 'inset 0 1px 3px rgba(0,0,0,0.1), 0 1px 2px rgba(0,0,0,0.05)',
-      }}
-      title={isDark ? '切换到白天模式' : '切换到黑夜模式'}
+      title={isDark ? '切换到浅色纸面模式' : '切换到深色炭纸模式'}
+      aria-label={isDark ? '切换到浅色模式' : '切换到深色模式'}
+      className={[
+        'inline-flex items-center gap-2 rounded-lg text-[var(--text-secondary)]',
+        'hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]',
+        'transition-colors duration-150 ease-[var(--ease-editorial)] cursor-pointer',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30',
+        showLabel ? 'px-2.5 py-1.5 text-xs font-medium w-full' : 'p-1.5 justify-center',
+        className,
+      ]
+        .filter(Boolean)
+        .join(' ')}
     >
-      {/* 轨道装饰 */}
-      <span className="absolute inset-0 overflow-hidden rounded-full pointer-events-none">
-        {isDark && (
-          <>
-            <span className="absolute top-1.5 left-2 w-0.5 h-0.5 bg-white rounded-full opacity-80" />
-            <span className="absolute top-3 left-4 w-0.5 h-0.5 bg-white rounded-full opacity-60" />
-            <span className="absolute top-1 left-6 w-0.5 h-0.5 bg-white rounded-full opacity-70" />
-          </>
-        )}
-        {!isDark && (
-          <>
-            <span className="absolute top-2 right-3 w-2.5 h-1 bg-white/50 rounded-full" />
-            <span className="absolute top-3.5 right-5 w-1.5 h-0.5 bg-white/40 rounded-full" />
-          </>
-        )}
-      </span>
-
-      {/* 滑块 - pointer-events-none 让点击穿透到 button */}
-      <motion.div
-        animate={{
-          x: isDark ? 28 : 2,
-          rotate: isDark ? 180 : 0,
-        }}
-        transition={{
-          type: 'spring',
-          stiffness: 500,
-          damping: 30,
-        }}
-        className="absolute top-0.5 w-6 h-6 rounded-full flex items-center justify-center pointer-events-none"
-        style={{
-          background: isDark
-            ? 'linear-gradient(135deg, #e2e8f0, #cbd5e1)'
-            : 'linear-gradient(135deg, #fef9c3, #fde047)',
-          boxShadow: isDark
-            ? '0 2px 6px rgba(0,0,0,0.3)'
-            : '0 2px 6px rgba(0,0,0,0.15)',
-        }}
-      >
-        {isDark ? (
-          <svg className="w-3.5 h-3.5 text-slate-700" fill="currentColor" viewBox="0 0 24 24">
-            <path d="M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z" />
-          </svg>
-        ) : (
-          <svg className="w-3.5 h-3.5 text-amber-600" fill="currentColor" viewBox="0 0 24 24">
-            <path d="M12 2.25a.75.75 0 01.75.75v2.25a.75.75 0 01-1.5 0V3a.75.75 0 01.75-.75zM7.5 12a4.5 4.5 0 119 0 4.5 4.5 0 01-9 0zM18.894 6.166a.75.75 0 00-1.06-1.06l-1.591 1.59a.75.75 0 101.06 1.061l1.591-1.59zM21.75 12a.75.75 0 01-.75.75h-2.25a.75.75 0 010-1.5H21a.75.75 0 01.75.75zM17.834 18.894a.75.75 0 001.06-1.06l-1.59-1.591a.75.75 0 10-1.061 1.06l1.59 1.591zM12 18a.75.75 0 01.75.75V21a.75.75 0 01-1.5 0v-2.25A.75.75 0 0112 18zM7.758 17.303a.75.75 0 00-1.061-1.06l-1.591 1.59a.75.75 0 001.06 1.061l1.591-1.59zM6 12a.75.75 0 01-.75.75H3a.75.75 0 010-1.5h2.25A.75.75 0 016 12zM6.697 7.757a.75.75 0 001.06-1.06l-1.59-1.591a.75.75 0 00-1.061 1.06l1.59 1.591z" />
-          </svg>
-        )}
-      </motion.div>
+      {isDark ? (
+        <FiSun className="w-[17px] h-[17px] shrink-0" strokeWidth={1.75} />
+      ) : (
+        <FiMoon className="w-[17px] h-[17px] shrink-0" strokeWidth={1.75} />
+      )}
+      {showLabel && <span className="truncate">{isDark ? '切换浅色模式' : '切换深色模式'}</span>}
     </button>
   )
 }

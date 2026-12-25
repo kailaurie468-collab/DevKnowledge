@@ -3,29 +3,186 @@
 /* Tailwind v4: 启用 class 模式暗色主题 */
 @variant dark (&:where(.dark, .dark *));
 
-@theme {
-  --font-sans: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Noto Sans Mono CJK SC", "Sarasa Mono SC", "PingFang SC", "Microsoft YaHei", monospace;
-  --color-primary-50: #eff6ff;
-  --color-primary-100: #dbeafe;
-  --color-primary-200: #bfdbfe;
-  --color-primary-300: #93c5fd;
-  --color-primary-400: #60a5fa;
-  --color-primary-500: #3b82f6;
-  --color-primary-600: #2563eb;
-  --color-primary-700: #1d4ed8;
-  --color-primary-800: #1e40af;
-  --color-primary-900: #1e3a8a;
+/* ==========================================================================
+   DevKnowledge 设计系统 Token — Claude / Notion 温暖克制阅读风
+   ========================================================================== */
+
+:root {
+  /* 表面阶梯（温润石纸与燕麦底，避免刺眼纯白大画布） */
+  --surface-canvas: #faf9f5;
+  --surface-sidebar: #f3f1ea;
+  --surface-card: #ffffff;
+  --surface-elevated: #fdfcf9;
+  --surface-subtle: #efece4;
+  --surface-active: #e7e2d7;
+  --surface-code: #f4f1ea;
+
+  /* 边框（1px 极细暖灰描边） */
+  --border-subtle: #eeebe2;
+  --border-default: #e6e3da;
+  --border-strong: #d3cec0;
+
+  /* 文本（温暖炭黑与暖灰阶梯） */
+  --text-primary: #1f1e1b;
+  --text-secondary: #6b675f;
+  --text-muted: #8f8a80;
+  --text-inverse: #faf9f5;
+
+  /* 主强调色（低饱和赤陶暖棕） */
+  --accent-primary: #c06040;
+  --accent-primary-hover: #a84f32;
+  --accent-primary-soft: #f6e9e3;
+  --accent-primary-border: #e7c6b9;
+
+  /* 语义克制色（蓝灰 / 暖琥珀 / 鼠尾草绿 / 砖红） */
+  --accent-slate: #4f6478;
+  --accent-slate-soft: #edf1f4;
+  --accent-slate-border: #d2dde6;
+
+  --accent-amber: #a16207;
+  --accent-amber-soft: #f9f2e3;
+  --accent-amber-border: #ebd7ad;
+
+  --accent-sage: #4d7052;
+  --accent-sage-soft: #eaf1ea;
+  --accent-sage-border: #cde0ce;
+
+  --accent-danger: #b4433a;
+  --accent-danger-soft: #f8eae8;
+  --accent-danger-border: #ecc8c4;
+
+  /* 轻柔纸面阴影 */
+  --shadow-card: 0 1px 2px rgba(31, 30, 27, 0.04);
+  --shadow-card-hover: 0 4px 12px rgba(31, 30, 27, 0.06);
+  --shadow-popover: 0 8px 24px rgba(31, 30, 27, 0.08), 0 0 0 1px var(--border-default);
+
+  /* 字体家族与克制动效曲线 */
+  --font-serif-editorial: "Newsreader", "Source Serif 4", "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
+  --font-sans-editorial: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --font-mono-editorial: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, "Noto Sans Mono CJK SC", "Sarasa Mono SC", monospace;
+  --ease-editorial: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-fast: 120ms;
+  --duration-base: 160ms;
 }
 
-/* 全局字体与排版：使用接近 Claude 的克制无衬线字体和舒展行高 */
+.dark {
+  /* 暗色：温暖深炭纸底，拒绝冷黑与冷蓝灰 */
+  --surface-canvas: #1a1917;
+  --surface-sidebar: #22201d;
+  --surface-card: #262420;
+  --surface-elevated: #2a2824;
+  --surface-subtle: #302d28;
+  --surface-active: #393630;
+  --surface-code: #161513;
+
+  --border-subtle: #2e2b26;
+  --border-default: #35322c;
+  --border-strong: #4a463e;
+
+  --text-primary: #ece9e1;
+  --text-secondary: #aca79c;
+  --text-muted: #7f7a70;
+  --text-inverse: #1a1917;
+
+  --accent-primary: #d97a5a;
+  --accent-primary-hover: #e58b6c;
+  --accent-primary-soft: rgba(217, 122, 90, 0.16);
+  --accent-primary-border: rgba(217, 122, 90, 0.36);
+
+  --accent-slate: #89a3bb;
+  --accent-slate-soft: rgba(137, 163, 187, 0.14);
+  --accent-slate-border: rgba(137, 163, 187, 0.3);
+
+  --accent-amber: #d4a353;
+  --accent-amber-soft: rgba(212, 163, 83, 0.14);
+  --accent-amber-border: rgba(212, 163, 83, 0.3);
+
+  --accent-sage: #86ad8b;
+  --accent-sage-soft: rgba(134, 173, 139, 0.14);
+  --accent-sage-border: rgba(134, 173, 139, 0.3);
+
+  --accent-danger: #de756b;
+  --accent-danger-soft: rgba(222, 117, 107, 0.14);
+  --accent-danger-border: rgba(222, 117, 107, 0.3);
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-card-hover: 0 6px 16px rgba(0, 0, 0, 0.36);
+  --shadow-popover: 0 12px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px var(--border-default);
+}
+
+/* Tailwind v4 主题变量映射（兼容既有 primary-* 类并暴露语义 Token） */
+@theme {
+  --font-sans: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --font-serif: "Newsreader", "Source Serif 4", "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, "Noto Sans Mono CJK SC", "Sarasa Mono SC", monospace;
+
+  /* 将 primary 色阶统一映射为低饱和赤陶暖棕，平滑承接未迁移页面 */
+  --color-primary-50: #fbf3ef;
+  --color-primary-100: #f6e9e3;
+  --color-primary-200: #ebd0c4;
+  --color-primary-300: #dfa994;
+  --color-primary-400: #d97a5a;
+  --color-primary-500: #cc6b4b;
+  --color-primary-600: #c06040;
+  --color-primary-700: #a84f32;
+  --color-primary-800: #8c3f26;
+  --color-primary-900: #6e311d;
+}
+
+@theme inline {
+  --color-surface-canvas: var(--surface-canvas);
+  --color-surface-sidebar: var(--surface-sidebar);
+  --color-surface-card: var(--surface-card);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-surface-active: var(--surface-active);
+  --color-surface-code: var(--surface-code);
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border-default: var(--border-default);
+  --color-border-strong: var(--border-strong);
+
+  --color-ink-primary: var(--text-primary);
+  --color-ink-secondary: var(--text-secondary);
+  --color-ink-muted: var(--text-muted);
+  --color-ink-inverse: var(--text-inverse);
+
+  --color-accent: var(--accent-primary);
+  --color-accent-hover: var(--accent-primary-hover);
+  --color-accent-soft: var(--accent-primary-soft);
+  --color-accent-border: var(--accent-primary-border);
+
+  --color-tone-slate: var(--accent-slate);
+  --color-tone-slate-soft: var(--accent-slate-soft);
+  --color-tone-amber: var(--accent-amber);
+  --color-tone-amber-soft: var(--accent-amber-soft);
+  --color-tone-sage: var(--accent-sage);
+  --color-tone-sage-soft: var(--accent-sage-soft);
+  --color-tone-danger: var(--accent-danger);
+  --color-tone-danger-soft: var(--accent-danger-soft);
+}
+
+/* ==========================================================================
+   基础排版与全局行为
+   ========================================================================== */
+
+html {
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
 body {
   margin: 0;
-  font-family: var(--font-sans);
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans-editorial);
   font-size: 0.9375rem;
   font-weight: 400;
-  line-height: 1.6;
-  letter-spacing: -0.01em;
+  line-height: 1.65;
+  letter-spacing: -0.005em;
 }
 
 button,
@@ -41,17 +198,14 @@ h3,
 h4,
 h5,
 h6 {
+  color: var(--text-primary);
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: -0.02em;
 }
 
-p {
-  line-height: 1.65;
-}
-
-p + p {
-  margin-top: 0.75em;
+.font-editorial {
+  font-family: var(--font-serif-editorial);
 }
 
 code,
@@ -59,19 +213,47 @@ pre,
 kbd,
 samp,
 .font-mono {
-  font-family: var(--font-mono);
+  font-family: var(--font-mono-editorial);
+}
+
+/* ==========================================================================
+   克制动效（120-180ms）
+   ========================================================================== */
+
+@keyframes editorial-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 @keyframes slide-in {
-  from { transform: translateX(100%); opacity: 0; }
-  to { transform: translateX(0); opacity: 1; }
+  from {
+    transform: translateX(12px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.animate-editorial-in {
+  animation: editorial-fade-in var(--duration-base) var(--ease-editorial) both;
 }
 
 .animate-slide-in {
-  animation: slide-in 0.3s ease-out;
+  animation: slide-in var(--duration-base) var(--ease-editorial) both;
 }
 
-/* 全局暗色模式输入框样式 */
+/* ==========================================================================
+   暗色表单兼容默认样式（温暖炭灰，覆盖尚未全面迁移的子页原生输入）
+   ========================================================================== */
+
 .dark input[type="text"],
 .dark input[type="email"],
 .dark input[type="password"],
@@ -79,9 +261,9 @@ samp,
 .dark input[type="number"],
 .dark textarea,
 .dark select {
-  background-color: #1f2937;
-  border-color: #374151;
-  color: #e5e7eb;
+  background-color: var(--surface-card);
+  border-color: var(--border-default);
+  color: var(--text-primary);
 }
 
 .dark input[type="text"]:focus,
@@ -91,36 +273,176 @@ samp,
 .dark input[type="number"]:focus,
 .dark textarea:focus,
 .dark select:focus {
-  border-color: #3b82f6;
-  ring-color: rgba(59, 130, 246, 0.3);
+  border-color: var(--accent-primary);
 }
 
 .dark input::placeholder,
 .dark textarea::placeholder {
-  color: #6b7280;
+  color: var(--text-muted);
 }
 
-/* 暗色模式滚动条 */
-.dark ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+/* ==========================================================================
+   极细暖灰滚动条（亮/暗双主题适配）
+   ========================================================================== */
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }
 
-.dark ::-webkit-scrollbar-track {
-  background: #111827;
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(143, 138, 128, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(143, 138, 128, 0.55);
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: #374151;
-  border-radius: 4px;
+  background: rgba(172, 167, 156, 0.25);
 }
 
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: #4b5563;
+  background: rgba(172, 167, 156, 0.42);
 }
 
-/* 暗色模式选中文字 */
-.dark ::selection {
-  background: rgba(59, 130, 246, 0.3);
-  color: #f9fafb;
+/* 选中文字 */
+::selection {
+  background: var(--accent-primary-soft);
+  color: var(--text-primary);
+}
+
+/* ==========================================================================
+   Prose 阅读排版（MarkdownView 与长文正文）
+   ========================================================================== */
+
+.prose-editorial {
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  line-height: 1.72;
+  word-break: break-word;
+}
+
+.prose-editorial > :first-child {
+  margin-top: 0;
+}
+
+.prose-editorial > :last-child {
+  margin-bottom: 0;
+}
+
+.prose-editorial h1 {
+  font-family: var(--font-serif-editorial);
+  font-size: 1.625rem;
+  font-weight: 600;
+  line-height: 1.28;
+  letter-spacing: -0.025em;
+  margin-top: 1.75rem;
+  margin-bottom: 0.875rem;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.prose-editorial h2 {
+  font-size: 1.2rem;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  margin-top: 1.5rem;
+  margin-bottom: 0.625rem;
+}
+
+.prose-editorial h3 {
+  font-size: 1.025rem;
+  font-weight: 600;
+  line-height: 1.4;
+  margin-top: 1.25rem;
+  margin-bottom: 0.5rem;
+}
+
+.prose-editorial h4,
+.prose-editorial h5,
+.prose-editorial h6 {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  margin-top: 1rem;
+  margin-bottom: 0.375rem;
+  color: var(--text-secondary);
+}
+
+.prose-editorial p {
+  margin-top: 0.625rem;
+  margin-bottom: 0.625rem;
+  line-height: 1.72;
+}
+
+.prose-editorial ul,
+.prose-editorial ol {
+  margin-top: 0.5rem;
+  margin-bottom: 0.75rem;
+  padding-left: 1.4rem;
+}
+
+.prose-editorial ul {
+  list-style-type: disc;
+}
+
+.prose-editorial ol {
+  list-style-type: decimal;
+}
+
+.prose-editorial li {
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.prose-editorial li > p {
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.prose-editorial blockquote {
+  margin: 1rem 0;
+  padding: 0.5rem 1rem;
+  border-left: 3px solid var(--accent-primary-border);
+  background-color: var(--surface-elevated);
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: var(--text-secondary);
+}
+
+.prose-editorial hr {
+  margin: 1.5rem 0;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.prose-editorial strong {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.prose-editorial em {
+  color: var(--text-secondary);
+}
+
+.prose-editorial img {
+  max-width: 100%;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border-default);
+  margin: 0.875rem 0;
+}
+
+.prose-editorial input[type="checkbox"] {
+  accent-color: var(--accent-primary);
+  margin-right: 0.45rem;
 }

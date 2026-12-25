@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { motion, AnimatePresence } from 'motion/react'
+import { FiCheck, FiChevronDown } from 'react-icons/fi'
 
 interface Option {
   value: string
@@ -29,7 +30,7 @@ export function CustomSelect({
   const containerRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
-  const selectedOption = options.find(o => o.value === value)
+  const selectedOption = options.find((o) => o.value === value)
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -41,37 +42,40 @@ export function CustomSelect({
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (disabled) return
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (disabled) return
 
-    switch (e.key) {
-      case 'Enter':
-      case ' ':
-        e.preventDefault()
-        if (isOpen && highlightIndex >= 0) {
-          onChange(options[highlightIndex].value)
+      switch (e.key) {
+        case 'Enter':
+        case ' ':
+          e.preventDefault()
+          if (isOpen && highlightIndex >= 0) {
+            onChange(options[highlightIndex].value)
+            setIsOpen(false)
+          } else {
+            setIsOpen((prev) => !prev)
+          }
+          break
+        case 'ArrowDown':
+          e.preventDefault()
+          if (!isOpen) {
+            setIsOpen(true)
+          } else {
+            setHighlightIndex((prev) => Math.min(prev + 1, options.length - 1))
+          }
+          break
+        case 'ArrowUp':
+          e.preventDefault()
+          setHighlightIndex((prev) => Math.max(prev - 1, 0))
+          break
+        case 'Escape':
           setIsOpen(false)
-        } else {
-          setIsOpen(prev => !prev)
-        }
-        break
-      case 'ArrowDown':
-        e.preventDefault()
-        if (!isOpen) {
-          setIsOpen(true)
-        } else {
-          setHighlightIndex(prev => Math.min(prev + 1, options.length - 1))
-        }
-        break
-      case 'ArrowUp':
-        e.preventDefault()
-        setHighlightIndex(prev => Math.max(prev - 1, 0))
-        break
-      case 'Escape':
-        setIsOpen(false)
-        break
-    }
-  }, [disabled, isOpen, highlightIndex, options, onChange])
+          break
+      }
+    },
+    [disabled, isOpen, highlightIndex, options, onChange]
+  )
 
   useEffect(() => {
     if (!isOpen || highlightIndex < 0 || !listRef.current) return
@@ -86,86 +90,74 @@ export function CustomSelect({
 
   return (
     <div ref={containerRef} className={`relative ${className}`}>
-      {/* 触发器 */}
       <button
         type="button"
-        onClick={() => !disabled && setIsOpen(prev => !prev)}
+        onClick={() => !disabled && setIsOpen((prev) => !prev)}
         onKeyDown={handleKeyDown}
         disabled={disabled}
-        className={`
-          w-full flex items-center justify-between gap-2
-          px-3 py-2 rounded-lg text-sm text-left
-          border transition-all duration-200
-          ${disabled
-            ? 'bg-gray-100 dark:bg-gray-800 text-gray-400 dark:text-gray-500 cursor-not-allowed border-gray-200 dark:border-gray-700'
+        className={[
+          'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm text-left',
+          'border transition-all duration-150 ease-[var(--ease-editorial)]',
+          disabled
+            ? 'bg-[var(--surface-subtle)] text-[var(--text-muted)] border-[var(--border-subtle)] cursor-not-allowed'
             : isOpen
-              ? 'bg-white dark:bg-gray-800 border-primary-400 ring-2 ring-primary-100 dark:ring-primary-900/30 shadow-sm'
-              : 'bg-white dark:bg-gray-800 border-gray-300 dark:border-gray-600 hover:border-gray-400 dark:hover:border-gray-500 hover:shadow-sm'
-          }
-        `}
+              ? 'bg-[var(--surface-card)] border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/20 cursor-pointer'
+              : 'bg-[var(--surface-card)] border-[var(--border-default)] hover:border-[var(--border-strong)] cursor-pointer',
+        ].join(' ')}
       >
-        <span className={selectedOption ? 'text-gray-900 dark:text-gray-100' : 'text-gray-400 dark:text-gray-500'}>
+        <span
+          className={`truncate ${
+            selectedOption ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
+          }`}
+        >
           {selectedOption ? selectedOption.label : placeholder}
         </span>
-        <motion.svg
-          animate={{ rotate: isOpen ? 180 : 0 }}
-          transition={{ duration: 0.2 }}
-          className="w-4 h-4 text-gray-400 dark:text-gray-500 flex-shrink-0"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-        >
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-        </motion.svg>
+        <FiChevronDown
+          className={`w-4 h-4 text-[var(--text-muted)] shrink-0 transition-transform duration-150 ${
+            isOpen ? 'rotate-180' : ''
+          }`}
+        />
       </button>
 
-      {/* 下拉面板 */}
       <AnimatePresence>
         {isOpen && (
           <motion.div
-            initial={{ opacity: 0, y: -8, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -8, scale: 0.96 }}
-            transition={{ duration: 0.15, ease: 'easeOut' }}
+            initial={{ opacity: 0, y: -4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
             className="absolute z-50 w-full mt-1.5"
           >
             <div
               ref={listRef}
-              className="
-                bg-white dark:bg-gray-800 rounded-lg shadow-lg
-                border border-gray-200 dark:border-gray-700
-                max-h-60 overflow-y-auto
-                py-1
-              "
-              style={{
-                scrollbarWidth: 'thin',
-                scrollbarColor: '#e5e7eb transparent',
-              }}
+              className="bg-[var(--surface-elevated)] rounded-xl shadow-[var(--shadow-popover)] border border-[var(--border-default)] max-h-60 overflow-y-auto py-1"
             >
-              {options.map((option, index) => (
-                <div
-                  key={option.value}
-                  data-option
-                  onClick={() => handleSelect(option.value)}
-                  onMouseEnter={() => setHighlightIndex(index)}
-                  className={`
-                    flex items-center gap-2 px-3 py-2 text-sm cursor-pointer
-                    transition-colors duration-100
-                    ${index === highlightIndex
-                      ? 'bg-primary-50 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300'
-                      : 'text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700'
-                    }
-                    ${option.value === value ? 'font-medium text-primary-600 dark:text-primary-400' : ''}
-                  `}
-                >
-                  <span className="flex-1">{option.label}</span>
-                  {option.value === value && (
-                    <svg className="w-4 h-4 text-primary-500 dark:text-primary-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-                    </svg>
-                  )}
-                </div>
-              ))}
+              {options.map((option, index) => {
+                const isSelected = option.value === value
+                const isHighlighted = index === highlightIndex
+                return (
+                  <div
+                    key={option.value}
+                    data-option
+                    onClick={() => handleSelect(option.value)}
+                    onMouseEnter={() => setHighlightIndex(index)}
+                    className={[
+                      'flex items-center gap-2 px-3 py-2 text-sm cursor-pointer transition-colors duration-100',
+                      isHighlighted
+                        ? 'bg-[var(--surface-subtle)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]',
+                      isSelected ? 'font-medium text-[var(--accent-primary)]' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  >
+                    <span className="flex-1 truncate">{option.label}</span>
+                    {isSelected && (
+                      <FiCheck className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                    )}
+                  </div>
+                )
+              })}
             </div>
           </motion.div>
         )}

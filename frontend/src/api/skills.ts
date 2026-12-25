@@ -3,6 +3,7 @@ import type {
   Skill,
   SkillSuggestion,
   ExtractSkillRequest,
+  CreateSkillRequest,
   SkillQueryParams,
   SkillUpdateRequest,
   ActivityRequest,
@@ -31,6 +32,10 @@ export const skillsApi = {
   getSkill: (id: string) =>
     api.get<Skill>(`/skills/${id}`),
 
+  /** 手工创建 Skill */
+  createSkill: (data: CreateSkillRequest) =>
+    api.post<Skill>('/skills', data),
+
   updateSkill: (id: string, data: SkillUpdateRequest) =>
     api.put<Skill>(`/skills/${id}`, data),
 
@@ -41,11 +46,6 @@ export const skillsApi = {
 
   exportSkill: (id: string) =>
     api.post<{ content: string }>(`/skills/${id}/export`),
-
-  downloadSkill: (id: string) => {
-    const token = localStorage.getItem('accessToken') || sessionStorage.getItem('accessToken')
-    window.open(`/api/skills/${id}/export/download?token=${token}`, '_blank')
-  },
 
   // ---- Skill Suggestions (智能推荐) ----
 

@@ -1,108 +1,424 @@
-import { useState, useEffect } from 'react'
-import { createPortal } from 'react-dom'
-import SplitText from '@/components/effects/SplitText'
-import GradientText from '@/components/effects/GradientText'
-// import CircularGallery from '@/components/effects/CircularGallery'
-import FloatingLines from '@/components/effects/FloatingLines'
-import DotGrid from '@/components/effects/DotGrid'
-import './HomePage.css'
+import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import {
+  FiAlertCircle,
+  FiArrowRight,
+  FiArrowUpRight,
+  FiCode,
+  FiDatabase,
+  FiGitBranch,
+  FiLayers,
+  FiSearch,
+  FiSliders,
+} from 'react-icons/fi'
+import { useAuthStore } from '@/stores/authStore'
+import { settingsApi } from '@/api/settings'
+import { demosApi } from '@/api/demos'
+import { kbApi } from '@/api/kb'
+import { Badge } from '@/components/ui/Badge'
+import { Card } from '@/components/ui/Card'
+import type { Demo, KnowledgeBase } from '@/types/api'
+
+type ComposerMode = 'demo' | 'search'
+
+const FEATURE_CARDS = [
+  {
+    to: '/demos',
+    title: 'Demo 生成',
+    badge: 'ReAct Agent',
+    badgeVariant: 'accent' as const,
+    icon: FiCode,
+    description: '一句话描述需求，自动结合知识库与 Wiki 推理，流式输出带解释的可运行示例。',
+  },
+  {
+    to: '/knowledge',
+    title: '知识搜索',
+    badge: '本地 + Web',
+    badgeVariant: 'slate' as const,
+    icon: FiSearch,
+    description: '快速检索主流技术框架文档索引，并按需融合联网搜索结果。',
+  },
+  {
+    to: '/kb',
+    title: '知识库 RAG',
+    badge: '向量召回',
+    badgeVariant: 'sage' as const,
+    icon: FiDatabase,
+    description: '上传 Markdown、PDF 或 DOCX 文档自动切片与向量化，为代码生成注入私有上下文。',
+  },
+  {
+    to: '/wiki',
+    title: 'Wiki 知识图谱',
+    badge: '双链 · 3D',
+    badgeVariant: 'amber' as const,
+    icon: FiGitBranch,
+    description: '沉淀实体与概念关系为结构化双链笔记，按需开启 3D 图谱纵览知识脉络。',
+  },
+]
+
+const QUICK_START_STEPS = [
+  {
+    step: '01',
+    title: '配置 AI 服务',
+    desc: '接入 OpenAI、Anthropic、DeepSeek 或自建兼容接口。',
+    to: '/settings/ai',
+  },
+  {
+    step: '02',
+    title: '沉淀知识资产',
+    desc: '在知识库上传技术文档，或整理为可跳转的 Wiki 双链页。',
+    to: '/kb',
+  },
+  {
+    step: '03',
+    title: '生成并复用工作流',
+    desc: '在 Demo 工作台挂载知识或提炼 Skills 模板，反复高效复用。',
+    to: '/skills',
+  },
+]
+
+function getTimeGreeting(): string {
+  const hour = new Date().getHours()
+  if (hour < 6) return '夜深了'
+  if (hour < 12) return '早安'
+  if (hour < 18) return '下午好'
+  return '晚上好'
+}
 
 export function HomePage() {
-  const [isDark, setIsDark] = useState(false)
+  const navigate = useNavigate()
+  const { user, isAuthenticated } = useAuthStore()
+
+  const [mode, setMode] = useState<ComposerMode>('demo')
+  const [input, setInput] = useState('')
+  const [missingAiConfig, setMissingAiConfig] = useState(false)
+  const [recentDemos, setRecentDemos] = useState<Demo[]>([])
+  const [recentKbs, setRecentKbs] = useState<KnowledgeBase[]>([])
 
   useEffect(() => {
-    const checkDark = () => setIsDark(document.documentElement.classList.contains('dark'))
-    checkDark()
-    const observer = new MutationObserver(checkDark)
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => observer.disconnect()
-  }, [])
+    if (!isAuthenticated) {
+      setMissingAiConfig(false)
+      setRecentDemos([])
+      setRecentKbs([])
+      return
+    }
 
-  // const galleryItems = [
-  //   { image: '/images/gallery/demo_generation.png', text: 'Demo生成' },
-  //   { image: '/images/gallery/skills_building.png', text: 'skill构建' },
-  //   { image: '/images/gallery/knowledge_base.png', text: '知识库' },
-  //   { image: '/images/gallery/wiki_graph.png', text: 'wiki知识图谱' },
-  // ]
+    let cancelled = false
+    settingsApi
+      .getAllConfigs()
+      .then((configs) => {
+        if (!cancelled) setMissingAiConfig(configs.length === 0)
+      })
+      .catch(() => {})
+
+    demosApi
+      .getDemos({ page: 1, size: 3 })
+      .then((res) => {
+        if (!cancelled) setRecentDemos(res.records || [])
+      })
+      .catch(() => {})
+
+    kbApi
+      .getKbs()
+      .then((list) => {
+        if (!cancelled) setRecentKbs((list || []).slice(0, 3))
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
+  }, [isAuthenticated])
+
+  const submitQuery = () => {
+    const trimmed = input.trim()
+    if (!trimmed) {
+      navigate(mode === 'demo' ? '/demos' : '/knowledge')
+      return
+    }
+    if (mode === 'demo') {
+      navigate('/demos', { state: { initialPrompt: trimmed } })
+    } else {
+      navigate(`/knowledge?q=${encodeURIComponent(trimmed)}`, {
+        state: { initialQuery: trimmed },
+      })
+    }
+  }
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault()
+    submitQuery()
+  }
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      submitQuery()
+    }
+  }
+
+  const greetingName = user?.displayName?.trim()
+  const headline = greetingName
+    ? `${getTimeGreeting()}，${greetingName}`
+    : '今天想探索什么技术知识？'
 
   return (
-    <div className="home-wrapper relative w-full h-full flex flex-col">
-      {/* 背景层：暗色模式用 FloatingLines，亮色模式用 DotGrid */}
-      {createPortal(
-        <div style={{ position: 'fixed', top: 0, left: 0, width: '100vw', height: '100vh', zIndex: -1, pointerEvents: 'none', background: isDark ? '#0a0a1a' : 'transparent' }}>
-          {isDark ? (
-            <DotGrid
-              dotSize={10}
-              gap={15}
-              baseColor="#4338ca"
-              activeColor="#818cf8"
-              proximity={120}
-              shockRadius={250}
-              shockStrength={5}
-              resistance={750}
-              returnDuration={1.5}
-            />
-          ) : (
-            <FloatingLines
-              linesGradient={["#2563eb", "#7c3aed", "#db2777"]}
-              enabledWaves={['top', 'middle', 'bottom']}
-              lineCount={[15, 20, 15]}
-              lineDistance={[8, 6, 8]}
-              bendRadius={4.0}
-              bendStrength={-0.6}
-              parallax={true}
-              interactive={true}
-            />
-          )}
-        </div>,
-        document.body
+    <div className="max-w-[840px] mx-auto py-4 sm:py-8 space-y-9 animate-editorial-in">
+      {/* 未配置 AI 服务时的温和提醒条 */}
+      {isAuthenticated && missingAiConfig && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-sm">
+          <div className="flex items-center gap-2.5 text-[var(--accent-amber)] min-w-0">
+            <FiAlertCircle className="w-4 h-4 shrink-0" />
+            <span>尚未配置 AI 模型服务，配置后即可开启 Demo 流式生成与 Wiki 实体抽取。</span>
+          </div>
+          <Link
+            to="/settings/ai"
+            className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-amber)] hover:underline shrink-0"
+          >
+            <span>前往配置</span>
+            <FiArrowRight className="w-3.5 h-3.5" />
+          </Link>
+        </div>
       )}
 
-      <div className="home-page" style={{ position: 'relative', zIndex: 1 }}>
-        {/* === Hero 标题区域 === */}
-        <section className="home-hero" style={{ flexShrink: 0 }}>
-          <SplitText
-            text="DevKnowledge"
-            tag="h1"
-            className="home-hero__title"
-            delay={50}
-            from={{ opacity: 0, transform: 'translate3d(0,40px,0)' }}
-            to={{ opacity: 1, transform: 'translate3d(0,0,0)' }}
-            ease="power3.out"
-            threshold={0.2}
-            rootMargin="-50px"
-          />
-          <p className="home-hero__subtitle">
-            让知识不再遥远，让开发更有温度
-          </p>
-          <div className="home-hero__tagline">
-            <GradientText
-              className="home-hero__gradient-text"
-              colors={
-                isDark
-                  ? ['#818cf8', '#c084fc', '#f472b6', '#818cf8']
-                  : ['#f6f9f6', '#82ed3a', '#db2777', '#ebd125']
-              }
-              animationSpeed={4}
-              direction="horizontal"
-            >
-              致敬每一位坚持手搓的 coder
-            </GradientText>
-          </div>
-        </section>
+      {/* 静谧欢迎抬头 */}
+      <section className="text-center space-y-3 pt-2">
+        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+          <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)]" aria-hidden="true" />
+          <span>DevKnowledge 个人 AI 知识工作台</span>
+        </div>
 
-        {/* === 模块画廊区域（已注释） ===
-        <section style={{ flex: 1, position: 'relative', minHeight: 0 }}>
-          <CircularGallery
-            bend={3}
-            textColor="#ffffff"
-            borderRadius={0.05}
-            scrollEase={0.02}
-            items={galleryItems}
+        <h1 className="font-editorial text-[30px] sm:text-[34px] font-medium tracking-[-0.025em] leading-[1.2] text-[var(--text-primary)]">
+          {headline}
+        </h1>
+
+        <p className="text-[15px] text-[var(--text-secondary)] max-w-[540px] mx-auto leading-relaxed">
+          沉淀技术文档、构建可检索知识库与双链 Wiki，让每一次代码生成都有据可依。
+        </p>
+      </section>
+
+      {/* 类 Claude 温暖纸面快捷输入卡 */}
+      <section>
+        <form
+          onSubmit={handleSubmit}
+          className="rounded-2xl bg-[var(--surface-card)] border border-[var(--border-default)] shadow-[var(--shadow-card)] focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/15 transition-all duration-150 overflow-hidden"
+        >
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            rows={3}
+            placeholder={
+              mode === 'demo'
+                ? '描述你想生成的代码示例… 例如：用 React 19 + TypeScript 写一个带取消功能的搜索 Hook'
+                : '输入框架名或技术关键词，检索本地文档与联网资料…'
+            }
+            className="w-full px-5 pt-4 pb-2 bg-transparent text-[15px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] resize-none focus:outline-none leading-relaxed"
           />
+
+          <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)]/60">
+            {/* 模式切换胶囊 */}
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => setMode('demo')}
+                className={`px-3 py-1 rounded-[6px] text-xs font-medium transition-colors duration-150 cursor-pointer ${
+                  mode === 'demo'
+                    ? 'bg-[var(--surface-card)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                生成 Demo
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('search')}
+                className={`px-3 py-1 rounded-[6px] text-xs font-medium transition-colors duration-150 cursor-pointer ${
+                  mode === 'search'
+                    ? 'bg-[var(--surface-card)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                搜索知识
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="hidden sm:inline text-[11px] text-[var(--text-muted)]">
+                Enter 发送 · Shift+Enter 换行
+              </span>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--text-inverse)] text-xs font-medium transition-colors duration-150 cursor-pointer"
+              >
+                <span>{mode === 'demo' ? '进入工作台' : '立即检索'}</span>
+                <FiArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      {/* 核心功能卡片网格（1px 暖灰描边，克制 hover） */}
+      <section className="space-y-3.5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">核心模块</h2>
+          <Link
+            to="/skills"
+            className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--accent-primary)] transition-colors"
+          >
+            <FiLayers className="w-3.5 h-3.5" />
+            <span>Skills 工作流构建</span>
+            <FiArrowRight className="w-3 h-3" />
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {FEATURE_CARDS.map((item) => {
+            const Icon = item.icon
+            return (
+              <Link key={item.to} to={item.to} className="group block">
+                <Card hover padding="md" className="h-full flex flex-col justify-between gap-3">
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="w-9 h-9 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)] text-[var(--text-primary)] inline-flex items-center justify-center group-hover:border-[var(--border-default)] transition-colors">
+                        <Icon className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                      </div>
+                      <Badge variant={item.badgeVariant}>{item.badge}</Badge>
+                    </div>
+
+                    <div>
+                      <h3 className="text-[15px] font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] transition-colors duration-150">
+                        {item.title}
+                      </h3>
+                      <p className="mt-1 text-[13.5px] text-[var(--text-secondary)] leading-relaxed">
+                        {item.description}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-muted)] group-hover:text-[var(--accent-primary)] transition-colors duration-150">
+                    <span>打开</span>
+                    <FiArrowRight className="w-3.5 h-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
+                  </div>
+                </Card>
+              </Link>
+            )
+          })}
+        </div>
+      </section>
+
+      {/* 快速开始三步提示 */}
+      <section className="rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] p-5">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <FiSliders className="w-4 h-4 text-[var(--accent-primary)]" strokeWidth={1.75} />
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">快速开始</h2>
+          </div>
+          {!isAuthenticated && (
+            <Link
+              to="/login"
+              className="text-xs font-medium text-[var(--accent-primary)] hover:underline"
+            >
+              登录保存个人资产 →
+            </Link>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {QUICK_START_STEPS.map((item) => (
+            <Link
+              key={item.step}
+              to={item.to}
+              className="group p-3.5 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] transition-colors duration-150"
+            >
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="font-mono text-[11px] font-medium text-[var(--accent-primary)]">
+                  STEP {item.step}
+                </span>
+                <FiArrowUpRight className="w-3.5 h-3.5 text-[var(--text-muted)] group-hover:text-[var(--accent-primary)] transition-colors" />
+              </div>
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                {item.title}
+              </div>
+              <p className="mt-1 text-xs text-[var(--text-secondary)] leading-relaxed">
+                {item.desc}
+              </p>
+            </Link>
+          ))}
+        </div>
+      </section>
+
+      {/* 已登录且有历史记录时展示静谧最近动态 */}
+      {isAuthenticated && (recentDemos.length > 0 || recentKbs.length > 0) && (
+        <section className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <Card padding="md">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">最近 Demo</h2>
+              <Link
+                to="/demos"
+                className="text-xs text-[var(--text-muted)] hover:text-[var(--accent-primary)] transition-colors"
+              >
+                全部 →
+              </Link>
+            </div>
+            {recentDemos.length > 0 ? (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {recentDemos.map((demo) => (
+                  <Link
+                    key={demo.id}
+                    to="/demos"
+                    className="flex items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0 group"
+                  >
+                    <span className="text-[13.5px] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] truncate transition-colors">
+                      {demo.title || demo.prompt}
+                    </span>
+                    {demo.language && (
+                      <Badge variant="neutral" className="shrink-0">
+                        {demo.language}
+                      </Badge>
+                    )}
+                  </Link>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--text-muted)]">暂无 Demo 记录。</p>
+            )}
+          </Card>
+
+          <Card padding="md">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">我的知识库</h2>
+              <Link
+                to="/kb"
+                className="text-xs text-[var(--text-muted)] hover:text-[var(--accent-primary)] transition-colors"
+              >
+                管理 →
+              </Link>
+            </div>
+            {recentKbs.length > 0 ? (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {recentKbs.map((kb) => (
+                  <Link
+                    key={kb.id}
+                    to="/kb"
+                    className="flex items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0 group"
+                  >
+                    <span className="text-[13.5px] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] truncate transition-colors">
+                      {kb.name}
+                    </span>
+                    <span className="text-xs font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                      {kb.documentCount ?? 0} 篇
+                    </span>
+                  </Link>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--text-muted)]">还没有知识库，前往新建。</p>
+            )}
+          </Card>
         </section>
-        */}
-      </div>
+      )}
     </div>
   )
 }

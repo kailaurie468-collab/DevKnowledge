@@ -16,8 +16,20 @@ export interface PageResponse<T> {
 }
 
 export const demosApi = {
-  generate: (request: GenerateDemoRequest) =>
-    (signal: AbortSignal) => api.stream('/demos/generate', request, signal),
+  /** 流式生成 Demo（支持透传 retrievalSource 与 skillId） */
+  generate: (request: GenerateDemoRequest) => {
+    const payload: GenerateDemoRequest = {
+      prompt: request.prompt,
+      ...(request.frameworkId ? { frameworkId: request.frameworkId } : {}),
+      ...(request.language ? { language: request.language } : {}),
+      ...(request.maxIterations !== undefined ? { maxIterations: request.maxIterations } : {}),
+      ...(request.kbId ? { kbId: request.kbId } : {}),
+      ...(request.topK !== undefined ? { topK: request.topK } : {}),
+      ...(request.retrievalSource ? { retrievalSource: request.retrievalSource } : {}),
+      ...(request.skillId ? { skillId: request.skillId } : {}),
+    }
+    return (signal: AbortSignal) => api.stream('/demos/generate', payload, signal)
+  },
 
   getDemos: (params?: DemoPageParams) => {
     const qs = new URLSearchParams()

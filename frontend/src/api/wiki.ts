@@ -112,6 +112,12 @@ export const wikiApi = {
     api.post<WikiLintResult>('/wiki/lint'),
 
   /**
+   * 从知识库导入已就绪文档到 Wiki（后端校验归属并读取库内正文，不透传正文参数）
+   */
+  importFromKb: (kbDocId: string) =>
+    api.post<WikiUploadResponse>(`/wiki/import/${encodeURIComponent(kbDocId)}`),
+
+  /**
    * 删除文档
    */
   deleteDocument: (docId: string) =>
