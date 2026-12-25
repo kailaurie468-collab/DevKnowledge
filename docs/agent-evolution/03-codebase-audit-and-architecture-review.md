@@ -1,6 +1,6 @@
 # DevKnowledge 现状架构与代码深度审计报告
 
-系列导航：[README.md](README.md) ｜ [01-frontier-agent-and-harness.md](01-frontier-agent-and-harness.md) ｜ [02-rag-and-eval-system.md](02-rag-and-eval-system.md) ｜ [03-codebase-audit-and-architecture-review.md](03-codebase-audit-and-architecture-review.md)（本篇） ｜ [04-tech-stack-and-roadmap.md](04-tech-stack-and-roadmap.md) ｜ [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md) ｜ [06-glossary-plain-chinese.md（术语大白话词典）](06-glossary-plain-chinese.md)
+系列导航：[README.md](README.md) ｜ [01-frontier-agent-and-harness.md](01-frontier-agent-and-harness.md) ｜ [02-rag-and-eval-system.md](02-rag-and-eval-system.md) ｜ [03-codebase-audit-and-architecture-review.md](03-codebase-audit-and-architecture-review.md)（本篇） ｜ [04-tech-stack-and-roadmap.md](04-tech-stack-and-roadmap.md) ｜ [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md) ｜ [06-glossary-plain-chinese.md（术语大白话词典）](06-glossary-plain-chinese.md) ｜ [07-problem-solving-casebook.md（场景难点实践录）](07-problem-solving-casebook.md)
 
 ---
 

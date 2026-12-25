@@ -1,6 +1,6 @@
 # 前沿 Agent、RAG 与工程术语大白话词典
 
-> 系列文档导航：[总览与导航](README.md) ｜ [01 前沿 Agent 与 Harness 手册](01-frontier-agent-and-harness.md) ｜ [02 RAG 进阶与评估体系指南](02-rag-and-eval-system.md) ｜ [03 现状架构与代码审计](03-codebase-audit-and-architecture-review.md) ｜ [04 技术栈扩充与演进路线图](04-tech-stack-and-roadmap.md) ｜ [05 知识库全范式与向量检索选型](05-knowledge-paradigms-and-vector-db.md) ｜ **06 术语大白话词典（本文）**
+> 系列文档导航：[总览与导航](README.md) ｜ [01 前沿 Agent 与 Harness 手册](01-frontier-agent-and-harness.md) ｜ [02 RAG 进阶与评估体系指南](02-rag-and-eval-system.md) ｜ [03 现状架构与代码审计](03-codebase-audit-and-architecture-review.md) ｜ [04 技术栈扩充与演进路线图](04-tech-stack-and-roadmap.md) ｜ [05 知识库全范式与向量检索选型](05-knowledge-paradigms-and-vector-db.md) ｜ **06 术语大白话词典（本文）** ｜ [07 场景难点与解决实践录](07-problem-solving-casebook.md)
 
 本词典是 DevKnowledge 演进系列文档（README 及 01 至 05 号文档）的随身白话工具书，共收录 **142 组核心词条（覆盖 230+ 个高频术语、英文缩写、数据库概念、评测指标、安全漏洞与开源协议）**。
 

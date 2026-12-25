@@ -1,6 +1,6 @@
 # 知识库全范式演进、向量数据库选型与中文代码分词根治指南
 
-> 系列文档导航：[总览与导航](README.md) ｜ [01 前沿 Agent 与 Harness 手册](01-frontier-agent-and-harness.md) ｜ [02 RAG 进阶与评估体系指南](02-rag-and-eval-system.md) ｜ [03 现状架构与代码审计](03-codebase-audit-and-architecture-review.md) ｜ [04 技术栈扩充与演进路线图](04-tech-stack-and-roadmap.md) ｜ **05 知识库全范式与向量检索选型（本文）** ｜ [06 术语大白话词典](06-glossary-plain-chinese.md)
+> 系列文档导航：[总览与导航](README.md) ｜ [01 前沿 Agent 与 Harness 手册](01-frontier-agent-and-harness.md) ｜ [02 RAG 进阶与评估体系指南](02-rag-and-eval-system.md) ｜ [03 现状架构与代码审计](03-codebase-audit-and-architecture-review.md) ｜ [04 技术栈扩充与演进路线图](04-tech-stack-and-roadmap.md) ｜ **05 知识库全范式与向量检索选型（本文）** ｜ [06 术语大白话词典](06-glossary-plain-chinese.md) ｜ [07 场景难点与解决实践录](07-problem-solving-casebook.md)
 
 > 本文为三模型深度调研与交叉评审（Gemini Neon XHigh × Gemini Carbon High × Gemini Helium XHigh）的最终融合定案，全部结论均以 DevKnowledge 真实后端源码（Spring Boot 3.3.0 WebFlux + Java 17 + MyBatis Plus 3.5.7 + PostgreSQL 16.15 / pgvector 0.8.6 + Flyway V22）、React 19.1 前端及 2025-2026 最新生态与开源协议核验为事实锚点，与系列其余 5 篇文档保持 100% 架构口径一致。
 

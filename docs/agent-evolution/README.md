@@ -15,6 +15,7 @@
 | [04-tech-stack-and-roadmap.md](04-tech-stack-and-roadmap.md) | 技术栈扩充方案与可执行 TODO 路线图 | 获取后端 AI/检索/缓存/MCP/可观测/前端沙箱选型决策矩阵、既有计划衔接说明，以及可直接拆解为迭代任务的四阶段 TODO 清单 |
 | [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md) | 知识库全范式演进、向量数据库选型与中文代码分词根治指南 | 掌握 RAG vs LLM Wiki 与 7 大前沿知识库范式、PG vs 专业向量库分规模阈值、中文与代码分词源码根因及三模型交叉评审 6 大争议终局定案 |
 | [06-glossary-plain-chinese.md](06-glossary-plain-chinese.md) | 前沿 Agent、RAG 与工程术语大白话词典 | 遇到生僻英文缩写、架构概念、数据库/检索术语、评测指标、安全漏洞或开源协议随时查阅，142 组词条全部「一句话大白话 + 类比 + 项目落点」零套娃拆解 |
+| [07-problem-solving-casebook.md](07-problem-solving-casebook.md) | 场景问题、技术难点与解决实践录 | 沉淀本项目 5 个真实历史踩坑复盘与后续四阶段 14 个核心场景难点 TODO 复盘总账，提供标准七段式复盘模板与持续沉淀纪律，适用于工程复盘与项目面试/分享 |
 
 ### 推荐阅读顺序
 
@@ -22,6 +23,7 @@
 2. **系统补课前沿体系（架构学习路线）**：[README.md](README.md) → [01-frontier-agent-and-harness.md](01-frontier-agent-and-harness.md) → [02-rag-and-eval-system.md](02-rag-and-eval-system.md) → [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md) → 再回到 [03-codebase-audit-and-architecture-review.md](03-codebase-audit-and-architecture-review.md) 与 [04-tech-stack-and-roadmap.md](04-tech-stack-and-roadmap.md) 对照落地。
 3. **专项攻克评估与检索痛点（RAG 与分词路线）**：[03-codebase-audit-and-architecture-review.md](03-codebase-audit-and-architecture-review.md)（P0-13 及 P1-04 至 P1-07）→ [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md)（中文代码分词根治与三模型定案）→ [02-rag-and-eval-system.md](02-rag-and-eval-system.md) → [04-tech-stack-and-roadmap.md](04-tech-stack-and-roadmap.md)（Phase 1 评估冷启动与 Phase 2 检索深化）。
 4. **随时查词与零门槛伴读（随身工具书）**：阅读上述任意文档遇到陌生术语或英文缩写（如 Harness、KV Cache、BM25/IDF、HNSW、CaMeL、Pass^k、IDOR、AGPL-3.0 等），随时跳转 [06-glossary-plain-chinese.md](06-glossary-plain-chinese.md) 按 Ctrl+F 或顶部首字母索引 10 秒看懂。
+5. **踩坑复盘与面试/分享沉淀（实战案例路线）**：回顾项目已解决的 5 个真实核心难题（BM25 零召回、Embedding 200 OK 缓冲溢出、RAG 1.6% 相似度假象、WebFlux 流式治理、AST 切分与可重试），或按阶段攻克并沉淀后续 14 个场景难点，直接阅读并持续维护 [07-problem-solving-casebook.md](07-problem-solving-casebook.md)。
 
 ---
 
