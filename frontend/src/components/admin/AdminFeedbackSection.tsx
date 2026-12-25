@@ -5,10 +5,17 @@ import {
   type AdminPageResponse,
   type FeedbackStatus,
 } from '@/api/admin'
-import { Pager, feedbackStatusClass, feedbackStatusLabel, formatDate, handleAdminError } from './shared'
+import { Badge, Button, Card } from '@/components/ui'
 import { useNotify } from '@/stores/notify'
+import {
+  Pager,
+  feedbackStatusLabel,
+  feedbackStatusVariant,
+  formatDate,
+  notifyAdminError,
+} from './shared'
 
-const feedbackStatusTabs = [undefined, 'NEW', 'IN_PROGRESS', 'RESOLVED'] as const
+const FEEDBACK_STATUS_TABS = [undefined, 'NEW', 'IN_PROGRESS', 'RESOLVED'] as const
 
 /** 后台-反馈：状态筛选 + 流转 + 分页 */
 export function AdminFeedbackSection() {
@@ -17,18 +24,19 @@ export function AdminFeedbackSection() {
   const [loading, setLoading] = useState(true)
   const [status, setStatus] = useState<FeedbackStatus | undefined>(undefined)
   const [pageNum, setPageNum] = useState(1)
+  const [updatingId, setUpdatingId] = useState<string | null>(null)
 
-  // tab / 页码变化时重新加载
   useEffect(() => {
     setLoading(true)
     adminApi
       .feedback(pageNum, 20, status)
       .then(setFeedbackPage)
-      .catch(error => notify(handleAdminError(error, '反馈加载失败'), 'error'))
+      .catch(error => notifyAdminError(error, '反馈加载失败', notify))
       .finally(() => setLoading(false))
   }, [status, pageNum, notify])
 
   const handleStatus = (id: string, next: FeedbackStatus) => {
+    setUpdatingId(id)
     adminApi
       .updateFeedbackStatus(id, next)
       .then(() => {
@@ -36,88 +44,122 @@ export function AdminFeedbackSection() {
         return adminApi.feedback(pageNum, 20, status)
       })
       .then(setFeedbackPage)
-      .catch(err => notify(err instanceof Error ? err.message : '状态更新失败', 'error'))
+      .catch(err => notifyAdminError(err, '状态更新失败', notify))
+      .finally(() => setUpdatingId(null))
   }
 
   const items = feedbackPage?.items || []
 
   return (
-    <section className="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-lg font-medium text-gray-900 dark:text-gray-100">用户反馈</h2>
-        <div className="flex gap-1 text-sm">
-          {feedbackStatusTabs.map(tab => (
-            <button
-              key={tab ?? 'all'}
-              type="button"
-              onClick={() => {
-                setStatus(tab)
-                setPageNum(1)
-              }}
-              className={`rounded-md px-3 py-1 transition-colors ${
-                status === tab
-                  ? 'bg-primary-600 text-white'
-                  : 'text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800'
-              }`}
-            >
-              {tab === undefined ? '全部' : feedbackStatusLabel(tab)}
-            </button>
-          ))}
+    <Card padding="none" className="overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]">
+        <div className="flex items-center gap-2">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">用户反馈</h2>
+          {feedbackPage && (
+            <Badge variant="neutral" size="sm">
+              {feedbackPage.total} 条
+            </Badge>
+          )}
+        </div>
+
+        {/* 克制分段筛选控件 */}
+        <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
+          {FEEDBACK_STATUS_TABS.map(tab => {
+            const active = status === tab
+            return (
+              <button
+                key={tab ?? 'all'}
+                type="button"
+                onClick={() => {
+                  setStatus(tab)
+                  setPageNum(1)
+                }}
+                className={[
+                  'px-3 py-1 rounded-md text-xs transition-all duration-150 cursor-pointer whitespace-nowrap',
+                  active
+                    ? 'bg-[var(--surface-card)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-card)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                {tab === undefined ? '全部' : feedbackStatusLabel(tab)}
+              </button>
+            )
+          })}
         </div>
       </div>
+
       {items.length === 0 && !loading ? (
-        <p className="text-sm text-gray-500">暂无反馈记录</p>
+        <p className="py-10 text-center text-sm text-[var(--text-muted)]">暂无反馈记录</p>
       ) : (
-        <div className="space-y-3">
-          {items.map(item => (
-            <article key={item.id} className="rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-800/70">
-              <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
-                <span>{item.feedbackType}</span>
-                <span className={feedbackStatusClass(item.status)}>
-                  {feedbackStatusLabel(item.status)}
-                </span>
-                <span>{formatDate(item.createdAt)}</span>
-              </div>
-              <p className="mt-1 whitespace-pre-wrap text-gray-800 dark:text-gray-200">
-                {item.content}
-              </p>
-              {item.contact && <p className="mt-1 text-xs text-gray-500">联系方式：{item.contact}</p>}
-              <div className="mt-2 flex flex-wrap gap-2">
-                {item.status === 'NEW' && (
-                  <button
-                    type="button"
-                    onClick={() => handleStatus(item.id, 'IN_PROGRESS')}
-                    className="rounded-md border border-gray-300 px-2 py-1 text-xs text-gray-600 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-800"
-                  >
-                    标记处理中
-                  </button>
+        <div className="divide-y divide-[var(--border-subtle)]">
+          {items.map(item => {
+            const isUpdating = updatingId === item.id
+            return (
+              <article key={item.id} className="px-5 py-4 space-y-2.5 text-sm">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Badge variant="neutral" size="sm">
+                    {item.feedbackType}
+                  </Badge>
+                  <Badge variant={feedbackStatusVariant(item.status)} size="sm" dot pill>
+                    {feedbackStatusLabel(item.status)}
+                  </Badge>
+                  <span className="text-[var(--text-muted)] tabular-nums ml-auto">
+                    {formatDate(item.createdAt)}
+                  </span>
+                </div>
+
+                <p className="whitespace-pre-wrap text-[var(--text-primary)] leading-relaxed">
+                  {item.content}
+                </p>
+
+                {item.contact && (
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    联系方式：<span className="font-mono">{item.contact}</span>
+                  </p>
                 )}
-                {item.status !== 'RESOLVED' && (
-                  <button
-                    type="button"
-                    onClick={() => handleStatus(item.id, 'RESOLVED')}
-                    className="rounded-md border border-green-300 px-2 py-1 text-xs text-green-700 hover:bg-green-50 dark:border-green-800 dark:text-green-400 dark:hover:bg-green-900/20"
-                  >
-                    标记已解决
-                  </button>
-                )}
-                {item.status !== 'NEW' && (
-                  <button
-                    type="button"
-                    onClick={() => handleStatus(item.id, 'NEW')}
-                    className="rounded-md border border-gray-300 px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-400 dark:hover:bg-gray-800"
-                  >
-                    重新打开
-                  </button>
-                )}
-              </div>
-            </article>
-          ))}
+
+                <div className="pt-1 flex flex-wrap items-center gap-2">
+                  {item.status === 'NEW' && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={isUpdating}
+                      onClick={() => handleStatus(item.id, 'IN_PROGRESS')}
+                    >
+                      标记处理中
+                    </Button>
+                  )}
+                  {item.status !== 'RESOLVED' && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={isUpdating}
+                      className="text-[var(--accent-sage)] border-[var(--accent-sage-border)] hover:bg-[var(--accent-sage-soft)]"
+                      onClick={() => handleStatus(item.id, 'RESOLVED')}
+                    >
+                      标记已解决
+                    </Button>
+                  )}
+                  {item.status !== 'NEW' && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={isUpdating}
+                      onClick={() => handleStatus(item.id, 'NEW')}
+                    >
+                      重新打开
+                    </Button>
+                  )}
+                </div>
+              </article>
+            )
+          })}
         </div>
       )}
+
       {feedbackPage && feedbackPage.totalPages > 0 && (
         <Pager pageInfo={feedbackPage} loading={loading} onPage={setPageNum} />
       )}
-    </section>
+    </Card>
   )
 }

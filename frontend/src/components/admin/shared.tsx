@@ -1,14 +1,29 @@
+import { ApiError } from '@/api/client'
 import type { AdminPageResponse } from '@/api/admin'
+import { Button, type BadgeVariant } from '@/components/ui'
 
 /** 后台区块共用：分页条 / 日期格式化 / 反馈状态展示 / 403 处理 */
 
-/** 403 时通知 AdminPage 壳统一弹回首页（非管理员访问子路由） */
-export function handleAdminError(error: unknown, fallback: string): string {
-  const message = error instanceof Error ? error.message : fallback
-  if (/\b403\b/i.test(message) || /forbidden/i.test(message)) {
-    window.dispatchEvent(new CustomEvent('admin-access-denied'))
+export function isAdminForbiddenError(error: unknown): boolean {
+  if (error instanceof ApiError && error.status === 403) {
+    return true
   }
-  return message
+  const message = error instanceof Error ? error.message : ''
+  return /\b403\b/i.test(message) || /forbidden/i.test(message) || message.includes('管理员权限')
+}
+
+/** 403 时通知 AdminPage 壳统一弹回首页并避免各子组件重复弹窗；非 403 正常提示错误 */
+export function notifyAdminError(
+  error: unknown,
+  fallback: string,
+  notify: (message: string, type?: 'success' | 'error' | 'info' | 'warning') => void
+): void {
+  if (isAdminForbiddenError(error)) {
+    window.dispatchEvent(new CustomEvent('admin-access-denied'))
+    return
+  }
+  const message = error instanceof Error ? error.message : fallback
+  notify(message, 'error')
 }
 
 export function Pager({
@@ -21,27 +36,27 @@ export function Pager({
   onPage: (page: number) => void
 }) {
   return (
-    <div className="mt-4 flex items-center justify-between border-t border-gray-100 pt-3 text-sm dark:border-gray-800">
-      <span className="text-gray-500 dark:text-gray-400">
-        第 {pageInfo.page} / {pageInfo.totalPages} 页，共 {pageInfo.total} 条
+    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)] text-xs">
+      <span className="text-[var(--text-secondary)] tabular-nums">
+        第 {pageInfo.page} / {pageInfo.totalPages} 页 · 共 {pageInfo.total} 条
       </span>
-      <div className="flex gap-2">
-        <button
-          type="button"
+      <div className="flex items-center gap-2">
+        <Button
+          variant="secondary"
+          size="sm"
           disabled={!pageInfo.hasPrevious || loading}
           onClick={() => onPage(pageInfo.page - 1)}
-          className="rounded-md border border-gray-300 px-3 py-1.5 text-gray-600 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-300"
         >
           上一页
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
           disabled={!pageInfo.hasNext || loading}
           onClick={() => onPage(pageInfo.page + 1)}
-          className="rounded-md border border-gray-300 px-3 py-1.5 text-gray-600 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-300"
         >
           下一页
-        </button>
+        </Button>
       </div>
     </div>
   )
@@ -52,16 +67,15 @@ export function formatDate(value: string) {
 }
 
 export function feedbackStatusLabel(status: string) {
-  if (status === 'NEW') return '新'
+  if (status === 'NEW') return '新反馈'
   if (status === 'IN_PROGRESS') return '处理中'
   if (status === 'RESOLVED') return '已解决'
   return status
 }
 
-export function feedbackStatusClass(status: string) {
-  if (status === 'NEW')
-    return 'rounded-full bg-blue-100 px-2 py-0.5 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'
-  if (status === 'IN_PROGRESS')
-    return 'rounded-full bg-amber-100 px-2 py-0.5 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400'
-  return 'rounded-full bg-green-100 px-2 py-0.5 text-green-700 dark:bg-green-900/30 dark:text-green-400'
+export function feedbackStatusVariant(status: string): BadgeVariant {
+  if (status === 'NEW') return 'slate'
+  if (status === 'IN_PROGRESS') return 'amber'
+  if (status === 'RESOLVED') return 'sage'
+  return 'neutral'
 }

@@ -3,6 +3,16 @@ import { reportClientError } from '@/utils/errorReporting'
 const API_BASE = '/api'
 const CLIENT_VERSION = import.meta.env.VITE_APP_VERSION || 'dev'
 
+/** 带 HTTP 状态码的业务请求异常，便于上层按 403/404 等状态精准分流 */
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 interface RequestConfig extends RequestInit {
   params?: Record<string, string>
 }
@@ -61,7 +71,7 @@ class ApiClient {
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ message: response.statusText }))
-      const message = error.message || `HTTP ${response.status}`
+      const message = error.message || error.error || `HTTP ${response.status}`
       if (response.status >= 500 || response.status === 408 || response.status === 429) {
         reportClientError({
           requestId,
@@ -70,7 +80,7 @@ class ApiClient {
           stage: 'http',
         })
       }
-      throw new Error(message)
+      throw new ApiError(message, response.status)
     }
 
     if (response.status === 204) {
