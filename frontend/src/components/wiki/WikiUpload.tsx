@@ -1,138 +1,219 @@
-import { useState, useRef } from 'react'
+import { useState, useRef, type DragEvent } from 'react'
+import {
+  FiAlertCircle,
+  FiCheckCircle,
+  FiFileText,
+  FiFolder,
+  FiUploadCloud,
+} from 'react-icons/fi'
 import { wikiApi } from '@/api/wiki'
+import { Button, Card } from '@/components/ui'
 import type { WikiUploadResponse } from '@/types/wiki'
 
-interface WikiUploadProps {
+export interface WikiUploadProps {
   onUploadSuccess: (result: WikiUploadResponse) => void
 }
 
+const ACCEPTED_EXTENSIONS = ['.md', '.txt', '.pdf', '.docx']
+
 export function WikiUpload({ onUploadSuccess }: WikiUploadProps) {
   const [uploading, setUploading] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [successMsg, setSuccessMsg] = useState<string | null>(null)
+
   const fileInputRef = useRef<HTMLInputElement>(null)
   const vaultInputRef = useRef<HTMLInputElement>(null)
 
-  // 单文件上传
-  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-
+  const processSingleFile = async (file: File) => {
     setUploading(true)
     setError(null)
+    setSuccessMsg(null)
 
     try {
       const result = await wikiApi.uploadDocument(file)
-      // 后端对摄取失败也返回 200 + status=error，必须显式提示，否则用户看不到任何反馈
+      // 后端对摄取失败也返回 200 + status=error，必须显式提示，避免静默吞错
       if (result.status === 'error') {
         setError(result.message || '文档处理失败')
       } else {
+        setSuccessMsg(`「${result.filename || file.name}」已提交并纳入 Wiki 索引`)
         onUploadSuccess(result)
       }
-      if (fileInputRef.current) fileInputRef.current.value = ''
     } catch (err) {
       setError(err instanceof Error ? err.message : '上传失败')
     } finally {
       setUploading(false)
+      if (fileInputRef.current) fileInputRef.current.value = ''
     }
   }
 
-  // 目录上传（Obsidian vault）
+  // 单文件选择
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    await processSingleFile(file)
+  }
+
+  // 拖拽上传单文件
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    if (!uploading) setDragActive(true)
+  }
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setDragActive(false)
+  }
+
+  const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setDragActive(false)
+    if (uploading) return
+    const file = e.dataTransfer.files?.[0]
+    if (!file) return
+    await processSingleFile(file)
+  }
+
+  // Obsidian Vault 目录上传
   const handleVaultSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || [])
     if (files.length === 0) return
 
     setUploading(true)
     setError(null)
+    setSuccessMsg(null)
 
     try {
-      const mdFiles = files.filter(f => f.name.endsWith('.md'))
+      const mdFiles = files.filter((f) => f.name.toLowerCase().endsWith('.md'))
       if (mdFiles.length === 0) {
-        setError('目录中没有找到 .md 文件')
+        setError('所选目录中未找到 .md Markdown 文件')
         return
       }
       const results = await wikiApi.uploadVault(mdFiles)
-      // 部分文件摄取失败时：失败的显式提示，成功的正常刷新
-      const failed = results.filter(r => r.status === 'error')
+      const failed = results.filter((r) => r.status === 'error')
+      const succeeded = results.filter((r) => r.status !== 'error')
+
       if (failed.length > 0) {
         setError(`${failed.length} 个文件处理失败：${failed[0].message || '未知错误'}`)
       }
-      const succeeded = results.filter(r => r.status !== 'error')
       if (succeeded.length > 0) {
-        succeeded.forEach(r => onUploadSuccess(r))
+        setSuccessMsg(`成功导入 ${succeeded.length} 篇 Markdown 笔记`)
+        succeeded.forEach((r) => onUploadSuccess(r))
       }
-      if (vaultInputRef.current) vaultInputRef.current.value = ''
     } catch (err) {
-      setError(err instanceof Error ? err.message : '上传失败')
+      setError(err instanceof Error ? err.message : '目录上传失败')
     } finally {
       setUploading(false)
+      if (vaultInputRef.current) vaultInputRef.current.value = ''
     }
   }
 
+  const directoryAttrs = { webkitdirectory: '' } as Record<string, string>
+
   return (
-    <div className="space-y-2">
-      <div className="flex space-x-2">
-        {/* 单文件上传 */}
-        <label className={`flex-1 flex items-center justify-center px-3 py-2 rounded-lg cursor-pointer transition-colors text-sm ${
-          uploading
-            ? 'bg-gray-400 cursor-not-allowed'
-            : 'bg-primary-600 hover:bg-primary-700 text-white'
-        }`}>
-          <svg className="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-          </svg>
-          上传文档
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* 单文档上传（支持拖拽） */}
+        <Card padding="md" className="flex flex-col justify-between gap-4">
+          <div
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            className={`rounded-xl border border-dashed p-5 text-center transition-colors duration-150 ${
+              dragActive
+                ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]/50'
+                : 'border-[var(--border-strong)] bg-[var(--surface-elevated)]'
+            }`}
+          >
+            <div className="w-10 h-10 rounded-xl bg-[var(--surface-card)] border border-[var(--border-subtle)] text-[var(--accent-primary)] inline-flex items-center justify-center mx-auto mb-3">
+              <FiUploadCloud className="w-5 h-5" />
+            </div>
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+              上传单篇技术文档
+            </h3>
+            <p className="mt-1 text-xs text-[var(--text-secondary)] leading-relaxed">
+              拖拽文件至此处或点击选择，自动抽取实体、概念并建立双向链接。
+            </p>
+            <p className="mt-2 text-[11px] font-mono text-[var(--text-muted)]">
+              支持 {ACCEPTED_EXTENSIONS.join(' / ')}
+            </p>
+          </div>
+
           <input
             ref={fileInputRef}
             type="file"
             className="hidden"
             onChange={handleFileSelect}
-            accept=".md,.txt,.pdf,.docx"
+            accept={ACCEPTED_EXTENSIONS.join(',')}
             disabled={uploading}
           />
-        </label>
 
-        {/* Vault 目录上传 */}
-        <label className={`flex-1 flex items-center justify-center px-3 py-2 rounded-lg cursor-pointer transition-colors text-sm ${
-          uploading
-            ? 'bg-gray-400 cursor-not-allowed'
-            : 'bg-purple-600 hover:bg-purple-700 text-white'
-        }`}>
-          <svg className="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
-          </svg>
-          上传 Vault
+          <Button
+            variant="primary"
+            size="md"
+            fullWidth
+            loading={uploading}
+            icon={<FiFileText className="w-4 h-4" />}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {uploading ? '正在摄取与解析…' : '选择文档上传'}
+          </Button>
+        </Card>
+
+        {/* Obsidian Vault 目录导入 */}
+        <Card padding="md" className="flex flex-col justify-between gap-4">
+          <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-elevated)] p-5 text-center">
+            <div className="w-10 h-10 rounded-xl bg-[var(--surface-card)] border border-[var(--border-subtle)] text-[var(--accent-slate)] inline-flex items-center justify-center mx-auto mb-3">
+              <FiFolder className="w-5 h-5" />
+            </div>
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+              批量导入 Obsidian Vault
+            </h3>
+            <p className="mt-1 text-xs text-[var(--text-secondary)] leading-relaxed">
+              选择本地笔记目录，自动扫描其中的 Markdown 文件并批量构建知识图谱。
+            </p>
+            <p className="mt-2 text-[11px] font-mono text-[var(--text-muted)]">
+              自动过滤仅导入 .md 笔记文件
+            </p>
+          </div>
+
           <input
             ref={vaultInputRef}
             type="file"
             className="hidden"
             onChange={handleVaultSelect}
-            // @ts-ignore - webkitdirectory 非标准属性
-            webkitdirectory=""
             multiple
             disabled={uploading}
+            {...directoryAttrs}
           />
-        </label>
+
+          <Button
+            variant="secondary"
+            size="md"
+            fullWidth
+            disabled={uploading}
+            icon={<FiFolder className="w-4 h-4" />}
+            onClick={() => vaultInputRef.current?.click()}
+          >
+            选择目录导入
+          </Button>
+        </Card>
       </div>
 
-      {uploading && (
-        <div className="flex items-center text-sm text-gray-600">
-          <svg className="animate-spin w-4 h-4 mr-2" fill="none" viewBox="0 0 24 24">
-            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-          </svg>
-          正在处理...
+      {/* 状态反馈条 */}
+      {successMsg && (
+        <div className="flex items-start gap-2.5 px-4 py-3 rounded-xl bg-[var(--accent-sage-soft)] border border-[var(--accent-sage-border)] text-sm text-[var(--accent-sage)]">
+          <FiCheckCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{successMsg}</span>
         </div>
       )}
 
       {error && (
-        <div className="text-sm text-red-600 bg-red-50 px-3 py-2 rounded">
-          {error}
+        <div className="flex items-start gap-2.5 px-4 py-3 rounded-xl bg-[var(--accent-danger-soft)] border border-[var(--accent-danger-border)] text-sm text-[var(--accent-danger)]">
+          <FiAlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span className="break-words">{error}</span>
         </div>
       )}
-
-      <p className="text-xs text-gray-500">
-        支持单文件或 Obsidian vault 目录上传
-      </p>
     </div>
   )
 }

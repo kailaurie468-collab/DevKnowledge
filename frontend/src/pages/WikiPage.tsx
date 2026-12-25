@@ -1,40 +1,203 @@
-import { useState, useEffect, useCallback } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import {
+  FiAlertCircle,
+  FiAlertTriangle,
+  FiArrowLeft,
+  FiBookOpen,
+  FiCheckCircle,
+  FiCpu,
+  FiFileText,
+  FiGitBranch,
+  FiLink,
+  FiMenu,
+  FiPlus,
+  FiRefreshCw,
+  FiSearch,
+  FiShield,
+  FiTag,
+  FiTrash2,
+  FiUpload,
+  FiX,
+} from 'react-icons/fi'
 import { wikiApi } from '@/api/wiki'
+import { useNotify } from '@/stores/notify'
 import { WikiUpload } from '@/components/wiki/WikiUpload'
-import { WikiGraph3D } from '@/components/wiki/WikiGraph3D'
-import type { WikiIndexEntry, WikiGraphData, WikiLintResult, WikiFailedDocument } from '@/types/wiki'
+import { WikiGraphErrorBoundary } from '@/components/wiki/WikiGraphErrorBoundary'
+import {
+  Badge,
+  Button,
+  Card,
+  ConfirmDialog,
+  MarkdownView,
+  parseFrontmatter,
+} from '@/components/ui'
+import type { BadgeVariant } from '@/components/ui'
+import type {
+  WikiFailedDocument,
+  WikiGraphData,
+  WikiIndexEntry,
+  WikiLintResult,
+} from '@/types/wiki'
+
+/** 按需懒加载 3D 图谱（避免将 Three.js 930KB 捆绑进 WikiPage 主 chunk） */
+const WikiGraph3D = lazy(() =>
+  import('@/components/wiki/WikiGraph3D').then((m) => ({ default: m.WikiGraph3D }))
+)
+
+type WikiTab = 'content' | 'graph' | 'upload' | 'lint'
+type CategoryFilter = 'all' | 'entity' | 'concept' | 'source'
+
+interface DeleteConfirmState {
+  type: 'document' | 'failed'
+  docId: string
+  label: string
+}
+
+const CATEGORY_META: Record<string, { label: string; badge: BadgeVariant }> = {
+  entity: { label: '实体', badge: 'slate' },
+  concept: { label: '概念', badge: 'sage' },
+  source: { label: '来源', badge: 'amber' },
+  summary: { label: '摘要', badge: 'neutral' },
+}
+
+const FRONTMATTER_KEY_LABELS: Record<string, string> = {
+  type: '类型',
+  category: '分类',
+  tags: '标签',
+  sources: '来源',
+  source: '来源',
+  created: '创建于',
+  createdAt: '创建于',
+  updated: '更新于',
+  updatedAt: '更新于',
+  author: '作者',
+  aliases: '别名',
+  related: '关联',
+  status: '状态',
+}
+
+function normalizeWikiKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/\.md$/i, '')
+    .toLowerCase()
+}
+
+function getBaseName(path: string): string {
+  const normalized = normalizeWikiKey(path)
+  const idx = normalized.lastIndexOf('/')
+  return idx === -1 ? normalized : normalized.slice(idx + 1)
+}
+
+/**
+ * 解析 [[目标]] 对应的 Wiki 页面条目：
+ * 优先级：pagePath 精确匹配 -> title 忽略大小写 -> 文件名去目录与 .md -> 空格/连字符归一匹配
+ */
+function findWikiPageByTarget(pages: WikiIndexEntry[], target: string): WikiIndexEntry | null {
+  const trimmed = target.trim()
+  if (!trimmed) return null
+  const normalizedTarget = normalizeWikiKey(trimmed)
+  const lowerTarget = trimmed.toLowerCase()
+
+  // 1. pagePath 精确匹配（兼容带或不带 .md）
+  const byPath = pages.find(
+    (p) => p.pagePath === trimmed || normalizeWikiKey(p.pagePath) === normalizedTarget
+  )
+  if (byPath) return byPath
+
+  // 2. title 忽略大小写匹配
+  const byTitle = pages.find((p) => p.title.trim().toLowerCase() === lowerTarget)
+  if (byTitle) return byTitle
+
+  // 3. 文件名（去目录与 .md）匹配
+  const targetBase = getBaseName(trimmed)
+  const byBase = pages.find((p) => getBaseName(p.pagePath) === targetBase)
+  if (byBase) return byBase
+
+  // 4. 空格/连字符/下划线宽松归一匹配
+  const compactTarget = targetBase.replace(/[\s_-]+/g, '')
+  if (compactTarget) {
+    const byCompact = pages.find(
+      (p) =>
+        p.title.trim().toLowerCase().replace(/[\s_-]+/g, '') === compactTarget ||
+        getBaseName(p.pagePath).replace(/[\s_-]+/g, '') === compactTarget
+    )
+    if (byCompact) return byCompact
+  }
+
+  return null
+}
+
+function formatDateShort(raw?: string): string {
+  if (!raw) return ''
+  const date = new Date(raw)
+  if (Number.isNaN(date.getTime())) return raw
+  return date.toLocaleDateString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  })
+}
+
+function GraphLoadingSkeleton() {
+  return (
+    <div className="flex-1 h-full flex flex-col items-center justify-center p-8 bg-[var(--surface-canvas)] text-center space-y-4">
+      <div className="w-16 h-16 rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] flex items-center justify-center">
+        <FiGitBranch className="w-7 h-7 text-[var(--accent-primary)] animate-pulse" />
+      </div>
+      <div className="space-y-1">
+        <p className="text-sm font-medium text-[var(--text-primary)]">
+          正在加载 3D 知识图谱引擎…
+        </p>
+        <p className="text-xs text-[var(--text-muted)]">
+          图谱模块按需懒加载，首次打开需要片刻准备 WebGL 场景
+        </p>
+      </div>
+    </div>
+  )
+}
 
 export function WikiPage() {
+  const { notify } = useNotify()
+  const [searchParams, setSearchParams] = useSearchParams()
+
   const [pages, setPages] = useState<WikiIndexEntry[]>([])
   const [selectedPage, setSelectedPage] = useState<string | null>(null)
   const [pageContent, setPageContent] = useState<string>('')
+  const [pageLoading, setPageLoading] = useState(false)
+  const [historyStack, setHistoryStack] = useState<string[]>([])
+
   const [graphData, setGraphData] = useState<WikiGraphData | null>(null)
-  const [loading, setLoading] = useState(true)
   const [graphLoading, setGraphLoading] = useState(false)
-  const [activeTab, setActiveTab] = useState<'content' | 'graph'>('content')
-  const [activeCategory, setActiveCategory] = useState<string>('all')
+
+  const [loading, setLoading] = useState(true)
+  const [activeTab, setActiveTab] = useState<WikiTab>('content')
+  const [activeCategory, setActiveCategory] = useState<CategoryFilter>('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false)
+
   const [analyzing, setAnalyzing] = useState(false)
   const [lintResult, setLintResult] = useState<WikiLintResult | null>(null)
   const [linting, setLinting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [failedDocs, setFailedDocs] = useState<WikiFailedDocument[]>([])
 
-  // 加载页面列表和图谱数据
-  useEffect(() => {
-    loadPages()
-    loadGraph()
-    loadFailedDocs()
-  }, [])
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState | null>(null)
+  const [deleting, setDeleting] = useState(false)
+
+  const lastLoadedPathRef = useRef<string | null>(null)
 
   const loadPages = useCallback(async () => {
     try {
       setLoading(true)
       setError(null)
       const data = await wikiApi.getPages()
-      setPages(data)
+      setPages(data || [])
     } catch (err) {
       const msg = err instanceof Error ? err.message : '加载页面列表失败'
-      console.error('加载页面列表失败:', err)
       setError(msg)
     } finally {
       setLoading(false)
@@ -53,74 +216,153 @@ export function WikiPage() {
     }
   }, [])
 
-  // 加载页面内容
-  const loadPageContent = async (path: string) => {
-    try {
-      setSelectedPage(path)
-      setPageContent('加载中...')
-      const content = await wikiApi.getPage(path)
-      setPageContent(content || '（页面内容为空）')
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '加载失败'
-      console.error('加载页面内容失败:', err)
-      setPageContent(`加载失败: ${msg}`)
-    }
-  }
-
-  // 加载摄取失败的文档（错误必须可见，否则用户不知道上传失败了）
   const loadFailedDocs = useCallback(async () => {
     try {
       const docs = await wikiApi.getFailedDocuments()
-      setFailedDocs(docs)
+      setFailedDocs(docs || [])
     } catch (err) {
       console.error('加载失败文档列表失败:', err)
     }
   }, [])
 
-  // 上传成功回调（接收 WikiUploadResponse 参数但仅用于触发刷新）
-  const handleUploadSuccess = (_result?: unknown) => {
+  useEffect(() => {
     loadPages()
     loadGraph()
     loadFailedDocs()
+  }, [loadFailedDocs, loadGraph, loadPages])
+
+  // 加载指定路径页面内容并同步 URL ?path=
+  const openPage = useCallback(
+    async (
+      path: string,
+      options: { pushHistory?: boolean; syncUrl?: boolean; switchToContent?: boolean } = {}
+    ) => {
+      const { pushHistory = false, syncUrl = true, switchToContent = true } = options
+
+      if (pushHistory && selectedPage && selectedPage !== path) {
+        setHistoryStack((prev) => [...prev.slice(-19), selectedPage])
+      }
+
+      lastLoadedPathRef.current = path
+      setSelectedPage(path)
+      setPageLoading(true)
+      setMobileSidebarOpen(false)
+      if (switchToContent) setActiveTab('content')
+
+      if (syncUrl && searchParams.get('path') !== path) {
+        const next = new URLSearchParams(searchParams)
+        next.set('path', path)
+        setSearchParams(next, { replace: true })
+      }
+
+      try {
+        const content = await wikiApi.getPage(path)
+        if (lastLoadedPathRef.current !== path) return
+        setPageContent(content || '（页面内容为空）')
+      } catch (err) {
+        if (lastLoadedPathRef.current !== path) return
+        const msg = err instanceof Error ? err.message : '加载失败'
+        setPageContent('')
+        notify(`加载页面失败：${msg}`, 'error')
+      } finally {
+        if (lastLoadedPathRef.current === path) {
+          setPageLoading(false)
+        }
+      }
+    },
+    [notify, searchParams, selectedPage, setSearchParams]
+  )
+
+  // 监听 URL ?path=... 外部直达（如 DemoPage 引用溯源跳转）
+  useEffect(() => {
+    const queryPath = searchParams.get('path')
+    if (!queryPath || queryPath === lastLoadedPathRef.current) return
+    openPage(queryPath, { pushHistory: false, syncUrl: false, switchToContent: true })
+  }, [openPage, searchParams])
+
+  // 返回上一浏览页
+  const handleGoBack = () => {
+    if (historyStack.length === 0) return
+    const prevPath = historyStack[historyStack.length - 1]
+    setHistoryStack((prev) => prev.slice(0, -1))
+    openPage(prevPath, { pushHistory: false, syncUrl: true, switchToContent: true })
   }
 
-  // 深度分析（也用于失败文档重试：重跑 LLM 分析）
+  // 解析 frontmatter 为 Notion 风格属性元数据
+  const parsedDoc = useMemo(() => parseFrontmatter(pageContent), [pageContent])
+
+  // [[页面名]] 双链存在性判断
+  const resolveWikiLink = useCallback(
+    (target: string) => Boolean(findWikiPageByTarget(pages, target)),
+    [pages]
+  )
+
+  // [[页面名]] 双链点击跳转
+  const handleWikiLinkClick = useCallback(
+    (target: string) => {
+      const matched = findWikiPageByTarget(pages, target)
+      if (matched) {
+        openPage(matched.pagePath, { pushHistory: true, syncUrl: true, switchToContent: true })
+      } else {
+        notify(`未找到对应 Wiki 页面「${target}」`, 'info')
+      }
+    },
+    [notify, openPage, pages]
+  )
+
+  // 上传成功刷新
+  const handleUploadSuccess = useCallback(() => {
+    loadPages()
+    loadGraph()
+    loadFailedDocs()
+  }, [loadFailedDocs, loadGraph, loadPages])
+
+  // 深度分析 / 失败文档重试
   const handleAnalyze = async (docId: string) => {
     try {
       setAnalyzing(true)
-      await wikiApi.analyzeDocument(docId)
-      loadPages()
-      loadGraph()
-      loadFailedDocs()
+      const res = await wikiApi.analyzeDocument(docId)
+      if (res.status === 'error') {
+        notify(res.message || '深度分析失败', 'error')
+      } else {
+        notify(res.message || '深度分析完成', 'success')
+      }
+      await Promise.all([loadPages(), loadGraph(), loadFailedDocs()])
+      if (selectedPage) {
+        openPage(selectedPage, { pushHistory: false, syncUrl: false, switchToContent: false })
+      }
     } catch (err) {
-      console.error('分析失败:', err)
+      notify(err instanceof Error ? err.message : '分析失败', 'error')
     } finally {
       setAnalyzing(false)
     }
   }
 
-  // 删除失败文档
-  const handleDeleteFailed = async (docId: string, filename: string) => {
-    if (!confirm(`确定要删除失败文档「${filename}」吗？`)) return
+  // 确认删除（文档或失败文档）
+  const handleConfirmDelete = async () => {
+    if (!deleteConfirm) return
+    setDeleting(true)
     try {
-      await wikiApi.deleteDocument(docId)
-      loadFailedDocs()
+      await wikiApi.deleteDocument(deleteConfirm.docId)
+      if (deleteConfirm.type === 'document') {
+        setSelectedPage(null)
+        setPageContent('')
+        lastLoadedPathRef.current = null
+        if (searchParams.has('path')) {
+          const next = new URLSearchParams(searchParams)
+          next.delete('path')
+          setSearchParams(next, { replace: true })
+        }
+        await Promise.all([loadPages(), loadGraph()])
+      } else {
+        await loadFailedDocs()
+      }
+      setDeleteConfirm(null)
+      notify('已删除相关 Wiki 文档', 'success')
     } catch (err) {
-      console.error('删除失败:', err)
-    }
-  }
-
-  // 删除文档
-  const handleDelete = async (docId: string) => {
-    if (!confirm('确定要删除此文档及相关内容吗？')) return
-    try {
-      await wikiApi.deleteDocument(docId)
-      setSelectedPage(null)
-      setPageContent('')
-      loadPages()
-      loadGraph()
-    } catch (err) {
-      console.error('删除失败:', err)
+      notify(err instanceof Error ? err.message : '删除失败', 'error')
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -128,308 +370,845 @@ export function WikiPage() {
   const handleLint = async () => {
     try {
       setLinting(true)
+      setActiveTab('lint')
       const result = await wikiApi.lint()
       setLintResult(result)
+      notify('健康检查已完成', 'success')
     } catch (err) {
-      console.error('Lint 失败:', err)
+      notify(err instanceof Error ? err.message : '健康检查失败', 'error')
     } finally {
       setLinting(false)
     }
   }
 
-  // 按分类筛选
-  const filteredPages = activeCategory === 'all'
-    ? pages
-    : pages.filter(p => p.category === activeCategory)
+  // 分类计数与过滤
+  const categoryCounts = useMemo(
+    () => ({
+      all: pages.length,
+      entity: pages.filter((p) => p.category === 'entity').length,
+      concept: pages.filter((p) => p.category === 'concept').length,
+      source: pages.filter((p) => p.category === 'source').length,
+    }),
+    [pages]
+  )
 
-  // 统计各分类数量
-  const categoryCounts = {
-    all: pages.length,
-    entity: pages.filter(p => p.category === 'entity').length,
-    concept: pages.filter(p => p.category === 'concept').length,
-    source: pages.filter(p => p.category === 'source').length,
-  }
+  const filteredPages = useMemo(() => {
+    const kw = searchQuery.trim().toLowerCase()
+    return pages.filter((p) => {
+      if (activeCategory !== 'all' && p.category !== activeCategory) return false
+      if (!kw) return true
+      return (
+        p.title.toLowerCase().includes(kw) ||
+        (p.summary || '').toLowerCase().includes(kw) ||
+        p.pagePath.toLowerCase().includes(kw)
+      )
+    })
+  }, [activeCategory, pages, searchQuery])
 
-  // 找到当前选中页面的 docId（用于深度分析）
-  const selectedPageEntry = pages.find(p => p.pagePath === selectedPage)
+  const selectedPageEntry = useMemo(
+    () => pages.find((p) => p.pagePath === selectedPage) || null,
+    [pages, selectedPage]
+  )
   const selectedDocId = selectedPageEntry?.docIds?.[0]
 
-  return (
-    <div className="flex h-[calc(100vh-4rem)]">
-      {/* 侧边栏 */}
-      <div className="w-64 border-r border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 flex flex-col">
-        {/* 上传区域 */}
-        <div className="p-3 border-b border-gray-200 dark:border-gray-700">
-          <WikiUpload onUploadSuccess={handleUploadSuccess} />
+  // 汇总顶部 Notion 属性条目（优先使用 YAML frontmatter，缺失时补齐索引表元信息）
+  const propertyRows = useMemo(() => {
+    const rows: Array<{ key: string; label: string; value: string | string[] }> = []
+    const seenKeys = new Set<string>()
+
+    Object.entries(parsedDoc.metadata).forEach(([key, value]) => {
+      if (key.toLowerCase() === 'title') return
+      if (Array.isArray(value) && value.length === 0) return
+      if (typeof value === 'string' && !value.trim()) return
+      seenKeys.add(key.toLowerCase())
+      rows.push({
+        key,
+        label: FRONTMATTER_KEY_LABELS[key] || key,
+        value,
+      })
+    })
+
+    if (selectedPageEntry) {
+      if (!seenKeys.has('category') && !seenKeys.has('type') && selectedPageEntry.category) {
+        rows.unshift({
+          key: 'category',
+          label: '分类',
+          value: CATEGORY_META[selectedPageEntry.category]?.label || selectedPageEntry.category,
+        })
+      }
+      if (!seenKeys.has('tags') && selectedPageEntry.tags && selectedPageEntry.tags.length > 0) {
+        rows.push({
+          key: 'tags',
+          label: '标签',
+          value: selectedPageEntry.tags,
+        })
+      }
+      if (!seenKeys.has('updated') && !seenKeys.has('updatedat') && selectedPageEntry.updatedAt) {
+        rows.push({
+          key: 'updatedAt',
+          label: '更新于',
+          value: formatDateShort(selectedPageEntry.updatedAt),
+        })
+      }
+    }
+
+    return rows
+  }, [parsedDoc.metadata, selectedPageEntry])
+
+  const frontmatterTitle =
+    typeof parsedDoc.metadata.title === 'string' && parsedDoc.metadata.title.trim()
+      ? parsedDoc.metadata.title.trim()
+      : null
+  const displayPageTitle = frontmatterTitle || selectedPageEntry?.title || selectedPage || ''
+  // 若正文首行已经是与文档标题一致的 H1，避免标题重复出现
+  const bodyHasLeadingH1 = /^\s*#\s+/.test(parsedDoc.body)
+
+  const lintIssueCount = lintResult
+    ? (lintResult.contradictions?.length || 0) +
+      (lintResult.orphanPages?.length || 0) +
+      (lintResult.missingLinks?.length || 0)
+    : 0
+
+  // 渲染左侧燕麦暖纸页面树内容（桌面与移动抽屉共用）
+  const sidebarBody = (
+    <div className="flex flex-col h-full overflow-hidden">
+      {/* 标题与快捷上传 */}
+      <div className="px-3.5 pt-3.5 pb-2.5 border-b border-[var(--border-subtle)] space-y-2.5 shrink-0">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <FiGitBranch className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+            <span className="text-sm font-semibold text-[var(--text-primary)] truncate">
+              Wiki 知识库
+            </span>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setActiveTab('upload')
+              setMobileSidebarOpen(false)
+            }}
+            icon={<FiPlus className="w-3.5 h-3.5" />}
+          >
+            上传
+          </Button>
         </div>
 
-        {/* 摄取失败的文档：错误原因 + 重试 / 删除 */}
-        {failedDocs.length > 0 && (
-          <div className="p-3 border-b border-gray-200 dark:border-gray-700 space-y-2">
-            <p className="text-xs font-medium text-red-600 dark:text-red-400">
-              {failedDocs.length} 个文档处理失败
-            </p>
-            {failedDocs.map(doc => (
-              <div
-                key={doc.docId}
-                className="rounded-md bg-red-50 dark:bg-red-900/20 px-2 py-1.5 text-xs"
-              >
-                <p className="text-gray-900 dark:text-gray-100 truncate" title={doc.filename}>
-                  {doc.filename}
-                </p>
-                <p className="text-red-600 dark:text-red-400 mt-0.5 line-clamp-2" title={doc.errorMsg}>
-                  {doc.errorMsg || '未知错误'}
-                </p>
-                <div className="flex gap-2 mt-1">
-                  <button
-                    onClick={() => handleAnalyze(doc.docId)}
-                    disabled={analyzing}
-                    className="text-primary-600 dark:text-primary-400 hover:underline disabled:opacity-50"
-                  >
-                    {analyzing ? '重试中...' : '重试'}
-                  </button>
-                  <button
-                    onClick={() => handleDeleteFailed(doc.docId, doc.filename)}
-                    className="text-gray-500 hover:text-red-600 dark:hover:text-red-400"
-                  >
-                    删除
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* 分类筛选 */}
-        <div className="p-2 border-b border-gray-200 dark:border-gray-700">
-          <div className="flex flex-wrap gap-1">
-            {(['all', 'entity', 'concept', 'source'] as const).map(cat => (
-              <button
-                key={cat}
-                onClick={() => setActiveCategory(cat)}
-                className={`px-2 py-1 text-xs rounded transition-colors ${
-                  activeCategory === cat
-                    ? 'bg-primary-600 text-white'
-                    : 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600'
-                }`}
-              >
-                {cat === 'all' ? '全部' : cat === 'entity' ? '实体' : cat === 'concept' ? '概念' : '来源'}
-                <span className="ml-1">({categoryCounts[cat]})</span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* 页面列表 */}
-        <div className="flex-1 overflow-y-auto p-2">
-          {loading ? (
-            <div className="text-center text-gray-500 dark:text-gray-400 py-4">加载中...</div>
-          ) : filteredPages.length === 0 ? (
-            <div className="text-center text-gray-500 dark:text-gray-400 py-4">
-              <p>暂无页面</p>
-              <p className="text-xs mt-1">上传文档开始构建</p>
-            </div>
-          ) : (
-            <div className="space-y-1">
-              {filteredPages.map(page => (
-                <button
-                  key={page.id}
-                  onClick={() => loadPageContent(page.pagePath)}
-                  className={`w-full text-left px-3 py-2 rounded text-sm transition-colors ${
-                    selectedPage === page.pagePath
-                      ? 'bg-primary-100 dark:bg-primary-900/30 text-primary-800 dark:text-primary-300'
-                      : 'hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-900 dark:text-gray-100'
-                  }`}
-                >
-                  <div className="font-medium truncate">{page.title}</div>
-                  <div className="text-xs text-gray-500 dark:text-gray-400 truncate">{page.summary}</div>
-                  <div className="flex items-center mt-1">
-                    <span className={`text-xs px-1.5 py-0.5 rounded ${
-                      page.category === 'entity' ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400' :
-                      page.category === 'concept' ? 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400' :
-                      'bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400'
-                    }`}>
-                      {page.category}
-                    </span>
-                  </div>
-                </button>
-              ))}
-            </div>
+        {/* 页面搜索 */}
+        <div className="relative">
+          <FiSearch className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="筛选页面或摘要…"
+            className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[var(--surface-card)] border border-[var(--border-default)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="清空筛选"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <FiX className="w-3.5 h-3.5" />
+            </button>
           )}
         </div>
 
-        {/* Lint 按钮 */}
-        <div className="p-3 border-t border-gray-200 dark:border-gray-700">
-          <button
-            onClick={handleLint}
-            disabled={linting || pages.length === 0}
-            className="w-full px-3 py-2 text-sm bg-gray-600 dark:bg-gray-700 text-white rounded-lg hover:bg-gray-700 dark:hover:bg-gray-600 disabled:bg-gray-400 dark:disabled:bg-gray-600 transition-colors"
-          >
-            {linting ? '检查中...' : '🔍 健康检查'}
-          </button>
+        {/* 分类筛选胶囊 */}
+        <div className="flex flex-wrap gap-1">
+          {(
+            [
+              { key: 'all' as const, label: '全部' },
+              { key: 'entity' as const, label: '实体' },
+              { key: 'concept' as const, label: '概念' },
+              { key: 'source' as const, label: '来源' },
+            ] as const
+          ).map((cat) => {
+            const active = activeCategory === cat.key
+            return (
+              <button
+                key={cat.key}
+                type="button"
+                onClick={() => setActiveCategory(cat.key)}
+                className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer tabular-nums ${
+                  active
+                    ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {cat.label}
+                <span className="ml-1 text-[var(--text-muted)]">{categoryCounts[cat.key]}</span>
+              </button>
+            )
+          })}
         </div>
       </div>
 
-      {/* 主内容区 */}
-      <div className="flex-1 flex flex-col">
-        {/* 标签页切换 */}
-        <div className="border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900">
-          <div className="flex items-center">
-            <button
-              onClick={() => setActiveTab('content')}
-              className={`px-6 py-3 text-sm font-medium border-b-2 transition-colors ${
-                activeTab === 'content'
-                  ? 'border-primary-600 text-primary-600 dark:text-primary-400'
-                  : 'border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300'
-              }`}
+      {/* 摄取失败提示区 */}
+      {failedDocs.length > 0 && (
+        <div className="px-3 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--accent-danger-soft)]/55 space-y-2 shrink-0 max-h-44 overflow-y-auto">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--accent-danger)]">
+            <FiAlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{failedDocs.length} 个文档摄取失败</span>
+          </div>
+          {failedDocs.map((doc) => (
+            <div
+              key={doc.docId}
+              className="rounded-lg bg-[var(--surface-card)]/90 border border-[var(--accent-danger-border)] px-2.5 py-2 text-xs space-y-1"
             >
-              页面内容
-            </button>
-            <button
-              onClick={() => setActiveTab('graph')}
-              className={`px-6 py-3 text-sm font-medium border-b-2 transition-colors ${
-                activeTab === 'graph'
-                  ? 'border-primary-600 text-primary-600 dark:text-primary-400'
-                  : 'border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300'
-              }`}
-            >
-              知识图谱
-              {graphData && graphData.entities.length > 0 && (
-                <span className="ml-2 px-2 py-0.5 text-xs bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-full">
-                  {graphData.entities.length} 实体
-                </span>
-              )}
-            </button>
-
-            {/* 操作按钮 */}
-            {selectedDocId && activeTab === 'content' && (
-              <div className="ml-auto pr-4 flex items-center gap-2">
+              <p className="font-medium text-[var(--text-primary)] truncate" title={doc.filename}>
+                {doc.filename}
+              </p>
+              <p
+                className="text-[11px] text-[var(--accent-danger)] line-clamp-2"
+                title={doc.errorMsg}
+              >
+                {doc.errorMsg || '解析或抽取过程出错'}
+              </p>
+              <div className="flex items-center gap-3 pt-0.5">
                 <button
-                  onClick={() => handleAnalyze(selectedDocId)}
+                  type="button"
+                  onClick={() => handleAnalyze(doc.docId)}
                   disabled={analyzing}
-                  className="px-3 py-1.5 text-sm bg-purple-600 text-white rounded hover:bg-purple-700 disabled:bg-gray-400 transition-colors"
+                  className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline disabled:opacity-50 cursor-pointer"
                 >
-                  {analyzing ? '分析中...' : '深度分析'}
+                  {analyzing ? '重试中…' : '重试分析'}
                 </button>
                 <button
-                  onClick={() => handleDelete(selectedDocId)}
-                  className="px-3 py-1.5 text-sm bg-red-600 text-white rounded hover:bg-red-700 transition-colors"
+                  type="button"
+                  onClick={() =>
+                    setDeleteConfirm({
+                      type: 'failed',
+                      docId: doc.docId,
+                      label: doc.filename,
+                    })
+                  }
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-danger)] cursor-pointer"
                 >
                   删除
                 </button>
               </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* 页面树列表（独立滚动，无嵌套双滚动条） */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-0.5">
+        {loading ? (
+          <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+            正在加载页面目录…
+          </div>
+        ) : filteredPages.length === 0 ? (
+          <div className="py-10 px-3 text-center space-y-2">
+            <p className="text-xs font-medium text-[var(--text-secondary)]">
+              {pages.length === 0 ? '尚未构建任何 Wiki 页面' : '没有匹配的页面'}
+            </p>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {pages.length === 0
+                ? '点击上方「上传」或从知识库导入文档即可开始沉淀'
+                : '尝试切换分类或清空关键词'}
+            </p>
+          </div>
+        ) : (
+          filteredPages.map((page) => {
+            const isSelected = selectedPage === page.pagePath && activeTab === 'content'
+            const catMeta = CATEGORY_META[page.category] || {
+              label: page.category,
+              badge: 'neutral' as BadgeVariant,
+            }
+            return (
+              <button
+                key={page.id}
+                type="button"
+                onClick={() =>
+                  openPage(page.pagePath, {
+                    pushHistory: Boolean(selectedPage && selectedPage !== page.pagePath),
+                    syncUrl: true,
+                    switchToContent: true,
+                  })
+                }
+                className={`w-full text-left px-2.5 py-2 rounded-lg transition-colors duration-150 cursor-pointer group ${
+                  isSelected
+                    ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`text-[13px] truncate ${
+                      isSelected ? 'font-semibold text-[var(--text-primary)]' : 'font-medium'
+                    }`}
+                  >
+                    {page.title}
+                  </span>
+                  <Badge variant={catMeta.badge} className="shrink-0">
+                    {catMeta.label}
+                  </Badge>
+                </div>
+                {page.summary && (
+                  <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)] line-clamp-1">
+                    {page.summary}
+                  </p>
+                )}
+              </button>
+            )
+          })
+        )}
+      </div>
+    </div>
+  )
+
+  return (
+    <div className="flex-1 min-h-0 flex overflow-hidden bg-[var(--surface-canvas)] relative">
+      {/* 桌面端左侧燕麦暖纸页面树 */}
+      <aside className="hidden md:flex w-[272px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--surface-sidebar)] overflow-hidden">
+        {sidebarBody}
+      </aside>
+
+      {/* 移动端页面树抽屉 */}
+      {mobileSidebarOpen && (
+        <div
+          className="fixed inset-0 z-50 flex md:hidden bg-black/35 dark:bg-black/55 backdrop-blur-[1px]"
+          onClick={() => setMobileSidebarOpen(false)}
+        >
+          <aside
+            className="w-[280px] max-w-[85vw] h-full bg-[var(--surface-sidebar)] border-r border-[var(--border-default)] shadow-[var(--shadow-popover)] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {sidebarBody}
+          </aside>
+        </div>
+      )}
+
+      {/* 右侧主内容区（顶部切换栏 + 唯一内容滚动视口） */}
+      <section className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+        {/* 顶部工具栏：文档 / 3D 图谱 / 上传 / Lint */}
+        <header className="shrink-0 h-12 px-3 sm:px-6 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1 min-w-0 overflow-x-auto">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="打开页面目录"
+              className="md:hidden p-1.5 mr-1 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] cursor-pointer shrink-0"
+            >
+              <FiMenu className="w-4 h-4" />
+            </button>
+
+            {(
+              [
+                { key: 'content' as const, label: '文档', icon: FiBookOpen },
+                { key: 'graph' as const, label: '3D 图谱', icon: FiGitBranch },
+                { key: 'upload' as const, label: '上传', icon: FiUpload },
+                { key: 'lint' as const, label: 'Lint', icon: FiShield },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon
+              const active = activeTab === tab.key
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setActiveTab(tab.key)}
+                  className={`relative h-12 px-3 inline-flex items-center gap-1.5 text-[13.5px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    active
+                      ? 'text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tab.label}</span>
+                  {tab.key === 'graph' && graphData && graphData.entities.length > 0 && (
+                    <Badge variant="neutral" pill>
+                      {graphData.entities.length}
+                    </Badge>
+                  )}
+                  {tab.key === 'lint' && lintResult && (
+                    <Badge variant={lintIssueCount > 0 ? 'amber' : 'sage'} pill>
+                      {lintIssueCount}
+                    </Badge>
+                  )}
+                  {active && (
+                    <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-[var(--accent-primary)]" />
+                  )}
+                </button>
+              )
+            })}
+          </div>
+
+          {/* 右侧上下文操作 */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {activeTab === 'content' && selectedDocId && (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={analyzing}
+                  onClick={() => handleAnalyze(selectedDocId)}
+                  icon={<FiCpu className="w-3.5 h-3.5" />}
+                >
+                  深度分析
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() =>
+                    setDeleteConfirm({
+                      type: 'document',
+                      docId: selectedDocId,
+                      label: displayPageTitle,
+                    })
+                  }
+                  className="hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)]"
+                  icon={<FiTrash2 className="w-3.5 h-3.5" />}
+                >
+                  <span className="hidden sm:inline">删除</span>
+                </Button>
+              </>
+            )}
+
+            {activeTab === 'graph' && (
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={graphLoading}
+                onClick={loadGraph}
+                icon={<FiRefreshCw className="w-3.5 h-3.5" />}
+              >
+                刷新图谱
+              </Button>
+            )}
+
+            {activeTab === 'lint' && (
+              <Button
+                variant="primary"
+                size="sm"
+                loading={linting}
+                disabled={pages.length === 0}
+                onClick={handleLint}
+                icon={<FiShield className="w-3.5 h-3.5" />}
+              >
+                {lintResult ? '重新检查' : '开始检查'}
+              </Button>
             )}
           </div>
-        </div>
+        </header>
 
-        {/* 内容区域 */}
-        <div className="flex-1 overflow-y-auto">
-          {activeTab === 'content' ? (
-            <div className="p-6">
-              {/* 全局错误提示 */}
-              {error && (
-                <div className="mb-4 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-3 flex items-center justify-between">
-                  <span className="text-sm text-red-700 dark:text-red-300">{error}</span>
-                  <button onClick={() => setError(null)} className="text-red-400 hover:text-red-600">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                    </svg>
-                  </button>
-                </div>
-              )}
+        {/* 全局错误条 */}
+        {error && (
+          <div className="shrink-0 mx-6 mt-4 px-4 py-2.5 rounded-xl bg-[var(--accent-danger-soft)] border border-[var(--accent-danger-border)] flex items-center justify-between gap-2 text-xs text-[var(--accent-danger)]">
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              aria-label="关闭提示"
+              className="p-0.5 hover:opacity-75 cursor-pointer"
+            >
+              <FiX className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
-              {/* Lint 结果 */}
-              {lintResult && (
-                <div className="mb-6 bg-gray-50 dark:bg-gray-800 rounded-lg p-4 border border-gray-200 dark:border-gray-700">
-                  <div className="flex items-center justify-between mb-3">
-                    <h3 className="font-medium text-gray-900 dark:text-gray-100">健康检查结果</h3>
-                    <button onClick={() => setLintResult(null)} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300">
-                      ✕
-                    </button>
+        {/* ================= Tab 1: 文档阅读区 ================= */}
+        {activeTab === 'content' && (
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            {selectedPage ? (
+              <article className="max-w-[760px] mx-auto px-6 sm:px-10 py-8 space-y-6 animate-editorial-in">
+                {/* 返回栈 + 路径面包屑 */}
+                <div className="flex items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {historyStack.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleGoBack}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--surface-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer shrink-0"
+                      >
+                        <FiArrowLeft className="w-3 h-3" />
+                        <span>返回</span>
+                      </button>
+                    )}
+                    <span className="font-mono truncate">{selectedPage}</span>
                   </div>
-
-                  {lintResult.contradictions.length > 0 && (
-                    <div className="mb-3">
-                      <h4 className="text-sm font-medium text-red-600 dark:text-red-400 mb-1">⚠️ 矛盾</h4>
-                      <ul className="text-sm text-gray-700 dark:text-gray-300 space-y-1">
-                        {lintResult.contradictions.map((c, i) => <li key={i}>• {c}</li>)}
-                      </ul>
-                    </div>
-                  )}
-
-                  {lintResult.orphanPages.length > 0 && (
-                    <div className="mb-3">
-                      <h4 className="text-sm font-medium text-yellow-600 dark:text-yellow-400 mb-1">🔗 孤立页面</h4>
-                      <ul className="text-sm text-gray-700 dark:text-gray-300 space-y-1">
-                        {lintResult.orphanPages.map((p, i) => <li key={i}>• {p}</li>)}
-                      </ul>
-                    </div>
-                  )}
-
-                  {lintResult.suggestions.length > 0 && (
-                    <div>
-                      <h4 className="text-sm font-medium text-blue-600 dark:text-blue-400 mb-1">💡 建议</h4>
-                      <ul className="text-sm text-gray-700 dark:text-gray-300 space-y-1">
-                        {lintResult.suggestions.map((s, i) => <li key={i}>• {s}</li>)}
-                      </ul>
-                    </div>
-                  )}
                 </div>
-              )}
 
-              {/* 页面内容 */}
-              {selectedPage ? (
-                <div className="prose max-w-none">
-                  <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-gray-900 dark:text-gray-100">{pageContent}</pre>
+                {/* 文档标题（正文未以 H1 开头时渲染） */}
+                {displayPageTitle && !bodyHasLeadingH1 && (
+                  <h1 className="font-editorial text-[28px] font-semibold tracking-[-0.025em] leading-tight text-[var(--text-primary)]">
+                    {displayPageTitle}
+                  </h1>
+                )}
+
+                {/* Notion 风格 YAML Frontmatter 属性元数据条 */}
+                {propertyRows.length > 0 && (
+                  <div className="rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] px-4 py-3 space-y-2">
+                    {propertyRows.map((row) => (
+                      <div
+                        key={row.key}
+                        className="grid grid-cols-[88px_minmax(0,1fr)] items-start gap-3 text-xs"
+                      >
+                        <span className="text-[var(--text-muted)] font-medium py-0.5 inline-flex items-center gap-1.5">
+                          <FiTag className="w-3 h-3 opacity-70 shrink-0" />
+                          <span className="truncate">{row.label}</span>
+                        </span>
+                        <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                          {Array.isArray(row.value) ? (
+                            row.value.map((item, idx) => {
+                              const wikiMatch = item.match(/^\[\[([^[\]|]+)(?:\|([^[\]]+))?\]\]$/)
+                              if (wikiMatch) {
+                                const target = wikiMatch[1].trim()
+                                const label = (wikiMatch[2] || target).trim()
+                                const exists = resolveWikiLink(target)
+                                return (
+                                  <button
+                                    key={`${item}-${idx}`}
+                                    type="button"
+                                    onClick={() => handleWikiLinkClick(target)}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                                      exists
+                                        ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary-border)] hover:opacity-85'
+                                        : 'bg-[var(--surface-subtle)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+                                    }`}
+                                  >
+                                    <FiLink className="w-2.5 h-2.5" />
+                                    <span>{label}</span>
+                                  </button>
+                                )
+                              }
+                              return (
+                                <Badge key={`${item}-${idx}`} variant="neutral">
+                                  {item}
+                                </Badge>
+                              )
+                            })
+                          ) : (
+                            <span className="text-[var(--text-primary)] py-0.5 break-words">
+                              {row.value}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* 正文安全 Markdown 渲染（支持 [[双链]] 点击跳转） */}
+                {pageLoading ? (
+                  <div className="py-12 space-y-3 animate-pulse">
+                    <div className="h-4 w-2/3 rounded bg-[var(--surface-subtle)]" />
+                    <div className="h-4 w-full rounded bg-[var(--surface-subtle)]" />
+                    <div className="h-4 w-5/6 rounded bg-[var(--surface-subtle)]" />
+                  </div>
+                ) : (
+                  <MarkdownView
+                    content={pageContent}
+                    stripFrontmatter
+                    onWikiLinkClick={handleWikiLinkClick}
+                    resolveWikiLink={resolveWikiLink}
+                  />
+                )}
+              </article>
+            ) : (
+              <div className="h-full flex items-center justify-center p-8">
+                <div className="max-w-md text-center space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] text-[var(--accent-primary)] inline-flex items-center justify-center mx-auto">
+                    <FiFileText className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <h2 className="font-editorial text-xl font-medium text-[var(--text-primary)]">
+                      选择一篇 Wiki 页面开始阅读
+                    </h2>
+                    <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                      左侧按实体、概念与来源组织页面，正文支持安全 Markdown 渲染与{' '}
+                      <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-[var(--surface-subtle)] text-[var(--accent-primary)]">
+                        [[双链]]
+                      </span>{' '}
+                      跳转。
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-2.5 pt-1">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => setActiveTab('upload')}
+                      icon={<FiUpload className="w-3.5 h-3.5" />}
+                    >
+                      上传文档
+                    </Button>
+                    {graphData && graphData.entities.length > 0 && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setActiveTab('graph')}
+                        icon={<FiGitBranch className="w-3.5 h-3.5" />}
+                      >
+                        浏览 3D 图谱
+                      </Button>
+                    )}
+                  </div>
                 </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ================= Tab 2: 3D 图谱（懒加载 + 错误边界） ================= */}
+        {activeTab === 'graph' && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {graphLoading ? (
+              <GraphLoadingSkeleton />
+            ) : graphData && graphData.entities.length > 0 ? (
+              <WikiGraphErrorBoundary onBackToContent={() => setActiveTab('content')}>
+                <Suspense fallback={<GraphLoadingSkeleton />}>
+                  <WikiGraph3D
+                    data={graphData}
+                    onNodeClick={(_entityId, pagePath) => {
+                      if (pagePath) {
+                        openPage(pagePath, {
+                          pushHistory: Boolean(selectedPage && selectedPage !== pagePath),
+                          syncUrl: true,
+                          switchToContent: true,
+                        })
+                      } else {
+                        notify('该实体暂未关联独立 Wiki 页面', 'info')
+                      }
+                    }}
+                  />
+                </Suspense>
+              </WikiGraphErrorBoundary>
+            ) : (
+              <div className="flex-1 flex items-center justify-center p-8">
+                <div className="max-w-sm text-center space-y-3">
+                  <div className="w-12 h-12 rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] text-[var(--text-muted)] inline-flex items-center justify-center mx-auto">
+                    <FiGitBranch className="w-5 h-5" />
+                  </div>
+                  <p className="text-sm font-medium text-[var(--text-primary)]">
+                    暂无 3D 知识图谱数据
+                  </p>
+                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                    上传技术文档或从知识库导入后，系统会自动抽取实体与关系并呈现在这里。
+                  </p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setActiveTab('upload')}
+                    icon={<FiUpload className="w-3.5 h-3.5" />}
+                  >
+                    前往上传文档
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ================= Tab 3: 上传文档 / Vault ================= */}
+        {activeTab === 'upload' && (
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            <div className="max-w-[760px] mx-auto px-6 sm:px-10 py-8 space-y-6 animate-editorial-in">
+              <div>
+                <h2 className="font-editorial text-2xl font-semibold text-[var(--text-primary)]">
+                  上传与导入 Wiki 资料
+                </h2>
+                <p className="mt-1 text-sm text-[var(--text-secondary)]">
+                  上传本地技术文档或整个 Obsidian Vault，系统将解析正文、提取核心实体并生成双链索引。
+                </p>
+              </div>
+
+              <WikiUpload onUploadSuccess={handleUploadSuccess} />
+            </div>
+          </div>
+        )}
+
+        {/* ================= Tab 4: Lint 健康检查 ================= */}
+        {activeTab === 'lint' && (
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            <div className="max-w-[760px] mx-auto px-6 sm:px-10 py-8 space-y-6 animate-editorial-in">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <h2 className="font-editorial text-2xl font-semibold text-[var(--text-primary)]">
+                    Wiki 健康检查（Lint）
+                  </h2>
+                  <p className="mt-1 text-sm text-[var(--text-secondary)]">
+                    检测知识库中的潜在概念矛盾、孤立页面、缺失双链以及结构优化建议。
+                  </p>
+                </div>
+              </div>
+
+              {!lintResult ? (
+                <Card padding="lg" className="text-center space-y-4">
+                  <div className="w-11 h-11 rounded-2xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] text-[var(--accent-slate)] inline-flex items-center justify-center mx-auto">
+                    <FiShield className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-sm font-medium text-[var(--text-primary)]">
+                      {pages.length > 0
+                        ? `当前共有 ${pages.length} 篇 Wiki 页面待体检`
+                        : '暂无可检查的 Wiki 页面'}
+                    </p>
+                    <p className="text-xs text-[var(--text-muted)]">
+                      点击右上角或下方按钮调用 AI 检查图谱一致性与双链完整度。
+                    </p>
+                  </div>
+                  <div>
+                    <Button
+                      variant="primary"
+                      size="md"
+                      loading={linting}
+                      disabled={pages.length === 0}
+                      onClick={handleLint}
+                      icon={<FiShield className="w-4 h-4" />}
+                    >
+                      运行健康检查
+                    </Button>
+                  </div>
+                </Card>
               ) : (
-                <div className="flex items-center justify-center h-96 text-gray-500 dark:text-gray-400">
-                  <div className="text-center">
-                    <svg className="w-16 h-16 mx-auto mb-4 text-gray-300 dark:text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                    </svg>
-                    <p>选择左侧页面查看内容</p>
-                    <p className="text-sm mt-2">或上传文档开始构建知识图谱</p>
-                  </div>
+                <div className="space-y-4">
+                  {lintIssueCount === 0 && (lintResult.suggestions?.length || 0) === 0 ? (
+                    <Card padding="md" className="flex items-center gap-3">
+                      <FiCheckCircle className="w-5 h-5 text-[var(--accent-sage)] shrink-0" />
+                      <div>
+                        <p className="text-sm font-medium text-[var(--text-primary)]">
+                          知识库状态良好，未发现明显问题
+                        </p>
+                        <p className="text-xs text-[var(--text-secondary)]">
+                          所有页面与实体关系均保持一致。
+                        </p>
+                      </div>
+                    </Card>
+                  ) : null}
+
+                  {lintResult.contradictions && lintResult.contradictions.length > 0 && (
+                    <Card padding="md" className="space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="danger">潜在矛盾</Badge>
+                        <span className="text-xs font-mono text-[var(--text-muted)]">
+                          {lintResult.contradictions.length} 项
+                        </span>
+                      </div>
+                      <ul className="space-y-1.5 text-sm text-[var(--text-secondary)]">
+                        {lintResult.contradictions.map((item, idx) => (
+                          <li key={idx} className="flex items-start gap-2">
+                            <FiAlertTriangle className="w-3.5 h-3.5 text-[var(--accent-danger)] shrink-0 mt-1" />
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </Card>
+                  )}
+
+                  {lintResult.orphanPages && lintResult.orphanPages.length > 0 && (
+                    <Card padding="md" className="space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="amber">孤立页面</Badge>
+                        <span className="text-xs font-mono text-[var(--text-muted)]">
+                          {lintResult.orphanPages.length} 篇
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {lintResult.orphanPages.map((pageRef, idx) => {
+                          const exists = resolveWikiLink(pageRef)
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => handleWikiLinkClick(pageRef)}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors cursor-pointer ${
+                                exists
+                                  ? 'bg-[var(--surface-elevated)] border-[var(--border-default)] text-[var(--accent-primary)] hover:border-[var(--accent-primary-border)]'
+                                  : 'bg-[var(--surface-subtle)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                              }`}
+                            >
+                              <FiFileText className="w-3 h-3" />
+                              <span>{pageRef}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </Card>
+                  )}
+
+                  {lintResult.missingLinks && lintResult.missingLinks.length > 0 && (
+                    <Card padding="md" className="space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="slate">建议补充双链</Badge>
+                        <span className="text-xs font-mono text-[var(--text-muted)]">
+                          {lintResult.missingLinks.length} 条
+                        </span>
+                      </div>
+                      <div className="divide-y divide-[var(--border-subtle)]">
+                        {lintResult.missingLinks.map((link, idx) => (
+                          <div key={idx} className="py-2 first:pt-0 last:pb-0 text-sm space-y-0.5">
+                            <div className="flex items-center gap-2 flex-wrap font-medium text-[var(--text-primary)]">
+                              <button
+                                type="button"
+                                onClick={() => handleWikiLinkClick(link.from)}
+                                className="hover:text-[var(--accent-primary)] hover:underline cursor-pointer"
+                              >
+                                {link.from}
+                              </button>
+                              <span className="text-[var(--text-muted)]">→</span>
+                              <button
+                                type="button"
+                                onClick={() => handleWikiLinkClick(link.to)}
+                                className="hover:text-[var(--accent-primary)] hover:underline cursor-pointer"
+                              >
+                                {link.to}
+                              </button>
+                            </div>
+                            {link.reason && (
+                              <p className="text-xs text-[var(--text-secondary)]">{link.reason}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </Card>
+                  )}
+
+                  {lintResult.suggestions && lintResult.suggestions.length > 0 && (
+                    <Card padding="md" className="space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="sage">优化建议</Badge>
+                        <span className="text-xs font-mono text-[var(--text-muted)]">
+                          {lintResult.suggestions.length} 条
+                        </span>
+                      </div>
+                      <ul className="space-y-1.5 text-sm text-[var(--text-secondary)] list-disc pl-5">
+                        {lintResult.suggestions.map((suggestion, idx) => (
+                          <li key={idx}>{suggestion}</li>
+                        ))}
+                      </ul>
+                    </Card>
+                  )}
                 </div>
               )}
             </div>
-          ) : (
-            // 图谱标签页
-            graphLoading ? (
-              <div className="flex items-center justify-center h-full text-gray-500 dark:text-gray-400">
-                <div className="text-center">
-                  <svg className="animate-spin w-12 h-12 mx-auto mb-4 text-gray-400" fill="none" viewBox="0 0 24 24">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                  </svg>
-                  <p>加载图谱数据中...</p>
-                </div>
-              </div>
-            ) : graphData && graphData.entities.length > 0 ? (
-              <WikiGraph3D
-                data={graphData}
-                onNodeClick={(_entityId, pagePath) => {
-                  if (pagePath) {
-                    loadPageContent(pagePath)
-                    setActiveTab('content')
-                  }
-                }}
-              />
-            ) : (
-              <div className="flex items-center justify-center h-full text-gray-500 dark:text-gray-400">
-                <div className="text-center">
-                  <svg className="w-16 h-16 mx-auto mb-4 text-gray-300 dark:text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
-                  </svg>
-                  <p>暂无图谱数据</p>
-                  <p className="text-sm mt-2">上传文档并进行深度分析</p>
-                </div>
-              </div>
-            )
-          )}
-        </div>
-      </div>
+          </div>
+        )}
+      </section>
+
+      {/* 删除确认弹窗（替代原生 confirm） */}
+      <ConfirmDialog
+        open={Boolean(deleteConfirm)}
+        title={deleteConfirm?.type === 'failed' ? '删除失败文档记录？' : '删除此 Wiki 文档？'}
+        description={
+          deleteConfirm
+            ? deleteConfirm.type === 'failed'
+              ? `确定移除失败文档「${deleteConfirm.label}」吗？移除后可随时重新上传。`
+              : `确定删除「${deleteConfirm.label}」及其关联的实体与页面索引吗？此操作无法撤销。`
+            : undefined
+        }
+        confirmText="确认删除"
+        cancelText="取消"
+        variant="danger"
+        loading={deleting}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => {
+          if (!deleting) setDeleteConfirm(null)
+        }}
+      />
     </div>
   )
 }

@@ -1,55 +1,243 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
-import { SortableContext, useSortable, verticalListSortingStrategy, arrayMove } from '@dnd-kit/sortable'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { createPortal } from 'react-dom'
+import { Link } from 'react-router-dom'
+import {
+  DndContext,
+  closestCenter,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core'
+import {
+  SortableContext,
+  useSortable,
+  verticalListSortingStrategy,
+  arrayMove,
+} from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
+import {
+  FiAlertTriangle,
+  FiArrowRight,
+  FiDatabase,
+  FiEye,
+  FiEyeOff,
+  FiFileText,
+  FiGitBranch,
+  FiPlus,
+  FiRotateCw,
+  FiSearch,
+  FiTrash2,
+  FiUploadCloud,
+  FiX,
+} from 'react-icons/fi'
 import { kbApi } from '@/api/kb'
+import { wikiApi } from '@/api/wiki'
 import { embeddingApi } from '@/api/embedding'
 import { useAuthStore } from '@/stores/authStore'
 import { useNotify } from '@/stores/notify'
 import { SearchBar } from '@/components/knowledge/SearchBar'
+import { CustomSelect } from '@/components/effects/CustomSelect'
+import { Badge, Button, Card, ConfirmDialog, type BadgeVariant } from '@/components/ui'
 import type { KnowledgeBase, KbDocument, EmbeddingConfig } from '@/types/api'
 
-/** 可排序的知识库列表项 */
-function SortableKbItem({ kb, selected, onSelect, onDelete, onToggleSelect }: {
+type DocFilter = 'all' | 'vectorized' | 'unvectorized' | 'pending' | 'error'
+
+const INPUT_CLS =
+  'w-full px-3 py-2 rounded-lg text-sm bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors duration-150 focus:outline-none focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/20'
+
+function getDocStatusMeta(doc: KbDocument): {
+  label: string
+  variant: BadgeVariant
+  filterKey: Exclude<DocFilter, 'all'>
+} {
+  if (doc.status === 'ready' && doc.chunkCount != null && doc.chunkCount > 0) {
+    return { label: '已向量化', variant: 'sage', filterKey: 'vectorized' }
+  }
+  if (doc.status === 'ready') {
+    return { label: '未向量化', variant: 'amber', filterKey: 'unvectorized' }
+  }
+  if (doc.status === 'error') {
+    return { label: '错误', variant: 'danger', filterKey: 'error' }
+  }
+  if (doc.status === 'embedding') {
+    return { label: '向量化中', variant: 'slate', filterKey: 'pending' }
+  }
+  return { label: '解析中', variant: 'slate', filterKey: 'pending' }
+}
+
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/** 轻量纸感弹窗容器（Esc / 点击遮罩关闭） */
+function PaperModal({
+  open,
+  title,
+  description,
+  onClose,
+  maxWidth = 'max-w-[460px]',
+  children,
+}: {
+  open: boolean
+  title: string
+  description?: string
+  onClose: () => void
+  maxWidth?: string
+  children: React.ReactNode
+}) {
+  useEffect(() => {
+    if (!open) return
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [open, onClose])
+
+  if (!open) return null
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[210] flex items-center justify-center p-4 bg-black/35 dark:bg-black/55 backdrop-blur-[2px] animate-editorial-in"
+      role="presentation"
+      onMouseDown={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        onMouseDown={e => e.stopPropagation()}
+        className={`w-full ${maxWidth} rounded-2xl bg-[var(--surface-card)] border border-[var(--border-default)] shadow-[var(--shadow-popover)] p-6 text-[var(--text-primary)]`}
+      >
+        <div className="flex items-start justify-between gap-3 mb-4">
+          <div className="min-w-0">
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">{title}</h2>
+            {description && (
+              <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+                {description}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭弹窗"
+            className="p-1 -mr-1 -mt-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors duration-150 cursor-pointer"
+          >
+            <FiX className="w-4 h-4" />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>,
+    document.body
+  )
+}
+
+/** 可拖拽排序的知识库列表项 */
+function SortableKbItem({
+  kb,
+  active,
+  checked,
+  dragDisabled,
+  onSelect,
+  onDelete,
+  onToggleCheck,
+}: {
   kb: KnowledgeBase
-  selected: boolean
+  active: boolean
+  checked: boolean
+  dragDisabled?: boolean
   onSelect: () => void
   onDelete: () => void
-  onToggleSelect: () => void
+  onToggleCheck: () => void
 }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: kb.id })
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: kb.id,
+    disabled: dragDisabled,
+  })
   const style = {
     transform: CSS.Transform.toString(transform),
     transition,
-    opacity: isDragging ? 0.5 : 1,
+    opacity: isDragging ? 0.55 : 1,
   }
 
   return (
-    <div ref={setNodeRef} style={style}
-      className={`flex items-center p-3 border rounded-lg bg-white dark:bg-gray-800 ${selected ? 'border-primary-400 dark:border-primary-500' : 'border-gray-200 dark:border-gray-700'}`}>
-      {/* 复选框 */}
-      <input type="checkbox" checked={selected} onChange={onToggleSelect}
-        className="mr-3 w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-primary-600 focus:ring-primary-500 cursor-pointer" />
-      {/* 拖拽手柄 — 用 div 避免 button 捕获鼠标事件 */}
-      <div {...attributes} {...listeners}
-        className="mr-3 cursor-grab active:cursor-grabbing text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 shrink-0 touch-none">
-        <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
-          <circle cx="9" cy="5" r="1.5" /><circle cx="15" cy="5" r="1.5" />
-          <circle cx="9" cy="10" r="1.5" /><circle cx="15" cy="10" r="1.5" />
-          <circle cx="9" cy="15" r="1.5" /><circle cx="15" cy="15" r="1.5" />
-          <circle cx="9" cy="20" r="1.5" /><circle cx="15" cy="20" r="1.5" />
+    <div
+      ref={setNodeRef}
+      style={style}
+      className={[
+        'group flex items-start gap-2 px-2.5 py-2.5 rounded-lg border transition-colors duration-150',
+        active
+          ? 'bg-[var(--surface-active)] border-[var(--border-strong)] border-l-2 border-l-[var(--accent-primary)]'
+          : 'bg-transparent border-transparent hover:bg-[var(--surface-subtle)]',
+      ].join(' ')}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={onToggleCheck}
+        aria-label={`选择知识库 ${kb.name}`}
+        className="mt-1 w-3.5 h-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer shrink-0"
+      />
+      {/* 拖拽手柄：独立于点击区域，避免捕获子按钮事件 */}
+      <div
+        {...attributes}
+        {...listeners}
+        title={dragDisabled ? '筛选模式下暂不支持排序' : '拖拽排序'}
+        className={`mt-0.5 shrink-0 touch-none transition-opacity ${
+          dragDisabled
+            ? 'text-[var(--text-muted)] opacity-25 cursor-not-allowed'
+            : 'cursor-grab active:cursor-grabbing text-[var(--text-muted)] hover:text-[var(--text-primary)] opacity-60 group-hover:opacity-100'
+        }`}
+      >
+        <svg className="w-3.5 h-4" fill="currentColor" viewBox="0 0 16 20" aria-hidden="true">
+          <circle cx="5" cy="4" r="1.4" />
+          <circle cx="11" cy="4" r="1.4" />
+          <circle cx="5" cy="10" r="1.4" />
+          <circle cx="11" cy="10" r="1.4" />
+          <circle cx="5" cy="16" r="1.4" />
+          <circle cx="11" cy="16" r="1.4" />
         </svg>
       </div>
-      <div onClick={onSelect} className="text-left flex-1 min-w-0 cursor-pointer">
-        <h3 className="font-medium text-sm text-gray-900 dark:text-gray-100">{kb.name}</h3>
-        {kb.description && <p className="text-xs text-gray-500 dark:text-gray-400 truncate">{kb.description}</p>}
+      <div onClick={onSelect} className="flex-1 min-w-0 cursor-pointer">
+        <div className="flex items-center justify-between gap-1.5">
+          <span
+            className={`text-sm truncate ${
+              active ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-primary)]'
+            }`}
+          >
+            {kb.name}
+          </span>
+          {kb.documentCount != null && (
+            <span className="text-[11px] tabular-nums text-[var(--text-muted)] shrink-0">
+              {kb.documentCount}
+            </span>
+          )}
+        </div>
+        {kb.description && (
+          <p className="text-xs text-[var(--text-secondary)] truncate mt-0.5">{kb.description}</p>
+        )}
         {kb.embeddingModel && (
-          <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">模型: {kb.embeddingModel}</p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] truncate mt-1">
+            {kb.embeddingModel}
+          </p>
         )}
       </div>
-      <button onClick={onDelete} title="删除此知识库"
-        className="text-xs text-red-500 hover:underline ml-4 shrink-0">
-        删除
+      <button
+        type="button"
+        onClick={e => {
+          e.stopPropagation()
+          onDelete()
+        }}
+        title="删除此知识库"
+        aria-label={`删除知识库 ${kb.name}`}
+        className="mt-0.5 p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-all duration-150 shrink-0 cursor-pointer"
+      >
+        <FiTrash2 className="w-3.5 h-3.5" />
       </button>
     </div>
   )
@@ -58,41 +246,114 @@ function SortableKbItem({ kb, selected, onSelect, onDelete, onToggleSelect }: {
 export function KbPage() {
   const { isAuthenticated } = useAuthStore()
   const { notify } = useNotify()
+
   const [kbs, setKbs] = useState<KnowledgeBase[]>([])
+  const [kbLoading, setKbLoading] = useState(false)
+  const [kbFilter, setKbFilter] = useState('')
   const [selectedKb, setSelectedKb] = useState<KnowledgeBase | null>(null)
   const [documents, setDocuments] = useState<KbDocument[]>([])
+  const [docsLoading, setDocsLoading] = useState(false)
+  const [docFilter, setDocFilter] = useState<DocFilter>('all')
   const [searchResults, setSearchResults] = useState<KbDocument[]>([])
+  const [hasSearched, setHasSearched] = useState(false)
+  const [searching, setSearching] = useState(false)
+
+  // 上传与拖拽状态
+  const [uploading, setUploading] = useState(false)
+  const [isDragOver, setIsDragOver] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  // 导入 Wiki 状态（按文档 id 追踪 loading）
+  const [importingDocIds, setImportingDocIds] = useState<Set<string>>(new Set())
+  const [lastImportedName, setLastImportedName] = useState<string | null>(null)
+
+  // 新建知识库与 Embedding 配置弹窗
+  const [showCreate, setShowCreate] = useState(false)
   const [newName, setNewName] = useState('')
   const [newDesc, setNewDesc] = useState('')
-  const [showCreate, setShowCreate] = useState(false)
+  const [creating, setCreating] = useState(false)
+
   const [showEmbeddingConfig, setShowEmbeddingConfig] = useState(false)
   const [embeddingConfigs, setEmbeddingConfigs] = useState<EmbeddingConfig[]>([])
   const [hasEmbeddingConfig, setHasEmbeddingConfig] = useState(false)
   const [selectedEmbedId, setSelectedEmbedId] = useState<string>('')
+
+  // 多选批量删除与单个删除确认弹窗
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [showBatchDeleteConfirm, setShowBatchDeleteConfirm] = useState(false)
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null)
-  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [deleteDocTarget, setDeleteDocTarget] = useState<KbDocument | null>(null)
+  const [deleting, setDeleting] = useState(false)
 
   // Embedding 配置表单
   const [embedName, setEmbedName] = useState('')
   const [embedBaseUrl, setEmbedBaseUrl] = useState('https://api.openai.com/v1')
   const [embedApiKey, setEmbedApiKey] = useState('')
+  const [showEmbedKey, setShowEmbedKey] = useState(false)
   const [embedModel, setEmbedModel] = useState('text-embedding-3-small')
   const [embedTesting, setEmbedTesting] = useState(false)
-  const [embedTestResult, setEmbedTestResult] = useState<{ success: boolean; message: string } | null>(null)
+  const [embedTestResult, setEmbedTestResult] = useState<{
+    success: boolean
+    message: string
+  } | null>(null)
   const [embedSaving, setEmbedSaving] = useState(false)
 
-  const loadKbs = useCallback(() => {
-    kbApi.getKbs().then(setKbs).catch(console.error)
-  }, [])
+  const hasAutoSelectedRef = useRef(false)
+
+  const loadKbs = useCallback(async () => {
+    setKbLoading(true)
+    try {
+      const list = await kbApi.getKbs()
+      setKbs(list)
+      if (!hasAutoSelectedRef.current && list.length > 0) {
+        hasAutoSelectedRef.current = true
+        setSelectedKb(list[0])
+      } else {
+        setSelectedKb(prev => {
+          if (!prev) return null
+          return list.find(item => item.id === prev.id) ?? null
+        })
+      }
+    } catch (err) {
+      console.error(err)
+      notify('知识库列表加载失败', 'error')
+    } finally {
+      setKbLoading(false)
+    }
+  }, [notify])
 
   const loadEmbeddingConfigs = useCallback(() => {
-    embeddingApi.getAllConfigs().then(list => {
-      setEmbeddingConfigs(list)
-      setHasEmbeddingConfig(list.length > 0)
-    }).catch(console.error)
+    embeddingApi
+      .getAllConfigs()
+      .then(list => {
+        setEmbeddingConfigs(list)
+        setHasEmbeddingConfig(list.length > 0)
+        setSelectedEmbedId(prev => {
+          if (prev && list.some(c => c.id === prev)) return prev
+          const active = list.find(c => c.isActive) || list[0]
+          return active?.id || ''
+        })
+      })
+      .catch(console.error)
   }, [])
+
+  const loadDocuments = useCallback(
+    async (kbId: string, silent = false) => {
+      if (!silent) setDocsLoading(true)
+      try {
+        const list = await kbApi.getDocuments(kbId)
+        setDocuments(list)
+      } catch (err) {
+        if (!silent) {
+          console.error(err)
+          notify('文档列表加载失败', 'error')
+        }
+      } finally {
+        if (!silent) setDocsLoading(false)
+      }
+    },
+    [notify]
+  )
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -103,41 +364,73 @@ export function KbPage() {
 
   useEffect(() => {
     if (selectedKb) {
-      kbApi.getDocuments(selectedKb.id).then(setDocuments).catch(console.error)
+      setDocFilter('all')
+      setSearchResults([])
+      setHasSearched(false)
+      setLastImportedName(null)
+      loadDocuments(selectedKb.id)
+    } else {
+      setDocuments([])
     }
-  }, [selectedKb])
+  }, [selectedKb?.id, loadDocuments])
 
-  // 轮询：当有文档处于 processing/embedding 状态时，每 3 秒刷新一次
+  // 轮询：存在 processing / embedding 文档时每 3 秒静默刷新
   useEffect(() => {
     if (!selectedKb) return
     const hasPending = documents.some(d => d.status === 'processing' || d.status === 'embedding')
     if (!hasPending) return
 
     const timer = setInterval(() => {
-      kbApi.getDocuments(selectedKb.id).then(latest => {
-        setDocuments(latest)
-        const stillPending = latest.some(d => d.status === 'processing' || d.status === 'embedding')
-        if (!stillPending) clearInterval(timer)
-      }).catch(() => clearInterval(timer))
+      kbApi
+        .getDocuments(selectedKb.id)
+        .then(latest => {
+          setDocuments(latest)
+          const stillPending = latest.some(
+            d => d.status === 'processing' || d.status === 'embedding'
+          )
+          if (!stillPending) clearInterval(timer)
+        })
+        .catch(() => clearInterval(timer))
     }, 3000)
 
     return () => clearInterval(timer)
   }, [selectedKb, documents])
 
-  // 点击"新建知识库"按钮
+  const filteredKbs = useMemo(() => {
+    const q = kbFilter.trim().toLowerCase()
+    if (!q) return kbs
+    return kbs.filter(
+      k =>
+        k.name.toLowerCase().includes(q) ||
+        (k.description && k.description.toLowerCase().includes(q))
+    )
+  }, [kbs, kbFilter])
+
+  const docCounts = useMemo(() => {
+    const counts: Record<DocFilter, number> = {
+      all: documents.length,
+      vectorized: 0,
+      unvectorized: 0,
+      pending: 0,
+      error: 0,
+    }
+    documents.forEach(doc => {
+      counts[getDocStatusMeta(doc).filterKey] += 1
+    })
+    return counts
+  }, [documents])
+
+  const filteredDocuments = useMemo(() => {
+    if (docFilter === 'all') return documents
+    return documents.filter(doc => getDocStatusMeta(doc).filterKey === docFilter)
+  }, [documents, docFilter])
+
   const handleClickCreate = () => {
-    // 默认选中 active 配置
-    const active = embeddingConfigs.find(c => c.isActive)
+    const active = embeddingConfigs.find(c => c.isActive) || embeddingConfigs[0]
     if (active?.id) setSelectedEmbedId(active.id)
     setShowCreate(true)
   }
 
-  // 选中 Embedding 配置
-  const selectConfig = (config: EmbeddingConfig) => {
-    if (config.id) setSelectedEmbedId(config.id)
-  }
-
-  // 测试 Embedding 连接
   const handleEmbedTest = async () => {
     setEmbedTesting(true)
     setEmbedTestResult(null)
@@ -145,23 +438,36 @@ export function KbPage() {
       const res = await embeddingApi.testConfig()
       setEmbedTestResult(res)
     } catch (err) {
-      setEmbedTestResult({ success: false, message: err instanceof Error ? err.message : '测试失败' })
+      setEmbedTestResult({
+        success: false,
+        message: err instanceof Error ? err.message : '测试失败',
+      })
     } finally {
       setEmbedTesting(false)
     }
   }
 
-  // 保存 Embedding 配置
   const handleEmbedSave = async () => {
-    // 验证必填项
-    if (!embedName.trim()) { notify('请输入配置名称', 'error'); return }
-    if (!embedModel.trim()) { notify('请输入 Embedding 模型名', 'error'); return }
-    if (!embedBaseUrl.trim()) { notify('请输入 API Base URL', 'error'); return }
-    if (!embedApiKey.trim()) { notify('请输入 API Key', 'error'); return }
+    if (!embedName.trim()) {
+      notify('请输入配置名称', 'error')
+      return
+    }
+    if (!embedModel.trim()) {
+      notify('请输入 Embedding 模型名', 'error')
+      return
+    }
+    if (!embedBaseUrl.trim()) {
+      notify('请输入 API Base URL', 'error')
+      return
+    }
+    if (!embedApiKey.trim()) {
+      notify('请输入 API Key', 'error')
+      return
+    }
 
     setEmbedSaving(true)
     try {
-      await embeddingApi.updateConfig({
+      const saved = await embeddingApi.updateConfig({
         name: embedName.trim(),
         apiKey: embedApiKey,
         baseUrl: embedBaseUrl.trim(),
@@ -169,8 +475,10 @@ export function KbPage() {
       })
       notify('Embedding 配置已保存', 'success')
       setShowEmbeddingConfig(false)
+      setEmbedApiKey('')
+      setEmbedTestResult(null)
+      if (saved.id) setSelectedEmbedId(saved.id)
       loadEmbeddingConfigs()
-      // 配置创建好后，显示 KB 创建表单
       setShowCreate(true)
     } catch (err) {
       notify(err instanceof Error ? err.message : '保存失败', 'error')
@@ -180,66 +488,199 @@ export function KbPage() {
   }
 
   const handleCreate = async () => {
-    if (!newName.trim()) return
+    if (!newName.trim()) {
+      notify('请输入知识库名称', 'warning')
+      return
+    }
+    if (!selectedEmbedId) {
+      notify('请先选择或配置 Embedding AI', 'warning')
+      return
+    }
+    setCreating(true)
     try {
-      await kbApi.createKb({
-        name: newName,
-        description: newDesc || undefined,
+      const created = await kbApi.createKb({
+        name: newName.trim(),
+        description: newDesc.trim() || undefined,
       })
       setNewName('')
       setNewDesc('')
       setShowCreate(false)
-      loadKbs()
+      notify(`已创建知识库「${created.name}」`, 'success')
+      hasAutoSelectedRef.current = true
+      await loadKbs()
+      setSelectedKb(created)
     } catch (err) {
-      console.error(err)
+      notify(err instanceof Error ? err.message : '创建失败', 'error')
+    } finally {
+      setCreating(false)
     }
   }
 
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!selectedKb || !e.target.files?.length) return
-    const files = Array.from(e.target.files).slice(0, 3) // 最多 3 个
-    try {
-      if (files.length === 1) {
-        await kbApi.uploadDocument(selectedKb.id, files[0])
-      } else {
-        await kbApi.batchUpload(selectedKb.id, files)
+  const uploadFiles = useCallback(
+    async (fileList: File[]) => {
+      if (!selectedKb || fileList.length === 0) return
+      const files = fileList.slice(0, 3)
+      if (fileList.length > 3) {
+        notify('每次最多上传 3 个文档，已自动选取前 3 个', 'warning')
       }
-      notify(`已上传 ${files.length} 个文档`, 'success')
-      kbApi.getDocuments(selectedKb.id).then(setDocuments).catch(console.error)
-      loadKbs()
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '上传失败', 'error')
-    }
+      setUploading(true)
+      try {
+        if (files.length === 1) {
+          await kbApi.uploadDocument(selectedKb.id, files[0])
+        } else {
+          await kbApi.batchUpload(selectedKb.id, files)
+        }
+        notify(`已上传 ${files.length} 个文档，正在后台解析`, 'success')
+        await loadDocuments(selectedKb.id, true)
+        loadKbs()
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '上传失败', 'error')
+      } finally {
+        setUploading(false)
+      }
+    },
+    [selectedKb, notify, loadDocuments, loadKbs]
+  )
+
+  const handleUploadInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!e.target.files?.length) return
+    await uploadFiles(Array.from(e.target.files))
     e.target.value = ''
   }
 
-  const handleSearch = useCallback(async (query: string) => {
-    if (!selectedKb || !query.trim()) {
-      setSearchResults([])
-      return
-    }
-    try {
-      const results = await kbApi.searchKb(selectedKb.id, query)
-      setSearchResults(results)
-    } catch (err) {
-      console.error(err)
-    }
-  }, [selectedKb])
-
-  // 确认删除单个知识库
-  const confirmDelete = async () => {
-    if (!deleteTargetId) return
-    try {
-      await kbApi.deleteKb(deleteTargetId)
-      if (selectedKb?.id === deleteTargetId) setSelectedKb(null)
-      setDeleteTargetId(null)
-      loadKbs()
-    } catch (err) {
-      console.error(err)
+  const handleDropFiles = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setIsDragOver(false)
+    if (uploading || !selectedKb) return
+    const files = Array.from(e.dataTransfer.files)
+    if (files.length > 0) {
+      await uploadFiles(files)
     }
   }
 
-  // 切换单个选中状态
+  const handleSearch = useCallback(
+    async (query: string) => {
+      if (!selectedKb || !query.trim()) {
+        setSearchResults([])
+        setHasSearched(false)
+        setSearching(false)
+        return
+      }
+      setHasSearched(true)
+      setSearching(true)
+      try {
+        const results = await kbApi.searchKb(selectedKb.id, query)
+        setSearchResults(results)
+      } catch (err) {
+        console.error(err)
+        notify('检索失败，请稍后重试', 'error')
+      } finally {
+        setSearching(false)
+      }
+    },
+    [selectedKb, notify]
+  )
+
+  // 删除单个知识库
+  const confirmDeleteKb = async () => {
+    if (!deleteTargetId) return
+    setDeleting(true)
+    try {
+      await kbApi.deleteKb(deleteTargetId)
+      setSelectedIds(prev => {
+        const next = new Set(prev)
+        next.delete(deleteTargetId)
+        return next
+      })
+      if (selectedKb?.id === deleteTargetId) {
+        setSelectedKb(null)
+      }
+      setDeleteTargetId(null)
+      notify('知识库已删除', 'success')
+      loadKbs()
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '删除失败', 'error')
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  // 批量删除知识库
+  const handleBatchDelete = async () => {
+    const ids = Array.from(selectedIds)
+    if (ids.length === 0) return
+    setDeleting(true)
+    try {
+      await Promise.all(ids.map(id => kbApi.deleteKb(id)))
+      if (selectedKb && ids.includes(selectedKb.id)) setSelectedKb(null)
+      setSelectedIds(new Set())
+      setShowBatchDeleteConfirm(false)
+      notify(`已删除 ${ids.length} 个知识库`, 'success')
+      loadKbs()
+    } catch {
+      notify('部分知识库删除失败，请刷新重试', 'error')
+      loadKbs()
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  // 删除单篇文档（走 ConfirmDialog）
+  const confirmDeleteDoc = async () => {
+    if (!deleteDocTarget || !selectedKb) return
+    setDeleting(true)
+    try {
+      await kbApi.deleteDocument(deleteDocTarget.id)
+      notify(`已删除「${deleteDocTarget.filename}」`, 'success')
+      setDeleteDocTarget(null)
+      await loadDocuments(selectedKb.id, true)
+      loadKbs()
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '文档删除失败', 'error')
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  // 导入文档到 Wiki（闭环 W2：调用 wikiApi.importFromKb，后端验权读库）
+  const handleImportToWiki = async (doc: KbDocument) => {
+    setImportingDocIds(prev => {
+      const next = new Set(prev)
+      next.add(doc.id)
+      return next
+    })
+    try {
+      const res = await wikiApi.importFromKb(doc.id)
+      if (res.status === 'error') {
+        notify(res.message || `「${doc.filename}」导入 Wiki 失败`, 'error')
+      } else {
+        setLastImportedName(doc.filename)
+        notify(res.message || `已将「${doc.filename}」导入 Wiki`, 'success')
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '导入 Wiki 失败', 'error')
+    } finally {
+      setImportingDocIds(prev => {
+        const next = new Set(prev)
+        next.delete(doc.id)
+        return next
+      })
+    }
+  }
+
+  const handleRetry = async (docId: string) => {
+    try {
+      await kbApi.retryDocument(docId)
+      notify('正在重新解析文档…', 'success')
+      if (selectedKb) {
+        loadDocuments(selectedKb.id, true)
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重试失败，请稍后再试', 'error')
+    }
+  }
+
   const toggleSelect = (id: string) => {
     setSelectedIds(prev => {
       const next = new Set(prev)
@@ -249,32 +690,15 @@ export function KbPage() {
     })
   }
 
-  // 全选/取消全选
   const toggleSelectAll = () => {
-    if (selectedIds.size === kbs.length) {
+    if (selectedIds.size === kbs.length && kbs.length > 0) {
       setSelectedIds(new Set())
     } else {
       setSelectedIds(new Set(kbs.map(k => k.id)))
     }
   }
 
-  // 批量删除
-  const handleBatchDelete = async () => {
-    const ids = Array.from(selectedIds)
-    try {
-      await Promise.all(ids.map(id => kbApi.deleteKb(id)))
-      if (selectedKb && ids.includes(selectedKb.id)) setSelectedKb(null)
-      setSelectedIds(new Set())
-      setShowBatchDeleteConfirm(false)
-      notify(`已删除 ${ids.length} 个知识库`, 'success')
-      loadKbs()
-    } catch (err) {
-      notify('部分删除失败，请重试', 'error')
-      loadKbs()
-    }
-  }
-
-  // 拖拽排序传感器，设置 8px 拖拽阈值避免误触
+  // 拖拽排序传感器，8px 阈值防止误触
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }))
 
   const handleDragEnd = async (event: DragEndEvent) => {
@@ -285,402 +709,810 @@ export function KbPage() {
     const newIndex = kbs.findIndex(k => k.id === over.id)
     if (oldIndex === -1 || newIndex === -1) return
 
-    // 乐观更新本地状态
     const reordered = arrayMove(kbs, oldIndex, newIndex)
     setKbs(reordered)
 
-    // 持久化到后端
     try {
       await kbApi.reorderKbs(reordered.map(k => k.id))
     } catch (err) {
       console.error('排序保存失败:', err)
-      notify('排序保存失败', 'error')
-      loadKbs() // 回滚
+      notify('排序保存失败，已恢复原顺序', 'error')
+      loadKbs()
     }
   }
 
-  // 重试文档解析
-  const handleRetry = async (docId: string) => {
-    try {
-      await kbApi.retryDocument(docId)
-      notify('正在重新解析文档...', 'success')
-      // 刷新文档列表
-      if (selectedKb) {
-        kbApi.getDocuments(selectedKb.id).then(setDocuments).catch(console.error)
-      }
-    } catch (err) {
-      notify('重试失败，请稍后再试', 'error')
-      console.error(err)
-    }
+  const activeEmbedConfig =
+    embeddingConfigs.find(c => c.id === selectedEmbedId) || embeddingConfigs.find(c => c.isActive)
+
+  if (!isAuthenticated) {
+    return (
+      <div className="max-w-[520px] mx-auto pt-12 animate-editorial-in">
+        <Card padding="lg" className="text-center space-y-4">
+          <div className="w-11 h-11 mx-auto rounded-xl bg-[var(--surface-subtle)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-secondary)]">
+            <FiDatabase className="w-5 h-5" />
+          </div>
+          <div>
+            <h1 className="font-editorial text-xl font-semibold text-[var(--text-primary)]">
+              知识库
+            </h1>
+            <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
+              请先登录后管理个人知识库文档、RAG 向量化与 Wiki 导入
+            </p>
+          </div>
+          <Link to="/login" className="inline-block">
+            <Button variant="primary" size="md">
+              前往登录
+            </Button>
+          </Link>
+        </Card>
+      </div>
+    )
   }
 
-  // 获取当前选中的 Embedding 配置
-  const activeEmbedConfig = embeddingConfigs.find(c => c.id === selectedEmbedId) || embeddingConfigs.find(c => c.isActive)
+  const filterOptions: { key: DocFilter; label: string }[] = [
+    { key: 'all', label: '全部' },
+    { key: 'vectorized', label: '已向量化' },
+    { key: 'unvectorized', label: '未向量化' },
+    { key: 'pending', label: '处理中' },
+    { key: 'error', label: '异常' },
+  ]
 
   return (
-    <div>
-      <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 mb-4">知识库</h1>
+    <div className="max-w-[1200px] mx-auto space-y-5 animate-editorial-in">
+      {/* 顶栏标题与新建按钮 */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-editorial text-2xl font-semibold text-[var(--text-primary)]">
+            知识库
+          </h1>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">
+            管理文档切片与向量化状态，支持检索测试及一键导入 Wiki 知识图谱
+          </p>
+        </div>
+        <Button
+          data-tour="kb-create-btn"
+          variant="primary"
+          size="md"
+          icon={<FiPlus className="w-4 h-4" />}
+          onClick={handleClickCreate}
+        >
+          新建知识库
+        </Button>
+      </div>
 
-      {/* Embedding 配置弹窗 */}
-      {showEmbeddingConfig && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="bg-white dark:bg-gray-800 rounded-lg p-6 w-full max-w-md mx-4">
-            <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100 mb-4">配置 Embedding AI</h2>
-            <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
-              创建知识库前，需要先配置 Embedding AI 服务。配置完成后可在设置页查看。
-            </p>
+      {/* 双栏工作台 */}
+      <div className="grid grid-cols-1 lg:grid-cols-[288px_minmax(0,1fr)] gap-5 items-start">
+        {/* 左栏：知识库列表 */}
+        <Card
+          padding="none"
+          className="overflow-hidden bg-[var(--surface-sidebar)] border-[var(--border-default)] lg:sticky lg:top-0"
+        >
+          <div className="p-3 border-b border-[var(--border-subtle)] space-y-2.5">
+            <div className="relative">
+              <FiSearch className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={kbFilter}
+                onChange={e => setKbFilter(e.target.value)}
+                placeholder="筛选知识库…"
+                className="w-full h-8 pl-8 pr-2.5 rounded-lg text-xs bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
+              />
+            </div>
 
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">配置名称</label>
-                <input type="text" value={embedName} onChange={e => setEmbedName(e.target.value)}
-                  placeholder="My Embedding AI"
-                  className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100" />
+            {kbs.length > 0 && (
+              <div className="flex items-center justify-between px-1 text-xs text-[var(--text-muted)]">
+                <label className="flex items-center gap-2 cursor-pointer hover:text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.size === kbs.length && kbs.length > 0}
+                    onChange={toggleSelectAll}
+                    className="w-3.5 h-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer"
+                  />
+                  <span className="tabular-nums">
+                    全选 {selectedIds.size > 0 ? `(${selectedIds.size})` : `· ${kbs.length}`}
+                  </span>
+                </label>
+                <span>可拖拽排序</span>
               </div>
+            )}
+          </div>
 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Embedding 模型</label>
-                <input type="text" value={embedModel} onChange={e => setEmbedModel(e.target.value)}
-                  placeholder="如：text-embedding-3-small"
-                  className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100" />
-                <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">常见模型：text-embedding-3-small、text-embedding-3-large、text-embedding-ada-002</p>
-              </div>
+          <div className="p-2 max-h-[520px] overflow-y-auto">
+            {kbLoading && kbs.length === 0 ? (
+              <p className="py-8 text-center text-xs text-[var(--text-muted)]">正在加载知识库…</p>
+            ) : filteredKbs.length > 0 ? (
+              <DndContext
+                sensors={sensors}
+                collisionDetection={closestCenter}
+                onDragEnd={handleDragEnd}
+              >
+                <SortableContext
+                  items={filteredKbs.map(k => k.id)}
+                  strategy={verticalListSortingStrategy}
+                >
+                  <div className="space-y-1">
+                    {filteredKbs.map(kb => (
+                      <SortableKbItem
+                        key={kb.id}
+                        kb={kb}
+                        active={selectedKb?.id === kb.id}
+                        checked={selectedIds.has(kb.id)}
+                        dragDisabled={Boolean(kbFilter.trim())}
+                        onSelect={() => setSelectedKb(kb)}
+                        onDelete={() => setDeleteTargetId(kb.id)}
+                        onToggleCheck={() => toggleSelect(kb.id)}
+                      />
+                    ))}
+                  </div>
+                </SortableContext>
+              </DndContext>
+            ) : (
+              <p className="py-8 text-center text-xs text-[var(--text-muted)]">
+                {kbFilter.trim() ? '无匹配知识库' : '暂无知识库'}
+              </p>
+            )}
+          </div>
 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">API Base URL</label>
-                <input type="text" value={embedBaseUrl} onChange={e => setEmbedBaseUrl(e.target.value)}
-                  className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100" />
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">API Key</label>
-                <input type="password" value={embedApiKey} onChange={e => setEmbedApiKey(e.target.value)}
-                  placeholder="sk-..."
-                  className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100" />
-              </div>
-
-              {embedTestResult && (
-                <div className={`p-3 rounded-md text-sm ${embedTestResult.success ? 'bg-green-50 dark:bg-green-900/30 text-green-700 dark:text-green-400' : 'bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-400'}`}>
-                  {embedTestResult.message}
-                </div>
-              )}
-
-              <div className="flex gap-2">
-                <button onClick={handleEmbedSave} disabled={embedSaving}
-                  className="px-4 py-2 bg-primary-600 text-white rounded-md text-sm font-medium hover:bg-primary-700 disabled:opacity-50">
-                  {embedSaving ? '保存中...' : '保存并继续'}
-                </button>
-                <button onClick={handleEmbedTest} disabled={embedTesting}
-                  className="px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm font-medium hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 disabled:opacity-50">
-                  {embedTesting ? '测试中...' : '测试连接'}
-                </button>
-                <button onClick={() => setShowEmbeddingConfig(false)}
-                  className="px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700">
+          {/* 批量操作浮条（仅勾选 >=1 项时显示） */}
+          {selectedIds.size > 0 && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2.5 border-t border-[var(--border-default)] bg-[var(--surface-elevated)]">
+              <span className="text-xs font-medium text-[var(--text-secondary)] tabular-nums">
+                已选 {selectedIds.size} 项
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button variant="ghost" size="sm" onClick={() => setSelectedIds(new Set())}>
                   取消
-                </button>
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  icon={<FiTrash2 className="w-3.5 h-3.5" />}
+                  onClick={() => setShowBatchDeleteConfirm(true)}
+                >
+                  删除
+                </Button>
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          )}
+        </Card>
 
-      {/* KB 创建表单 */}
-      {showCreate ? (
-        <div className="mb-6 p-4 border border-gray-200 dark:border-gray-700 rounded-lg space-y-3 bg-white dark:bg-gray-800">
-          {/* Embedding 配置选择 */}
+        {/* 右栏：选中知识库详情与文档工作区 */}
+        <div className="min-w-0 space-y-4">
+          {selectedKb ? (
+            <>
+              {/* 知识库标题信息卡 */}
+              <Card padding="md" className="space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-lg font-semibold text-[var(--text-primary)] truncate">
+                        {selectedKb.name}
+                      </h2>
+                      <Badge variant="neutral" size="sm">
+                        {documents.length} 篇文档
+                      </Badge>
+                      {selectedKb.embeddingModel && (
+                        <Badge variant="slate" size="sm" className="font-mono">
+                          {selectedKb.embeddingModel}
+                        </Badge>
+                      )}
+                    </div>
+                    {selectedKb.description && (
+                      <p className="mt-1 text-sm text-[var(--text-secondary)] leading-relaxed">
+                        {selectedKb.description}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".txt,.md,.markdown,.pdf,.docx"
+                      multiple
+                      onChange={handleUploadInput}
+                      className="hidden"
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={uploading}
+                      icon={<FiUploadCloud className="w-4 h-4" />}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      {uploading ? '上传中…' : '上传文档'}
+                    </Button>
+                  </div>
+                </div>
+
+                {/* 虚线拖拽上传区 */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => !uploading && fileInputRef.current?.click()}
+                  onKeyDown={e => {
+                    if ((e.key === 'Enter' || e.key === ' ') && !uploading) {
+                      e.preventDefault()
+                      fileInputRef.current?.click()
+                    }
+                  }}
+                  onDragOver={e => {
+                    e.preventDefault()
+                    setIsDragOver(true)
+                  }}
+                  onDragLeave={() => setIsDragOver(false)}
+                  onDrop={handleDropFiles}
+                  className={[
+                    'rounded-xl border border-dashed px-4 py-5 text-center transition-colors duration-150 cursor-pointer',
+                    isDragOver
+                      ? 'bg-[var(--accent-primary-soft)] border-[var(--accent-primary)] text-[var(--accent-primary)]'
+                      : 'bg-[var(--surface-elevated)] border-[var(--border-default)] hover:border-[var(--border-strong)] text-[var(--text-secondary)]',
+                  ].join(' ')}
+                >
+                  <FiUploadCloud
+                    className={`w-5 h-5 mx-auto mb-1.5 ${
+                      isDragOver ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'
+                    }`}
+                  />
+                  <p className="text-sm font-medium">
+                    {uploading
+                      ? '正在上传文档…'
+                      : isDragOver
+                        ? '松开即可上传到当前知识库'
+                        : '点击选择或拖拽文件到此处上传'}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                    支持 TXT / MD / PDF / DOCX，单文件 ≤ 10MB，每次最多 3 个，每库 ≤ 200 个文档
+                  </p>
+                </div>
+
+                {/* 未向量化提示条 */}
+                {!hasEmbeddingConfig &&
+                  documents.some(
+                    d => d.status === 'ready' && (!d.chunkCount || d.chunkCount === 0)
+                  ) && (
+                    <div className="flex items-start gap-2.5 p-3 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)]">
+                      <FiAlertTriangle className="w-4 h-4 text-[var(--accent-amber)] shrink-0 mt-0.5" />
+                      <div className="text-xs leading-relaxed">
+                        <p className="font-medium text-[var(--accent-amber)]">部分文档尚未向量化</p>
+                        <p className="mt-0.5 text-[var(--text-secondary)]">
+                          当前未配置 Embedding AI，文档仅支持基础关键词检索。前往{' '}
+                          <Link
+                            to="/settings/embedding"
+                            className="underline text-[var(--accent-primary)] hover:text-[var(--accent-primary-hover)]"
+                          >
+                            设置 → Embedding
+                          </Link>{' '}
+                          配置后可启用语义向量检索。
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                {/* 成功导入 Wiki 后的快捷跳转条 */}
+                {lastImportedName && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[var(--accent-sage-soft)] border border-[var(--accent-sage-border)] text-xs">
+                    <span className="text-[var(--text-primary)]">
+                      文档「<strong className="font-medium">{lastImportedName}</strong>」已提交导入
+                      Wiki 知识图谱
+                    </span>
+                    <div className="flex items-center gap-3">
+                      <Link
+                        to="/wiki"
+                        className="inline-flex items-center gap-1 font-medium text-[var(--accent-sage)] hover:underline"
+                      >
+                        <span>前往 Wiki 查看</span>
+                        <FiArrowRight className="w-3.5 h-3.5" />
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => setLastImportedName(null)}
+                        aria-label="关闭提示"
+                        className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <FiX className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </Card>
+
+              {/* 检索测试 */}
+              <div className="space-y-2.5">
+                <SearchBar
+                  key={selectedKb.id}
+                  onSearch={handleSearch}
+                  placeholder={`在「${selectedKb.name}」中检索测试…`}
+                />
+
+                {hasSearched && (
+                  <Card padding="sm" elevated className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-[var(--text-secondary)]">
+                        {searching ? '正在检索…' : `检索结果`}
+                      </span>
+                      {!searching && (
+                        <Badge variant="neutral" size="sm">
+                          {searchResults.length} 条
+                        </Badge>
+                      )}
+                    </div>
+                    {searchResults.length > 0 ? (
+                      <div className="space-y-2">
+                        {searchResults.map(doc => (
+                          <div
+                            key={doc.id}
+                            className="p-3 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)]"
+                          >
+                            <div className="flex items-center justify-between gap-2 mb-1.5">
+                              <span className="text-xs font-medium text-[var(--text-primary)] truncate">
+                                {doc.filename}
+                              </span>
+                              <Badge variant="neutral" size="sm">
+                                {doc.fileType}
+                              </Badge>
+                            </div>
+                            <p className="text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap line-clamp-5">
+                              {doc.content?.slice(0, 500) || '（无正文预览）'}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      !searching && (
+                        <p className="text-xs text-[var(--text-muted)] py-2">未找到匹配内容</p>
+                      )
+                    )}
+                  </Card>
+                )}
+              </div>
+
+              {/* 文档列表 */}
+              <Card padding="none" className="overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-sm font-medium text-[var(--text-primary)]">文档列表</h3>
+                    <Badge variant="neutral" size="sm">
+                      {documents.length}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {filterOptions.map(opt => {
+                      const active = docFilter === opt.key
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => setDocFilter(opt.key)}
+                          className={[
+                            'px-2.5 py-1 rounded-full text-xs transition-colors duration-150 tabular-nums cursor-pointer',
+                            active
+                              ? 'bg-[var(--surface-active)] text-[var(--text-primary)] font-medium'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]',
+                          ].join(' ')}
+                        >
+                          {opt.label}
+                          {docCounts[opt.key] > 0 && (
+                            <span className="ml-1 text-[var(--text-muted)]">
+                              {docCounts[opt.key]}
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {docsLoading ? (
+                  <p className="py-10 text-center text-sm text-[var(--text-muted)]">
+                    正在加载文档…
+                  </p>
+                ) : filteredDocuments.length > 0 ? (
+                  <ul className="divide-y divide-[var(--border-subtle)]">
+                    {filteredDocuments.map(doc => {
+                      const meta = getDocStatusMeta(doc)
+                      const isImporting = importingDocIds.has(doc.id)
+                      const sizeLabel = formatFileSize(doc.fileSize)
+                      return (
+                        <li
+                          key={doc.id}
+                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5 hover:bg-[var(--surface-subtle)]/50 transition-colors duration-150"
+                        >
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div className="w-8 h-8 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-secondary)] shrink-0 mt-0.5">
+                              <FiFileText className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-medium text-[var(--text-primary)] break-all">
+                                  {doc.filename}
+                                </span>
+                                <Badge variant={meta.variant} size="sm" dot pill>
+                                  {meta.label}
+                                </Badge>
+                                {doc.chunkCount != null && doc.chunkCount > 0 && (
+                                  <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                                    {doc.chunkCount} 分块
+                                  </span>
+                                )}
+                                <Badge variant="neutral" size="sm">
+                                  {doc.fileType}
+                                </Badge>
+                                {sizeLabel && (
+                                  <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                                    {sizeLabel}
+                                  </span>
+                                )}
+                              </div>
+                              {doc.status === 'error' && doc.errorMessage && (
+                                <p
+                                  className="mt-1 text-xs text-[var(--accent-danger)] break-words"
+                                  title={doc.errorMessage}
+                                >
+                                  错误原因：{doc.errorMessage}
+                                </p>
+                              )}
+                              {doc.warningMessage && (
+                                <p className="mt-1 text-xs text-[var(--accent-amber)] break-words">
+                                  提示：{doc.warningMessage}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0 sm:pl-2">
+                            {doc.status === 'ready' && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                loading={isImporting}
+                                icon={<FiGitBranch className="w-3.5 h-3.5" />}
+                                onClick={() => handleImportToWiki(doc)}
+                              >
+                                {isImporting ? '导入中…' : '导入 Wiki'}
+                              </Button>
+                            )}
+                            {doc.status === 'error' && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                icon={<FiRotateCw className="w-3.5 h-3.5" />}
+                                onClick={() => handleRetry(doc.id)}
+                              >
+                                重试
+                              </Button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setDeleteDocTarget(doc)}
+                              title="删除文档"
+                              aria-label={`删除文档 ${doc.filename}`}
+                              className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] transition-colors duration-150 cursor-pointer"
+                            >
+                              <FiTrash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                ) : (
+                  <div className="py-12 px-4 text-center">
+                    <p className="text-sm text-[var(--text-muted)]">
+                      {docFilter === 'all'
+                        ? '当前知识库暂无文档，可通过上方区域上传'
+                        : '该筛选条件下暂无文档'}
+                    </p>
+                  </div>
+                )}
+              </Card>
+            </>
+          ) : (
+            <Card padding="lg" elevated className="text-center py-16 border-dashed space-y-3">
+              <div className="w-11 h-11 mx-auto rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] flex items-center justify-center text-[var(--text-muted)]">
+                <FiDatabase className="w-5 h-5" />
+              </div>
+              <p className="text-sm font-medium text-[var(--text-primary)]">
+                {kbs.length === 0 ? '还没有创建知识库' : '请选择左侧知识库'}
+              </p>
+              <p className="text-xs text-[var(--text-secondary)]">
+                {kbs.length === 0
+                  ? '创建知识库后即可上传文档并启用 RAG 检索或导入 Wiki'
+                  : '在左侧列表点击任一知识库以查看文档、上传文件或进行检索测试'}
+              </p>
+              {kbs.length === 0 && (
+                <div className="pt-2">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<FiPlus className="w-4 h-4" />}
+                    onClick={handleClickCreate}
+                  >
+                    创建第一个知识库
+                  </Button>
+                </div>
+              )}
+            </Card>
+          )}
+        </div>
+      </div>
+
+      {/* 新建知识库弹窗 */}
+      <PaperModal
+        open={showCreate}
+        title="新建知识库"
+        description="选择绑定的 Embedding AI 服务并填写知识库基本信息"
+        onClose={() => setShowCreate(false)}
+      >
+        <div className="space-y-4">
           <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Embedding 配置</label>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              Embedding 配置
+            </label>
             {embeddingConfigs.length > 0 ? (
               <div className="space-y-2">
-                <select
+                <CustomSelect
                   value={selectedEmbedId}
-                  onChange={e => {
-                    const config = embeddingConfigs.find(c => c.id === e.target.value)
-                    if (config) selectConfig(config)
-                  }}
-                  className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
-                >
-                  {embeddingConfigs.map(config => (
-                    <option key={config.id} value={config.id}>
-                      {config.name || 'Embedding AI'} - {config.modelName || '未指定模型'} {config.isActive ? '(使用中)' : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setSelectedEmbedId}
+                  options={embeddingConfigs.map(c => ({
+                    value: c.id || '',
+                    label: `${c.name || 'Embedding AI'} · ${c.modelName || '未指定模型'}${
+                      c.isActive ? '（使用中）' : ''
+                    }`,
+                  }))}
+                  placeholder="请选择 Embedding 配置"
+                />
                 <button
-                  onClick={() => setShowEmbeddingConfig(true)}
-                  className="text-xs text-primary-600 dark:text-primary-400 hover:underline"
+                  type="button"
+                  onClick={() => {
+                    setShowCreate(false)
+                    setShowEmbeddingConfig(true)
+                  }}
+                  className="text-xs text-[var(--accent-primary)] hover:underline cursor-pointer"
                 >
                   + 新建 Embedding 配置
                 </button>
               </div>
             ) : (
-              <div className="bg-amber-50 dark:bg-amber-900/20 rounded-md p-3">
-                <p className="text-sm text-amber-700 dark:text-amber-300 mb-2">尚未配置 Embedding AI</p>
-                <button
-                  onClick={() => setShowEmbeddingConfig(true)}
-                  className="px-3 py-1.5 bg-primary-600 text-white rounded-md text-sm font-medium hover:bg-primary-700"
+              <div className="p-3.5 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] space-y-2">
+                <p className="text-xs text-[var(--accent-amber)] font-medium">
+                  尚未配置 Embedding AI，请先完成配置
+                </p>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    setShowCreate(false)
+                    setShowEmbeddingConfig(true)
+                  }}
                 >
                   配置 Embedding AI
-                </button>
+                </Button>
               </div>
             )}
           </div>
 
-          {/* 选中配置的详情 */}
           {selectedEmbedId && activeEmbedConfig && (
-            <div className="bg-blue-50 dark:bg-blue-900/20 rounded-md p-3 text-xs text-blue-700 dark:text-blue-300">
-              <p className="font-medium">使用配置: {activeEmbedConfig.name}</p>
-              <p>模型: {activeEmbedConfig.modelName || '未指定'} | {activeEmbedConfig.baseUrl}</p>
+            <div className="p-3 rounded-lg bg-[var(--accent-slate-soft)] border border-[var(--accent-slate-border)] text-xs space-y-0.5">
+              <p className="font-medium text-[var(--accent-slate)]">
+                使用配置：{activeEmbedConfig.name || 'Embedding AI'}
+              </p>
+              <p className="text-[var(--text-secondary)] font-mono truncate">
+                {activeEmbedConfig.modelName || '未指定'} · {activeEmbedConfig.baseUrl}
+              </p>
             </div>
           )}
 
-          <input
-            type="text"
-            value={newName}
-            onChange={e => setNewName(e.target.value)}
-            placeholder="知识库名称"
-            className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
-          />
-          <input
-            type="text"
-            value={newDesc}
-            onChange={e => setNewDesc(e.target.value)}
-            placeholder="描述（可选）"
-            className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
-          />
-          <div className="flex gap-2">
-            <button onClick={handleCreate} disabled={!selectedEmbedId} className="px-3 py-1.5 bg-primary-600 text-white rounded-md text-sm disabled:opacity-50 disabled:cursor-not-allowed">创建</button>
-            <button onClick={() => setShowCreate(false)} className="px-3 py-1.5 border border-gray-300 dark:border-gray-600 rounded-md text-sm text-gray-700 dark:text-gray-300">← 返回</button>
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              知识库名称
+            </label>
+            <input
+              type="text"
+              value={newName}
+              onChange={e => setNewName(e.target.value)}
+              placeholder="例如：React 核心文档"
+              className={INPUT_CLS}
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              描述（可选）
+            </label>
+            <input
+              type="text"
+              value={newDesc}
+              onChange={e => setNewDesc(e.target.value)}
+              placeholder="简短说明收录范围与用途"
+              className={INPUT_CLS}
+            />
+          </div>
+
+          <div className="pt-2 flex items-center justify-end gap-2.5">
+            <Button variant="secondary" size="md" onClick={() => setShowCreate(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              loading={creating}
+              disabled={!selectedEmbedId || !newName.trim()}
+              onClick={handleCreate}
+            >
+              创建
+            </Button>
           </div>
         </div>
-      ) : (
-        <button
-          data-tour="kb-create-btn"
-          onClick={handleClickCreate}
-          className="mb-6 px-4 py-2 bg-primary-600 text-white rounded-md text-sm font-medium hover:bg-primary-700"
-        >
-          新建知识库
-        </button>
-      )}
+      </PaperModal>
 
-      {selectedKb ? (
-        <div>
-          <div className="flex items-center justify-between mb-4">
-            <button
-              onClick={() => { setSelectedKb(null); setDocuments([]); setSearchResults([]) }}
-              className="text-sm text-primary-600 dark:text-primary-400 hover:underline"
-            >
-              ← 返回列表
-            </button>
+      {/* 配置 Embedding AI 弹窗 */}
+      <PaperModal
+        open={showEmbeddingConfig}
+        title="配置 Embedding AI"
+        description="创建知识库前需先配置兼容 OpenAI 格式的 Embedding 服务，保存后可在设置页管理"
+        onClose={() => setShowEmbeddingConfig(false)}
+      >
+        <div className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              配置名称
+            </label>
+            <input
+              type="text"
+              value={embedName}
+              onChange={e => setEmbedName(e.target.value)}
+              placeholder="My Embedding AI"
+              className={INPUT_CLS}
+            />
           </div>
 
-          <div className="flex items-center justify-between mb-1">
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{selectedKb.name}</h2>
-            <div className="flex gap-2">
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              Embedding 模型
+            </label>
+            <input
+              type="text"
+              value={embedModel}
+              onChange={e => setEmbedModel(e.target.value)}
+              placeholder="如：text-embedding-3-small"
+              className={`${INPUT_CLS} font-mono`}
+            />
+            <p className="text-[11px] text-[var(--text-muted)] mt-1">
+              常见模型：text-embedding-3-small、text-embedding-3-large、text-embedding-ada-002
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              API Base URL
+            </label>
+            <input
+              type="text"
+              value={embedBaseUrl}
+              onChange={e => setEmbedBaseUrl(e.target.value)}
+              className={`${INPUT_CLS} font-mono`}
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              API Key
+            </label>
+            <div className="relative">
               <input
-                ref={fileInputRef}
-                type="file"
-                accept=".txt,.md,.markdown,.pdf,.docx"
-                multiple
-                onChange={handleUpload}
-                className="hidden"
+                type={showEmbedKey ? 'text' : 'password'}
+                value={embedApiKey}
+                onChange={e => setEmbedApiKey(e.target.value)}
+                placeholder="sk-..."
+                className={`${INPUT_CLS} pr-9 font-mono`}
               />
               <button
-                onClick={() => fileInputRef.current?.click()}
-                className="px-3 py-1.5 bg-primary-600 text-white rounded-md text-sm font-medium hover:bg-primary-700 transition-colors"
+                type="button"
+                onClick={() => setShowEmbedKey(prev => !prev)}
+                aria-label={showEmbedKey ? '隐藏 API Key' : '显示 API Key'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
               >
-                + 上传文档（最多3个）
+                {showEmbedKey ? <FiEyeOff className="w-4 h-4" /> : <FiEye className="w-4 h-4" />}
               </button>
             </div>
           </div>
-          <p className="text-xs text-gray-400 dark:text-gray-500 mb-4">支持 TXT / MD / PDF / DOCX，单文件 ≤ 10MB，每次最多 3 个，每库 ≤ 200 个文档</p>
 
-          {/* 搜索栏 */}
-          <div className="mb-4">
-            <SearchBar onSearch={handleSearch} placeholder="在知识库中搜索文档..." />
-          </div>
-
-          {/* 搜索结果 */}
-          {searchResults.length > 0 && (
-            <div className="mb-6 space-y-2">
-              <h3 className="text-sm font-medium text-gray-500 dark:text-gray-400">搜索结果（{searchResults.length}）</h3>
-              {searchResults.map(doc => (
-                <div key={doc.id} className="p-3 bg-gray-50 dark:bg-gray-800 rounded border border-gray-200 dark:border-gray-700">
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-xs font-medium text-gray-600 dark:text-gray-400">{doc.filename}</span>
-                    <span className="text-xs text-gray-400 dark:text-gray-500">{doc.fileType}</span>
-                  </div>
-                  <p className="text-sm text-gray-700 dark:text-gray-300 whitespace-pre-wrap line-clamp-5">
-                    {doc.content?.slice(0, 500)}
-                  </p>
-                </div>
-              ))}
+          {embedTestResult && (
+            <div
+              className={`p-3 rounded-lg border text-xs leading-relaxed ${
+                embedTestResult.success
+                  ? 'bg-[var(--accent-sage-soft)] border-[var(--accent-sage-border)] text-[var(--accent-sage)]'
+                  : 'bg-[var(--accent-danger-soft)] border-[var(--accent-danger-border)] text-[var(--accent-danger)]'
+              }`}
+            >
+              {embedTestResult.message}
             </div>
           )}
 
-          {/* 未向量化全局提示 */}
-          {!hasEmbeddingConfig && documents.some(d => d.status === 'ready' && (!d.chunkCount || d.chunkCount === 0)) && (
-            <div className="mb-4 p-3 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg">
-              <div className="flex items-start gap-2">
-                <svg className="w-4 h-4 text-amber-500 mt-0.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z" />
-                </svg>
-                <div>
-                  <p className="text-sm font-medium text-amber-800 dark:text-amber-300">部分文档未向量化</p>
-                  <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
-                    未配置 Embedding AI，文档仅支持基础关键词搜索。配置 Embedding 后可获得更精准的语义检索效果，提升 RAG 检索质量。
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* 文档列表 */}
-          <div>
-            <h3 className="text-sm font-medium text-gray-500 dark:text-gray-400 mb-2">文档列表（{documents.length}）</h3>
-            {documents.length > 0 ? (
-              <div className="space-y-2">
-                {documents.map(doc => (
-                  <div key={doc.id} className="flex items-center justify-between p-2 border border-gray-200 dark:border-gray-700 rounded bg-white dark:bg-gray-800">
-                    <div>
-                      <span className="text-sm font-medium text-gray-900 dark:text-gray-100">{doc.filename}</span>
-                      <span className={`text-xs ml-2 px-1.5 py-0.5 rounded ${
-                        doc.status === 'ready' && doc.chunkCount != null && doc.chunkCount > 0
-                          ? 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400'
-                          : doc.status === 'ready'
-                            ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400'
-                            : doc.status === 'error' ? 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400' :
-                        doc.status === 'embedding' ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400' :
-                        'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-400'
-                      }`}>
-                        {doc.status === 'ready' && doc.chunkCount != null && doc.chunkCount > 0
-                          ? '已向量化'
-                          : doc.status === 'ready' ? '未向量化' :
-                        doc.status === 'error' ? '错误' : doc.status === 'embedding' ? '向量化中' : '解析中'}
-                      </span>
-                      {doc.chunkCount != null && doc.chunkCount > 0 && (
-                        <span className="text-xs text-gray-400 dark:text-gray-500 ml-2">{doc.chunkCount} chunks</span>
-                      )}
-                      <span className="text-xs text-gray-400 ml-2">{doc.fileType}</span>
-                      {doc.status === 'error' && doc.errorMessage && (
-                        <p className="text-xs text-red-500 dark:text-red-400 mt-1 truncate max-w-md" title={doc.errorMessage}>
-                          {doc.errorMessage}
-                        </p>
-                      )}
-                      {doc.warningMessage && (
-                        <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
-                          {doc.warningMessage}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {doc.status === 'error' && (
-                        <button
-                          onClick={() => handleRetry(doc.id)}
-                          className="text-xs text-amber-600 dark:text-amber-400 hover:underline"
-                        >
-                          重试
-                        </button>
-                      )}
-                      <button
-                        onClick={() => kbApi.deleteDocument(doc.id).then(() => kbApi.getDocuments(selectedKb.id).then(setDocuments))}
-                        className="text-xs text-red-500 hover:underline"
-                      >
-                        删除
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="text-gray-400 text-sm">暂无文档，点击右上角「上传文档」添加</p>
-            )}
+          <div className="pt-2 flex flex-wrap items-center justify-end gap-2">
+            <Button variant="ghost" size="md" onClick={() => setShowEmbeddingConfig(false)}>
+              取消
+            </Button>
+            <Button
+              variant="secondary"
+              size="md"
+              loading={embedTesting}
+              onClick={handleEmbedTest}
+            >
+              测试连接
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              loading={embedSaving}
+              onClick={handleEmbedSave}
+            >
+              保存并继续
+            </Button>
           </div>
         </div>
-      ) : (
-        <>
-          {/* 批量操作栏 */}
-          {kbs.length > 0 && (
-            <div className="flex items-center justify-between mb-3 px-1">
-              <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 cursor-pointer">
-                <input type="checkbox"
-                  checked={selectedIds.size === kbs.length && kbs.length > 0}
-                  onChange={toggleSelectAll}
-                  className="w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-primary-600 focus:ring-primary-500" />
-                全选 {selectedIds.size > 0 && `(${selectedIds.size})`}
-              </label>
-              {selectedIds.size > 0 && (
-                <button onClick={() => setShowBatchDeleteConfirm(true)}
-                  className="px-3 py-1.5 bg-red-500 text-white rounded-md text-sm font-medium hover:bg-red-600 transition-colors">
-                  删除选中 ({selectedIds.size})
-                </button>
-              )}
-            </div>
-          )}
+      </PaperModal>
 
-          {/* 批量删除确认弹窗 */}
-          {showBatchDeleteConfirm && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-              <div className="bg-white dark:bg-gray-800 rounded-lg p-6 w-full max-w-sm mx-4">
-                <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100 mb-2">确认批量删除</h2>
-                <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
-                  确定要删除选中的 <span className="font-medium text-red-500">{selectedIds.size}</span> 个知识库吗？此操作不可撤销，知识库内的所有文档和向量数据将被删除。
-                </p>
-                <div className="flex gap-2 justify-end">
-                  <button onClick={() => setShowBatchDeleteConfirm(false)}
-                    className="px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700">
-                    取消
-                  </button>
-                  <button onClick={handleBatchDelete}
-                    className="px-4 py-2 bg-red-500 text-white rounded-md text-sm font-medium hover:bg-red-600">
-                    确认删除
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+      {/* 删除单个知识库确认 */}
+      <ConfirmDialog
+        open={Boolean(deleteTargetId)}
+        title="确认删除知识库"
+        description={
+          <>
+            确定要删除知识库「
+            <span className="font-medium text-[var(--text-primary)]">
+              {kbs.find(k => k.id === deleteTargetId)?.name}
+            </span>
+            」吗？此操作不可撤销，库内所有文档与向量数据将被永久清除。
+          </>
+        }
+        confirmText="确认删除"
+        variant="danger"
+        loading={deleting}
+        onConfirm={confirmDeleteKb}
+        onCancel={() => setDeleteTargetId(null)}
+      />
 
-          {/* 单个删除确认弹窗 */}
-          {deleteTargetId && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-              <div className="bg-white dark:bg-gray-800 rounded-lg p-6 w-full max-w-sm mx-4">
-                <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100 mb-2">确认删除</h2>
-                <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
-                  确定要删除知识库「<span className="font-medium text-gray-700 dark:text-gray-300">{kbs.find(k => k.id === deleteTargetId)?.name}</span>」吗？此操作不可撤销，知识库内的所有文档和向量数据将被删除。
-                </p>
-                <div className="flex gap-2 justify-end">
-                  <button onClick={() => setDeleteTargetId(null)}
-                    className="px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-md text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700">
-                    取消
-                  </button>
-                  <button onClick={confirmDelete}
-                    className="px-4 py-2 bg-red-500 text-white rounded-md text-sm font-medium hover:bg-red-600">
-                    确认删除
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+      {/* 批量删除知识库确认 */}
+      <ConfirmDialog
+        open={showBatchDeleteConfirm}
+        title="确认批量删除"
+        description={
+          <>
+            确定要删除选中的{' '}
+            <span className="font-medium text-[var(--accent-danger)] tabular-nums">
+              {selectedIds.size}
+            </span>{' '}
+            个知识库吗？此操作不可撤销，所有关联文档与向量数据将被永久清除。
+          </>
+        }
+        confirmText="确认删除"
+        variant="danger"
+        loading={deleting}
+        onConfirm={handleBatchDelete}
+        onCancel={() => setShowBatchDeleteConfirm(false)}
+      />
 
-          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-            <SortableContext items={kbs.map(k => k.id)} strategy={verticalListSortingStrategy}>
-              <div className="space-y-2">
-                {kbs.map(kb => (
-                  <SortableKbItem
-                    key={kb.id}
-                    kb={kb}
-                    selected={selectedIds.has(kb.id)}
-                    onSelect={() => setSelectedKb(kb)}
-                    onDelete={() => setDeleteTargetId(kb.id)}
-                    onToggleSelect={() => toggleSelect(kb.id)}
-                  />
-                ))}
-                {kbs.length === 0 && <p className="text-gray-500 dark:text-gray-400 text-sm">暂无知识库。</p>}
-              </div>
-            </SortableContext>
-          </DndContext>
-        </>
-      )}
+      {/* 删除单篇文档确认 */}
+      <ConfirmDialog
+        open={Boolean(deleteDocTarget)}
+        title="确认删除文档"
+        description={
+          <>
+            确定要删除文档「
+            <span className="font-medium text-[var(--text-primary)]">
+              {deleteDocTarget?.filename}
+            </span>
+            」吗？对应的切片与向量索引也将一并移除。
+          </>
+        }
+        confirmText="确认删除"
+        variant="danger"
+        loading={deleting}
+        onConfirm={confirmDeleteDoc}
+        onCancel={() => setDeleteDocTarget(null)}
+      />
     </div>
   )
 }

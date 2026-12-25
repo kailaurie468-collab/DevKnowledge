@@ -1,178 +1,318 @@
 import { useState } from 'react'
-import type { SkillSuggestion, SkillStep } from '@/types/api'
+import { FiCheck, FiEdit2, FiPlus, FiTrash2, FiX } from 'react-icons/fi'
+import { STEP_TYPE_LABELS } from '@/types/skills'
+import type { SkillStep, SkillSuggestion } from '@/types/api'
+import { Badge, Button, Card } from '@/components/ui'
+import { CustomSelect } from '@/components/effects/CustomSelect'
+import { SKILL_CATEGORY_LABELS } from './SkillCard'
 
-interface SkillSuggestionCardProps {
+export interface SkillSuggestionCardProps {
   suggestion: SkillSuggestion
-  onAccept: (id: string) => void
-  onDismiss: (id: string) => void
-  onUpdate: (id: string, data: Partial<SkillSuggestion>) => void
+  onAccept: (id: string) => Promise<void> | void
+  onDismiss: (id: string) => Promise<void> | void
+  onUpdate: (id: string, data: Partial<SkillSuggestion>) => Promise<void> | void
 }
 
-export function SkillSuggestionCard({ suggestion, onAccept, onDismiss, onUpdate }: SkillSuggestionCardProps) {
-  const [editing, setEditing] = useState(false)
-  const [name, setName] = useState(suggestion.name)
-  const [description, setDescription] = useState(suggestion.description)
-  const [steps, setSteps] = useState(suggestion.suggestedSteps)
+const STEP_TYPE_OPTIONS = Object.entries(STEP_TYPE_LABELS).map(([value, label]) => ({
+  value,
+  label,
+}))
 
-  const handleSave = () => {
-    onUpdate(suggestion.id, { name, description, suggestedSteps: steps })
-    setEditing(false)
+export function SkillSuggestionCard({
+  suggestion,
+  onAccept,
+  onDismiss,
+  onUpdate,
+}: SkillSuggestionCardProps) {
+  const initialSteps = Array.isArray(suggestion.suggestedSteps) ? suggestion.suggestedSteps : []
+
+  const [editing, setEditing] = useState(false)
+  const [busyAction, setBusyAction] = useState<'accept' | 'dismiss' | 'save' | null>(null)
+  const [name, setName] = useState(suggestion.name)
+  const [description, setDescription] = useState(suggestion.description || '')
+  const [triggerDescription, setTriggerDescription] = useState(suggestion.triggerDescription || '')
+  const [steps, setSteps] = useState(initialSteps)
+
+  const catMeta = suggestion.category
+    ? SKILL_CATEGORY_LABELS[suggestion.category] || {
+        label: suggestion.category,
+        variant: 'neutral' as const,
+      }
+    : null
+
+  const handleSave = async () => {
+    if (!name.trim()) return
+    setBusyAction('save')
+    try {
+      await onUpdate(suggestion.id, {
+        name: name.trim(),
+        description: description.trim(),
+        triggerDescription: triggerDescription.trim(),
+        suggestedSteps: steps,
+      })
+      setEditing(false)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const startEditing = () => {
+    setName(suggestion.name)
+    setDescription(suggestion.description || '')
+    setTriggerDescription(suggestion.triggerDescription || '')
+    setSteps(Array.isArray(suggestion.suggestedSteps) ? suggestion.suggestedSteps : [])
+    setEditing(true)
   }
 
   const handleCancel = () => {
     setName(suggestion.name)
-    setDescription(suggestion.description)
-    setSteps(suggestion.suggestedSteps)
+    setDescription(suggestion.description || '')
+    setTriggerDescription(suggestion.triggerDescription || '')
+    setSteps(initialSteps)
     setEditing(false)
   }
 
-  const updateStep = (index: number, field: keyof SkillStep, value: string) => {
-    setSteps(prev => prev.map((s, i) => i === index ? { ...s, [field]: value } : s))
+  const handleAccept = async () => {
+    setBusyAction('accept')
+    try {
+      await onAccept(suggestion.id)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleDismiss = async () => {
+    setBusyAction('dismiss')
+    try {
+      await onDismiss(suggestion.id)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const updateStep = (index: number, field: keyof Omit<SkillStep, 'id'>, value: string) => {
+    setSteps((prev) => prev.map((s, i) => (i === index ? { ...s, [field]: value } : s)))
   }
 
   const addStep = () => {
-    setSteps(prev => [...prev, { title: '', description: '', stepType: 'action' as const, stepOrder: prev.length + 1 }])
+    setSteps((prev) => [
+      ...prev,
+      {
+        title: '',
+        description: '',
+        stepType: 'action' as const,
+        stepOrder: prev.length + 1,
+      },
+    ])
   }
 
   const removeStep = (index: number) => {
-    setSteps(prev => prev.filter((_, i) => i !== index).map((s, i) => ({ ...s, stepOrder: i + 1 })))
+    setSteps((prev) =>
+      prev.filter((_, i) => i !== index).map((s, i) => ({ ...s, stepOrder: i + 1 }))
+    )
   }
 
   return (
-    <div className="p-4 border border-gray-200 rounded-lg bg-white">
+    <Card padding="md" className="space-y-3.5">
       {editing ? (
-        <div className="space-y-3">
+        <div className="space-y-3.5">
           <div>
-            <label className="block text-xs font-medium text-gray-500 mb-1">名称</label>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+              名称
+            </label>
             <input
               type="text"
               value={name}
-              onChange={e => setName(e.target.value)}
-              className="w-full px-3 py-1.5 border border-gray-300 rounded-md text-sm"
+              onChange={(e) => setName(e.target.value)}
+              className="w-full px-3 py-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-elevated)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
+
           <div>
-            <label className="block text-xs font-medium text-gray-500 mb-1">描述</label>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+              描述
+            </label>
             <textarea
               value={description}
-              onChange={e => setDescription(e.target.value)}
+              onChange={(e) => setDescription(e.target.value)}
               rows={2}
-              className="w-full px-3 py-1.5 border border-gray-300 rounded-md text-sm resize-none"
+              className="w-full px-3 py-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-elevated)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] resize-none"
             />
           </div>
+
           <div>
-            <label className="block text-xs font-medium text-gray-500 mb-1">步骤</label>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+              触发条件
+            </label>
+            <input
+              type="text"
+              value={triggerDescription}
+              onChange={(e) => setTriggerDescription(e.target.value)}
+              className="w-full px-3 py-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-elevated)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-medium text-[var(--text-secondary)]">建议步骤</label>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={addStep}
+                icon={<FiPlus className="w-3.5 h-3.5" />}
+              >
+                添加步骤
+              </Button>
+            </div>
+
             <div className="space-y-2">
               {steps.map((step, i) => (
-                <div key={i} className="flex gap-2 items-start">
-                  <span className="text-xs text-gray-400 mt-2 shrink-0">#{i + 1}</span>
-                  <div className="flex-1 space-y-1">
+                <div
+                  key={i}
+                  className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] space-y-2"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-mono text-[var(--text-muted)] shrink-0">
+                      #{i + 1}
+                    </span>
                     <input
                       type="text"
                       value={step.title}
-                      onChange={e => updateStep(i, 'title', e.target.value)}
+                      onChange={(e) => updateStep(i, 'title', e.target.value)}
                       placeholder="步骤标题"
-                      className="w-full px-2 py-1 border border-gray-300 rounded text-sm"
+                      className="flex-1 min-w-0 px-2.5 py-1 rounded-md border border-[var(--border-default)] bg-[var(--surface-card)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
                     />
-                    <input
-                      type="text"
-                      value={step.description}
-                      onChange={e => updateStep(i, 'description', e.target.value)}
-                      placeholder="步骤描述"
-                      className="w-full px-2 py-1 border border-gray-300 rounded text-sm"
-                    />
+                    <div className="w-28 shrink-0">
+                      <CustomSelect
+                        value={step.stepType}
+                        onChange={(val) => updateStep(i, 'stepType', val)}
+                        options={STEP_TYPE_OPTIONS}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeStep(i)}
+                      aria-label="删除步骤"
+                      className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] cursor-pointer"
+                    >
+                      <FiTrash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                  <select
-                    value={step.stepType}
-                    onChange={e => updateStep(i, 'stepType', e.target.value)}
-                    className="px-2 py-1 border border-gray-300 rounded text-xs mt-0.5"
-                  >
-                    <option value="action">action</option>
-                    <option value="decision">decision</option>
-                    <option value="validation">validation</option>
-                    <option value="reference">reference</option>
-                  </select>
-                  <button
-                    onClick={() => removeStep(i)}
-                    className="text-red-400 hover:text-red-600 text-xs mt-1"
-                  >
-                    x
-                  </button>
+                  <input
+                    type="text"
+                    value={step.description}
+                    onChange={(e) => updateStep(i, 'description', e.target.value)}
+                    placeholder="步骤描述"
+                    className="w-full px-2.5 py-1 rounded-md border border-[var(--border-default)] bg-[var(--surface-card)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
                 </div>
               ))}
-              <button onClick={addStep} className="text-xs text-primary-600 hover:underline">
-                + 添加步骤
-              </button>
             </div>
           </div>
-          <div className="flex gap-2">
-            <button onClick={handleSave} className="px-3 py-1.5 bg-primary-600 text-white rounded-md text-sm">
-              保存
-            </button>
-            <button onClick={handleCancel} className="px-3 py-1.5 border border-gray-300 rounded-md text-sm">
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+            <Button variant="secondary" size="sm" onClick={handleCancel}>
               取消
-            </button>
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busyAction === 'save'}
+              disabled={!name.trim()}
+              onClick={handleSave}
+            >
+              保存修改
+            </Button>
           </div>
         </div>
       ) : (
         <>
-          <div className="flex items-start justify-between mb-2">
-            <div>
-              <h3 className="font-semibold text-gray-900">{suggestion.name}</h3>
-              {suggestion.category && (
-                <span className="text-xs px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded">
-                  {suggestion.category}
-                </span>
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                  {suggestion.name}
+                </h3>
+                {catMeta && <Badge variant={catMeta.variant}>{catMeta.label}</Badge>}
+              </div>
+              {suggestion.description && (
+                <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                  {suggestion.description}
+                </p>
               )}
             </div>
-            <span className="text-xs text-gray-400">AI 推荐</span>
+            <Badge variant="amber" className="shrink-0">
+              实验性模板
+            </Badge>
           </div>
 
-          <p className="text-sm text-gray-600 mb-3">{suggestion.description}</p>
+          {suggestion.triggerDescription && (
+            <p className="text-xs text-[var(--text-muted)]">
+              触发条件：<span className="text-[var(--text-secondary)]">{suggestion.triggerDescription}</span>
+            </p>
+          )}
 
-          <div className="mb-3">
-            <p className="text-xs text-gray-400 mb-1">触发条件：{suggestion.triggerDescription}</p>
-          </div>
-
-          <div className="mb-3 space-y-1.5">
-            {suggestion.suggestedSteps.map((step, i) => (
-              <div key={i} className="flex items-start gap-2 text-sm">
-                <span className="text-xs font-mono text-gray-400 shrink-0 mt-0.5">#{i + 1}</span>
-                <span className="text-xs px-1 py-0.5 bg-gray-100 rounded shrink-0">{step.stepType}</span>
-                <div>
-                  <span className="font-medium text-gray-800">{step.title}</span>
-                  <span className="text-gray-500 ml-1">— {step.description}</span>
+          {initialSteps.length > 0 && (
+            <div className="space-y-1.5 rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] p-3">
+              {initialSteps.map((step, i) => (
+                <div key={i} className="flex items-start gap-2 text-xs leading-relaxed">
+                  <span className="font-mono tabular-nums text-[var(--text-muted)] shrink-0 mt-0.5">
+                    #{i + 1}
+                  </span>
+                  <Badge variant="neutral" className="shrink-0">
+                    {STEP_TYPE_LABELS[step.stepType] || step.stepType}
+                  </Badge>
+                  <div className="min-w-0">
+                    <span className="font-medium text-[var(--text-primary)]">{step.title}</span>
+                    {step.description && (
+                      <span className="text-[var(--text-secondary)]"> — {step.description}</span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
 
-          <div className="mb-3 p-2 bg-gray-50 rounded text-xs text-gray-500">
-            <span className="font-medium">来源：</span>{suggestion.sourceSummary}
-          </div>
+          {suggestion.sourceSummary && (
+            <div className="px-3 py-2 rounded-lg bg-[var(--surface-subtle)]/70 text-xs text-[var(--text-secondary)]">
+              <span className="font-medium text-[var(--text-primary)]">推荐依据：</span>
+              {suggestion.sourceSummary}
+            </div>
+          )}
 
-          <div className="flex gap-2">
-            <button
-              onClick={() => onAccept(suggestion.id)}
-              className="px-3 py-1.5 bg-primary-600 text-white rounded-md text-sm hover:bg-primary-700"
+          <div className="flex items-center gap-2 pt-1 flex-wrap">
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busyAction === 'accept'}
+              disabled={busyAction !== null && busyAction !== 'accept'}
+              onClick={handleAccept}
+              icon={<FiCheck className="w-3.5 h-3.5" />}
             >
-              采纳
-            </button>
-            <button
-              onClick={() => setEditing(true)}
-              className="px-3 py-1.5 border border-gray-300 rounded-md text-sm hover:bg-gray-50"
+              采纳为 Skill
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busyAction !== null}
+              onClick={startEditing}
+              icon={<FiEdit2 className="w-3.5 h-3.5" />}
             >
               编辑
-            </button>
-            <button
-              onClick={() => onDismiss(suggestion.id)}
-              className="px-3 py-1.5 text-sm text-gray-500 hover:text-gray-700"
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              loading={busyAction === 'dismiss'}
+              disabled={busyAction !== null && busyAction !== 'dismiss'}
+              onClick={handleDismiss}
+              icon={<FiX className="w-3.5 h-3.5" />}
             >
               忽略
-            </button>
+            </Button>
           </div>
         </>
       )}
-    </div>
+    </Card>
   )
 }

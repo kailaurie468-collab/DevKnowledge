@@ -1,9 +1,23 @@
 import { useState, useEffect, useCallback } from 'react'
+import { FiArrowLeft, FiArrowRight, FiExternalLink, FiGlobe, FiBookOpen } from 'react-icons/fi'
 import { knowledgeApi, type WebSearchResult } from '@/api/knowledge'
 import { SearchBar } from '@/components/knowledge/SearchBar'
 import { FrameworkGrid } from '@/components/knowledge/FrameworkGrid'
 import { LinkCard } from '@/components/knowledge/LinkCard'
+import { Badge, Button, Card, type BadgeVariant } from '@/components/ui'
 import type { Framework, KnowledgeLink, LinkSearchResult } from '@/types/api'
+
+const CATEGORY_VARIANTS: Record<string, BadgeVariant> = {
+  frontend: 'slate',
+  backend: 'sage',
+  mobile: 'amber',
+}
+
+const CATEGORY_LABELS: Record<string, string> = {
+  frontend: '前端',
+  backend: '后端',
+  mobile: '移动端',
+}
 
 export function KnowledgePage() {
   const [frameworks, setFrameworks] = useState<Framework[]>([])
@@ -13,6 +27,8 @@ export function KnowledgePage() {
   const [webResults, setWebResults] = useState<WebSearchResult[]>([])
   const [isSearching, setIsSearching] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+  const [globalInputSync, setGlobalInputSync] = useState<string | undefined>(undefined)
+
   // 框架内搜索
   const [fwSearchQuery, setFwSearchQuery] = useState('')
   const [fwSearchResults, setFwSearchResults] = useState<LinkSearchResult[]>([])
@@ -75,159 +91,338 @@ export function KnowledgePage() {
     }
   }, [selectedFw])
 
-  // 框架内搜索 → 跳转到全局搜索
+  // 框架内搜索 → 扩大至全局搜索
   const expandToGlobalSearch = useCallback(() => {
     if (fwSearchQuery) {
-      setSearchQuery(fwSearchQuery)
-      handleSearch(fwSearchQuery)
+      const q = fwSearchQuery
+      setGlobalInputSync(q)
+      setSearchQuery(q)
+      handleSearch(q)
       setFwSearchQuery('')
       setFwSearchResults([])
     }
   }, [fwSearchQuery, handleSearch])
 
+  const resetGlobalSearch = () => {
+    setGlobalInputSync('')
+    setSearchQuery('')
+    setSearchResults([])
+    setWebResults([])
+  }
+
   const showGlobalSearch = searchQuery.length > 0
 
   return (
-    <div>
-      <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 mb-4">知识搜索</h1>
-
-      <div className="mb-6">
-        <SearchBar onSearch={handleSearch} placeholder="搜索文档... 例如 React useEffect" />
+    <div className="max-w-[960px] mx-auto space-y-6 animate-editorial-in">
+      {/* 页头 */}
+      <div>
+        <h1 className="font-editorial text-2xl font-semibold text-[var(--text-primary)]">
+          知识搜索
+        </h1>
+        <p className="mt-1 text-sm text-[var(--text-secondary)]">
+          浏览常用框架文档索引，或融合本地知识链接与 Web 实时检索
+        </p>
       </div>
 
+      {/* 主搜索框 */}
+      <SearchBar
+        onSearch={handleSearch}
+        externalValue={globalInputSync}
+        enableShortcut
+        placeholder="搜索文档或技术主题，例如 React useEffect…"
+      />
+
       {showGlobalSearch ? (
-        <div className="space-y-8">
-          <button
-            onClick={() => { setSearchQuery(''); setSearchResults([]); setWebResults([]) }}
-            className="text-sm text-primary-600 dark:text-primary-400 hover:underline"
-          >
-            ← 返回框架列表
-          </button>
+        <div className="space-y-7">
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={resetGlobalSearch}
+              className="inline-flex items-center gap-1.5 text-sm text-[var(--accent-primary)] hover:text-[var(--accent-primary-hover)] transition-colors duration-150 cursor-pointer"
+            >
+              <FiArrowLeft className="w-4 h-4" />
+              <span>返回框架列表</span>
+            </button>
+            <span className="text-xs text-[var(--text-muted)] truncate max-w-[320px]">
+              关键词：{searchQuery}
+            </span>
+          </div>
 
           {/* 本地知识库结果 */}
-          <div>
-            <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 mb-3">
-              {isSearching ? '搜索中...' : `本地知识库 · ${searchResults.length} 条结果`}
-            </h2>
+          <section className="space-y-3">
+            <div className="flex items-center gap-2">
+              <FiBookOpen className="w-4 h-4 text-[var(--text-muted)]" />
+              <h2 className="text-sm font-medium text-[var(--text-primary)]">本地文档索引</h2>
+              {isSearching ? (
+                <Badge variant="slate" size="sm" dot>
+                  检索中…
+                </Badge>
+              ) : (
+                <Badge variant="neutral" size="sm">
+                  {searchResults.length} 条
+                </Badge>
+              )}
+            </div>
             {searchResults.length > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 {searchResults.map(result => (
                   <LinkCard key={result.link.id} result={result} />
                 ))}
               </div>
             ) : (
-              !isSearching && <p className="text-sm text-gray-400 dark:text-gray-500">无匹配结果</p>
+              !isSearching && (
+                <Card
+                  elevated
+                  padding="md"
+                  className="text-center text-sm text-[var(--text-muted)] border-dashed"
+                >
+                  本地索引暂无匹配结果
+                </Card>
+              )
             )}
-          </div>
+          </section>
 
           {/* Web 搜索结果 */}
-          <div>
-            <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 mb-3">
-              {isSearching ? '' : `Web 搜索 · ${webResults.length} 条结果`}
-            </h2>
-            {webResults.length > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {webResults.map((result, i) => (
-                  <a
-                    key={i}
-                    href={result.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="block p-4 border border-gray-200 dark:border-gray-700 rounded-lg hover:border-primary-300 dark:hover:border-primary-500 hover:shadow-sm transition-all bg-white dark:bg-gray-800"
-                  >
-                    <h3 className="font-medium text-gray-900 dark:text-gray-100 text-sm mb-1">{result.title}</h3>
-                    <p className="text-xs text-gray-400 dark:text-gray-500 mb-1.5 truncate">{result.url}</p>
-                    {result.description && (
-                      <p className="text-sm text-gray-500 dark:text-gray-400 line-clamp-2">{result.description}</p>
-                    )}
-                  </a>
-                ))}
+          {!isSearching && (
+            <section className="space-y-3">
+              <div className="flex items-center gap-2">
+                <FiGlobe className="w-4 h-4 text-[var(--text-muted)]" />
+                <h2 className="text-sm font-medium text-[var(--text-primary)]">Web 搜索</h2>
+                <Badge variant="neutral" size="sm">
+                  {webResults.length} 条
+                </Badge>
               </div>
-            ) : (
-              !isSearching && <p className="text-sm text-gray-400">无 Web 结果</p>
-            )}
-          </div>
+              {webResults.length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {webResults.map((result, i) => (
+                    <a
+                      key={`${result.url}-${i}`}
+                      href={result.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="group block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/25"
+                    >
+                      <Card hover padding="md" className="h-full flex flex-col">
+                        <div className="flex items-start justify-between gap-2 mb-1">
+                          <h3 className="font-medium text-sm text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] transition-colors duration-150 line-clamp-1">
+                            {result.title}
+                          </h3>
+                          <FiExternalLink className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 mt-0.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150" />
+                        </div>
+                        <p className="text-xs font-mono text-[var(--text-muted)] mb-2 truncate">
+                          {result.url}
+                        </p>
+                        {result.description && (
+                          <p className="text-[13px] leading-relaxed text-[var(--text-secondary)] line-clamp-2 mt-auto">
+                            {result.description}
+                          </p>
+                        )}
+                      </Card>
+                    </a>
+                  ))}
+                </div>
+              ) : (
+                <Card
+                  elevated
+                  padding="md"
+                  className="text-center text-sm text-[var(--text-muted)] border-dashed"
+                >
+                  暂无 Web 搜索结果
+                </Card>
+              )}
+            </section>
+          )}
         </div>
       ) : selectedFw ? (
-        <div>
-          <button
-            onClick={() => { setSelectedFw(null); setLinks([]) }}
-            className="text-sm text-primary-600 dark:text-primary-400 hover:underline mb-4"
-          >
-            ← 返回框架列表
-          </button>
-          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-3">{selectedFw.name}</h2>
+        <div className="space-y-5">
+          {/* 面包屑 */}
+          <div className="flex items-center gap-2 text-sm">
+            <button
+              type="button"
+              onClick={() => { setSelectedFw(null); setLinks([]) }}
+              className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] transition-colors duration-150 cursor-pointer"
+            >
+              <FiArrowLeft className="w-4 h-4" />
+              <span>框架列表</span>
+            </button>
+            <span className="text-[var(--text-muted)]">/</span>
+            <span className="font-medium text-[var(--text-primary)]">{selectedFw.name}</span>
+          </div>
+
+          {/* 框架信息卡片 */}
+          <Card elevated padding="md" className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-start gap-3.5 min-w-0">
+              {selectedFw.iconUrl ? (
+                <img
+                  src={selectedFw.iconUrl}
+                  alt={selectedFw.name}
+                  className="w-11 h-11 rounded-xl object-contain p-1.5 bg-[var(--surface-card)] border border-[var(--border-subtle)] shrink-0"
+                />
+              ) : (
+                <div className="w-11 h-11 rounded-xl bg-[var(--surface-subtle)] border border-[var(--border-subtle)] flex items-center justify-center text-base font-semibold text-[var(--text-primary)] shrink-0">
+                  {selectedFw.name[0]}
+                </div>
+              )}
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-lg font-semibold text-[var(--text-primary)]">
+                    {selectedFw.name}
+                  </h2>
+                  <Badge
+                    variant={CATEGORY_VARIANTS[selectedFw.category] || 'neutral'}
+                    size="sm"
+                    pill
+                  >
+                    {CATEGORY_LABELS[selectedFw.category] || selectedFw.category}
+                  </Badge>
+                </div>
+                {selectedFw.description && (
+                  <p className="mt-1 text-sm text-[var(--text-secondary)] leading-relaxed">
+                    {selectedFw.description}
+                  </p>
+                )}
+              </div>
+            </div>
+            {selectedFw.baseUrl && (
+              <a
+                href={selectedFw.baseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors duration-150 shrink-0"
+              >
+                <span>官方文档</span>
+                <FiExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
+          </Card>
 
           {/* 框架内搜索框 */}
-          <div className="mb-4">
-            <SearchBar onSearch={handleFwSearch} placeholder={`在 ${selectedFw.name} 中搜索...`} />
-          </div>
+          <SearchBar
+            onSearch={handleFwSearch}
+            placeholder={`在 ${selectedFw.name} 中搜索文档链接…`}
+          />
 
           {/* 框架内搜索结果 */}
           {fwSearchQuery ? (
-            <div>
-              <div className="flex items-center justify-between mb-3">
-                <h3 className="text-sm font-medium text-gray-500 dark:text-gray-400">
-                  {fwSearching ? '搜索中...' : `${selectedFw.name} · ${fwSearchResults.length} 条结果`}
-                </h3>
+            <div className="space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-medium text-[var(--text-primary)]">
+                    {selectedFw.name} 检索结果
+                  </h3>
+                  {fwSearching ? (
+                    <Badge variant="slate" size="sm" dot>
+                      搜索中…
+                    </Badge>
+                  ) : (
+                    <Badge variant="neutral" size="sm">
+                      {fwSearchResults.length} 条
+                    </Badge>
+                  )}
+                </div>
                 <button
+                  type="button"
                   onClick={() => { setFwSearchQuery(''); setFwSearchResults([]) }}
-                  className="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+                  className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   清除搜索
                 </button>
               </div>
               {fwSearchResults.length > 0 ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   {fwSearchResults.map(result => (
                     <LinkCard key={result.link.id} result={result} />
                   ))}
                 </div>
               ) : (
-                !fwSearching && <p className="text-sm text-gray-400">当前框架无匹配结果</p>
+                !fwSearching && (
+                  <Card
+                    elevated
+                    padding="md"
+                    className="text-center text-sm text-[var(--text-muted)] border-dashed"
+                  >
+                    当前框架下暂无匹配结果
+                  </Card>
+                )
               )}
-              <button
-                onClick={expandToGlobalSearch}
-                className="mt-4 text-sm text-primary-600 hover:underline"
-              >
-                搜索全部框架 →
-              </button>
+              <div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={expandToGlobalSearch}
+                  className="text-[var(--accent-primary)] hover:text-[var(--accent-primary-hover)] px-2"
+                >
+                  <span>扩大至全部框架与 Web 搜索</span>
+                  <FiArrowRight className="w-3.5 h-3.5 ml-1" />
+                </Button>
+              </div>
             </div>
           ) : (
             /* 框架链接列表 */
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {links.map(link => (
-                <a
-                  key={link.id}
-                  href={link.anchor ? `${link.url}#${link.anchor}` : link.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="block p-3 border border-gray-200 rounded-lg hover:border-primary-300 hover:shadow-sm transition-all"
+            <div className="space-y-3">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-medium text-[var(--text-secondary)]">文档链接</h3>
+                <Badge variant="neutral" size="sm">
+                  {links.length}
+                </Badge>
+              </div>
+              {links.length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {links.map(link => (
+                    <a
+                      key={link.id}
+                      href={link.anchor ? `${link.url}#${link.anchor}` : link.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="group block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/25"
+                    >
+                      <Card hover padding="md" className="h-full flex flex-col">
+                        <div className="flex items-start justify-between gap-2 mb-1">
+                          <h4 className="font-medium text-sm text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] transition-colors duration-150 line-clamp-1">
+                            {link.title}
+                          </h4>
+                          <FiExternalLink className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 mt-0.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150" />
+                        </div>
+                        {link.description && (
+                          <p className="text-[13px] leading-relaxed text-[var(--text-secondary)] line-clamp-2 mb-2">
+                            {link.description}
+                          </p>
+                        )}
+                        {link.tags.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 mt-auto pt-1">
+                            {link.tags.map(tag => (
+                              <Badge key={tag} variant="neutral" size="sm">
+                                {tag}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </Card>
+                    </a>
+                  ))}
+                </div>
+              ) : (
+                <Card
+                  elevated
+                  padding="md"
+                  className="text-center text-sm text-[var(--text-muted)] border-dashed"
                 >
-                  <h3 className="font-medium text-sm text-gray-900 mb-1">{link.title}</h3>
-                  {link.description && (
-                    <p className="text-xs text-gray-500 line-clamp-2">{link.description}</p>
-                  )}
-                  {link.tags.length > 0 && (
-                    <div className="flex flex-wrap gap-1 mt-2">
-                      {link.tags.map(tag => (
-                        <span key={tag} className="text-xs px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded">
-                          {tag}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </a>
-              ))}
-              {links.length === 0 && <p className="text-gray-500 text-sm">暂无链接。</p>}
+                  该框架暂无收录链接
+                </Card>
+              )}
             </div>
           )}
         </div>
       ) : (
-        <div>
-          <h2 className="text-sm font-medium text-gray-500 mb-3">框架列表</h2>
+        <section className="space-y-3.5">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-medium text-[var(--text-secondary)]">框架列表</h2>
+            <Badge variant="neutral" size="sm">
+              {frameworks.length}
+            </Badge>
+          </div>
           <FrameworkGrid frameworks={frameworks} onSelect={setSelectedFw} />
-        </div>
+        </section>
       )}
     </div>
   )
