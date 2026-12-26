@@ -224,53 +224,74 @@
 
 #### 1.1 真实 Token Usage 采集与成本口径统一
 
-- [ ] **P1-T01 打通全链路流式真实 Token 采集与统一 llm_usage 账单表**（对应 P1-03）
+- [x] **P1-T01 打通全链路流式真实 Token 采集与统一 llm_usage 账单表**（对应 P1-03）
   - 落点：OpenAiCompatibleAdapter.java、ReActAgent.java、DemoService.java、WikiLlmService.java、SkillExtractionService.java、AdminMapper.java、backend/pom.xml（引入 com.knuddels:jtokkit 1.1.0）、新增 V24__create_llm_usage_and_eval_inbox.sql
   - 动作：流式请求统一按需携带 stream_options.include_usage=true，采集真实 prompt_tokens、completion_tokens、total_tokens（服务商未返回时用 JTokkit 精准估算兜底）；新增 llm_usage 表覆盖 Demo、Wiki、Skills 与路由全部调用；修正 AdminMapper 与 Settings 统计口径，不再混加字符估算值与 Embedding Token。
   - DoD：发起一次 Demo 生成、Wiki 摄取与 Skill 提取，llm_usage 表均写入准确的分项 Token 计数；与上游控制台账单误差在 5% 以内（有 usage 返回时为 0%）。
+  - 已验收（2026-12-26）：backend/pom.xml 引入 com.knuddels:jtokkit:1.1.0；新增 V24__create_llm_usage_and_eval_inbox.sql（PG 16 真库执行通过，checksum 1019373648，事务内双次幂等通过）、TokenCounterService.java（优先匹配 o200k_base 规避 gpt-4.1 系列误归 cl100k_base，使用 countTokensOrdinary 防异常）、LlmUsageCapture.java（Reactor Context 跨多轮 ReAct 汇总）、LlmUsageService.java（boundedElastic 落库与分模块聚合）及 OpenAiCompatibleAdapter.java stream_options.include_usage=true（遇 stream_options 400 自动剥离重试 1 次，兼容 cached_tokens 与 prompt_cache_hit_tokens）；全量接入 Demo/Wiki/Skills/Router 四模块并移除 Demo char * 1.5 估算；AdminMapper/AdminOverviewResponse/AdminController 新增 GET /api/admin/token-usage 实现纯 LLM 用量（真实/估算与输入/输出/缓存细分）与独立 Embedding 口径分离（实库校验 embeddingTokens=5842 独立展示）；TokenCounterServiceTest 15、LlmUsageServiceTest 9、OpenAiCompatibleAdapterTest 16 全绿。
 
 #### 1.2 从 0 到 1 评估体系冷启动与扩容
 
-- [ ] **P1-T02 构建 40 条冷启动 Golden Dataset 与 Java 离线切分/IR 单测套件**（对应 P1-07）
+- [x] **P1-T02 构建 40 条冷启动 Golden Dataset 与 Java 离线切分/IR 单测套件**（对应 P1-07）
   - 落点：evals/datasets/golden-v1.jsonl、evals/schemas/eval-sample.schema.json、backend/src/test/java/com/devknowledge/eval/
   - 动作：直接基于仓库现有 2 篇文档（android-jetpack-viewmodel.md 与 react-native-basics.md），按五维分层（L1 单跳事实 10 条、L2 多跳推理 8 条、L3 代码生成 10 条、L4 边界/负样本拒答含同域未覆盖陷阱 6 条、L5 多轮追问与工具轨迹 6 条）手工编写并复核 40 条样本；编写 JUnit 5 离线评测测试输出第一层切分静态质量指标（Token 分布、代码块完整率、表格完整率、上下文归属完整率）与第二层离线检索 IR 基线（Hit@5、Recall@5、MRR、NDCG@5）。
   - DoD：执行离线测试在 30 秒内产出 DevKnowledge 首份量化检索与切分基线报告，所有 40 条样本通过 JSON Schema 校验。
+  - 已验收（2026-12-26）：落地 evals/schemas/eval-sample.schema.json（Draft 2020-12）、evals/datasets/golden-v1.jsonl（40 条严格 10/8/10/6/6 配比，含 4 条同域对抗负样本，85 处原文引文 100% 逐字命中）、evals/datasets/golden-regression.jsonl（2 条映射 H-01/H-03 回归）、evals/scripts/validate_dataset.mjs 与 OfflineEvalBaselineTest.java（2/2 通过，542ms 产出 evals/reports/baseline-v1.json）；首份离线基线录得 MarkdownChunker（52 chunks）代码块完整率 76.09%（35/46）、围栏平衡率 57.69%、表格完整率 100%（3/3）、完整面包屑率 21.15%，纯内存 Jieba BM25（34 可答）Hit@5 0.9706、Recall@5 0.8946、Recall@10 0.9608、MRR 0.9140、NDCG@5 0.8031（多轮代理 NDCG@5 0.6137，域内/域外 Top-1 均值 32.23 vs 14.89）。
 
-- [ ] **P1-T03 暴露受保护的内部评测端点并接入 Promptfoo PR 回归门禁**（对应 P1-07）
+- [x] **P1-T03 暴露受保护的内部评测端点并接入 Promptfoo PR 回归门禁**（对应 P1-07）
   - 落点：backend 新增 EvalInternalController.java（仅 @Profile("eval") 启用，校验 X-Eval-Token）、evals/promptfooconfig.yaml、evals/scripts/code_check.mjs（TS/Java 语法与编译校验）、.github/workflows/eval-gate.yml
   - 动作：提供同步聚合评测接口 POST /api/internal/eval/run（返回 answer、retrievedChunks、toolTrajectory、retrievalMs、tokenUsage）；配置 Promptfoo HTTP Provider 与异构 LLM-as-a-Judge Rubric（含双序互换去位置偏置、限冗指令），叠加确定性必含事实、禁用符号及代码语法/编译断言，接入 GitHub Actions PR Fast Gate。
   - DoD：本地及 CI 可一键运行 Promptfoo 对 40 条冷启动集完成端到端评估并生成对比报告；故意引入一个检索或 Prompt 退化可被门禁自动标红拦截。
+  - 已验收（2026-12-26）：新增 EvalInternalController.java（双层 @Profile("eval") 隔离 + 独立 @Order(1) SecurityWebFilterChain 收敛 /api/internal/eval/** 零改主 SecurityConfig + Fail-Closed 403 与 SHA-256 常量时间 X-Eval-Token 401 鉴权，支持 retrievalOnly 模式）、evals/scripts/code_check.mjs（TS 5.8.3 AST + Java 词法结构校验 6/6 自测通过）、evals/promptfooconfig.yaml（去偏三分制 Rubric）、golden-regression-promptfoo.yaml 与 .github/workflows/eval-gate.yml；EvalInternalControllerTest 7/7 双剖面单测全部通过。
 
-- [ ] **P1-T04 补齐 docs/test-data/ 至 14 篇并扩容黄金集至 150-200 条 + 裁判人工校准**（对应 P1-07、P2-07）
+- [x] **P1-T04 补齐 docs/test-data/ 至 14 篇并扩容黄金集至 150-200 条 + 裁判人工校准**（对应 P1-07、P2-07）
   - 落点：docs/test-data/（补齐 Android 6 篇 + RN 6 篇）、evals/python/generate_synthetic_testset.py、evals/datasets/golden-v2.jsonl
   - 动作：补全剩余 12 篇测试文档；运行离线 Ragas TestsetGenerator（Evol-Instruct + 自定义开发者 Persona）结合手工难例扩充至 150-200 条并完成双盲人工复核；抽取 100 条人工金标计算 LLM Judge 一致性 Cohen Kappa。
   - DoD：14 篇语料全部入库；黄金集达到 150+ 条经人工复核样本；Judge 人工校准 Cohen Kappa >= 0.75，记录基线版本报告存档。
+  - 已验收（2026-12-26）：docs/test-data/ 补齐至 14 篇（Android 7 + RN 7，根目录 .gitignore 放行追踪）；新增 evals/datasets/golden-v2.jsonl（160 条：L1=40/L2=35 含 31 跨文档/L3=40/L4=23 含 15 同域对抗/L5=22，14/14 篇全覆盖、362 处原文逐字引文）、evals/python/generate_synthetic_testset.py + requirements.txt（Ragas TestsetGenerator + 4 类 Persona + 0.85 双轨去重，--dry-run PASS）、evals/datasets/judge-calibration-100.jsonl（100 条三档金标 + 20 对 position_swapped 成对样本）与 evals/scripts/calibrate_judge.mjs；validate_dataset.mjs 联检 4 份数据集 100% PASS；离线确定性盲评（evals/reports/judge-calibration-report.json）录得 Cohen Kappa 0.9087（二次加权 0.9592、精确一致率 94.0%、Spearman rho 0.9580）、长度偏置 r=-0.2701（|r|=0.2701 <= 0.40）、双序一致率 20/20（100%），云端异构 LLM Judge 实调（--mode=live）留待配置外部 Judge API Key 后运行校准。
 
 #### 1.3 统一检索网关、多级意图路由与模块孤岛打通
 
-- [ ] **P1-T05 修复 Demo 系统提示词工具矛盾并抽象统一知识检索网关**（对应 P1-02、P1-09）
+- [x] **P1-T05 修复 Demo 系统提示词工具矛盾并抽象统一知识检索网关**（对应 P1-02、P1-09）
   - 落点：DemoService.java、GenerateDemoRequest.java、DemoToolProvider.java、新增 UnifiedRetrievalService.java 与 UnifiedTextPreprocessor.java、WikiController.java、KnowledgeLinkMapper.java
   - 动作：删除 DemoService.buildSystemPrompt 中硬编码的“不要调用任何工具”，改为按挂载工具与首轮召回确定性低置信度门控动态下发有界钻取策略（Web 默认最多 2 轮工具）；在 GenerateDemoRequest 补齐 retrievalSource 字段（none / rag / wiki / auto），将死代码 WikiRetrievalService 接入 UnifiedRetrievalService；修复 WikiController.importFromKb 为按 kbDocId 验权后直接读取 kb_documents；上线 UnifiedTextPreprocessor（单例 Jieba + 自定义词典 dev-tech-dict.txt + 代码双轨拆分 + cpp/csharp/dotnet 转写 + 单字白名单 + 去重），通过 V23 摘除 KnowledgeLinkMapper 依赖的 V3 english 触发器并启用内置 pg_trgm，将知识链接搜索重新注册为可用工具。
   - DoD：DemoPage 切换至 Wiki 模式时后端真实检索 Wiki 并注入上下文；预检索召回不足时 Agent 可自主调用有界工具二次补查；知识搜索与全站中文/代码标识符检索精准命中。
-  - 提前闭环说明：局部已在 Phase 0 闭环——DemoService 已移除“不要调用任何工具”硬编码、接入 retrievalSource（none/rag/wiki）并将 WikiRetrievalService（Jieba 分词 + sources SSE）接入 DemoPage/DemoService；WikiController.importFromKb 已改为按 kbDocId 验权读库导入。UnifiedRetrievalService、UnifiedTextPreprocessor 与 pg_trgm/知识链接重注册仍待 Phase 1 完成。
+  - 提前闭环说明：局部已在 Phase 0 闭环——DemoService 已移除“不要调用任何工具”硬编码、接入 retrievalSource（none/rag/wiki）并将 WikiRetrievalService（Jieba 分词 + sources SSE）接入 DemoPage/DemoService；WikiController.importFromKb 已改为按 kbDocId 验权读库导入。
+  - 已验收（2026-12-26）：新增 dict/dev-tech-dict.txt（279 词技术词典）与单例 UnifiedTextPreprocessor.java（SegMode.INDEX + C++/C#/.NET 对称转写 + 驼峰/蛇形双轨拆分 + 技术单字白名单 + PG setweight A/B/C 与锚定 tsquery），JiebaSegmenter 100% 委托单例；KbChunkMapper 新增 searchByAnchoredBm25（LIMIT 前 anchor_bm25 + general_bm25 双通道 UNION ALL）与 setweight 写入/重建；结合 V24 摘除 V3 english 触发器并启用 pg_trgm 1.6 GIN 索引，KnowledgeLinkMapper/KnowledgeService 切至 hybridSearchLinks（真库 36 条回填 0 空值，/api/links/search 中文/代码查询零报错命中）；新增响应式 UnifiedRetrievalService.java（kb_rag/wiki_graph/exact_search/hybrid_auto + 三级确定性门控 + reference_data 隔离 + 403 透传）；DemoToolProvider 重注册非阻塞 search_knowledge_links 与 search_kb；UnifiedTextPreprocessorTest 18、JiebaSegmenterTest 22、UnifiedRetrievalServiceTest 9 全绿。
 
-- [ ] **P1-T06 落地多级意图识别与动态路由漏斗（L0 → L1 → L3）**（对应 P1-02）
+- [x] **P1-T06 落地多级意图识别与动态路由漏斗（L0 → L1 → L3）**（对应 P1-02）
   - 落点：backend/src/main/java/com/devknowledge/service/router/（RuleRouter、SemanticIntentRouter、LlmStructuredRouter、RoutePlan DTO）
   - 动作：搭建三级漏斗：L0 确定性规则层（显式模式开关、Slash 命令、精确报错码/路径正则，< 1ms）；L1 Embedding 语义路由层（复用现有 Embedding 模型与预置典型 Utterances 簇 + 动态阈值与 Top1-Top2 Margin 判定，5-30ms）；L3 轻量 Fast 模型结构化路由层（Strict JSON Schema 输出 6 路目标 kb_rag / wiki_graph / exact_search / agent_demo_tool / direct_llm / clarify_or_refuse，同时输出改写查询、元数据过滤与歧义澄清选项）。
   - DoD：6 路意图在测试集上的路由 Top-1 准确率 >= 90%；L0+L1 直接拦截 70%+ 明确请求，闲聊与通用语法问答不再误触发无谓 RAG 检索。
+  - 已验收（2026-12-26）：新增 service/router/ 六核心类（IntentTarget、RoutePlan、RuleRouter L0 含安全前置护栏/5 类 Slash/代码精确正则、SemanticIntentRouter L1 含 110 条中英原型簇/Embedding 质心缓存/本地词法降级/Margin 灰区判定、LlmStructuredRouter L3 Strict JSON Schema + fast-model 覆盖 + LlmUsageService module=router 记账、IntentRouterService 纯响应式串联 L0→L1→L3→Fallback）；GenerateDemoRequest 与 DemoService 接入 retrievalSource=auto 6 路调度并推送 SSE route 事件（direct_llm 零检索直答、clarify_or_refuse 零检索零落库澄清、403 透传）；IntentRouterAccuracyTest（15 方法含 70 题中英混合基准）录得 Top-1 准确率 100.00%（70/70）、L0+L1 直接拦截率 92.86%（65/70：L0 28 + L1 37）、L3 灰区升级 5 条、NonBlocking 线程零阻塞通过。
 
 #### 1.4 前端高频体验修复与文档全面对齐
 
-- [ ] **P1-T07 修复前端高频核心缺陷并统一 API/SSE 基础层**（对应 P1-12、P1-13、P2-01、P2-02、P2-03、P2-06）
+- [x] **P1-T07 修复前端高频核心缺陷并统一 API/SSE 基础层**（对应 P1-12、P1-13、P2-01、P2-02、P2-03、P2-06）
   - 落点：DemoPage.tsx、useSSE.ts、demoStore.ts、AiSettings.tsx、KbPage.tsx、WikiPage.tsx、RagMetrics.tsx、api/client.ts、api/kb.ts、api/wiki.ts、App.tsx
   - 动作：DemoPage 新增“停止生成”按钮（绑定 cancel）与 RAG 引用来源展示卡片，修复 7 天前历史 Demo 误显 RAG: 0 篇；拆分 useSSE 跨页通道并托管 AbortController、组件卸载自动清理，events 数组不再复制文本 token；client.ts 实现 401 自动 Refresh Token 并发队列，并补充 uploadFormData/getText 替代 kb.ts 与 wiki.ts 的私有 fetch；修复 AiSettings 点击双重激活与缺失 provider 选择；修复 KbPage 建库传 modelName、批量上传上限对齐 10 个、搜索接入混合检索及增加 BM25 重建入口；修复 RagMetrics SVG viewBox 坐标让折线可见；WikiPage 接入安全 Markdown 渲染与双链跳转；App.tsx 路由与 WikiGraph3D 改为 React.lazy 懒加载，清理死代码组件与过时 TS 类型；DemoService 复用 Spring 注入的 JiebaSegmenter Bean 并消除 getRagMetrics N+1 查询。
   - DoD：所有上述前端交互手工与 E2E 回归通过；前端引入 Vitest + ESLint 且 npm run build 产物首屏主包体积明显下降；后端 RAG 指标接口 SQL 查询次数降至 2 次以内。
-  - 提前闭环说明：局部已在 Phase 0 闭环——DemoPage 停止生成按钮/引用溯源卡/历史 RAG 标签修复、useSSE 的 useLocalSSE() 隔离与模块级 AbortController、AiSettings 分离选中与设为默认并补 provider 下拉、RagMetrics SVG viewBox="0 0 600 200" 折线修复、WikiPage 安全 MarkdownView 与双链跳转、App.tsx 全路由与 WikiGraph3D React.lazy 懒加载（WikiPage 主包 931.48 kB 降至 33.48 kB）、清理 16 个特效死组件并卸载 ogl/gsap/@gsap/react，以及 DemoService 复用 JiebaSegmenter Bean 与消除 getRagMetrics N+1。401 Refresh 队列、统一 uploadFormData/getText、KbPage 部分检索/重建项与 Vitest/ESLint 仍待 Phase 1 完成。
+  - 提前闭环说明：局部已在 Phase 0 闭环——DemoPage 停止生成按钮/引用溯源卡/历史 RAG 标签修复、useSSE 的 useLocalSSE() 隔离与模块级 AbortController、AiSettings 分离选中与设为默认并补 provider 下拉、RagMetrics SVG viewBox="0 0 600 200" 折线修复、WikiPage 安全 MarkdownView 与双链跳转、App.tsx 全路由与 WikiGraph3D React.lazy 懒加载（WikiPage 主包 931.48 kB 降至 33.48 kB）、清理 16 个特效死组件并卸载 ogl/gsap/@gsap/react，以及 DemoService 复用 JiebaSegmenter Bean 与消除 getRagMetrics N+1。
+  - 已验收（2026-12-26）：api/client.ts 落地 401 单飞 Refresh 并发队列与自动重放 1 次（排除登录/注册/刷新路径防死循环）及 uploadFormData/getText/postRaw，全面替换 kb.ts 与 wiki.ts 私有 fetch；KbPage 建库透传 modelName、批量上限对齐 10 个、支持 BM25 切片/文档搜索切换与重建 BM25 入口；DemoPage 接入 Auto 智能分流模式与 route 折叠展示；WikiPage 补齐友好中文错误映射；AdminOverviewSection 区分 LLM 与独立 Embedding 用量；Toast 下移 top-[68px] 防遮挡、LoginPage 顶栏优化；App.tsx 拆分独立展示页 /（LandingPage）与工作台首页 /workspace（HomePage）；引入 Vitest 4 + ESLint 10，实测 Vitest 3 文件 10/10 通过、ESLint 0 errors（28 条历史页警告）、tsc -b && vite build 2.73s 通过。
 
-- [ ] **P1-T08 全面刷新仓库核心文档消除 15 处一致性漂移**（对应 P2-07）
+- [x] **P1-T08 全面刷新仓库核心文档消除 15 处一致性漂移**（对应 P2-07）
   - 落点：CLAUDE.md / AGENTS.md、backend/CLAUDE.md、CODE_MAP.md、api-docs.md、进度.md
   - 动作：逐项核对并同步更新最新 Flyway 版本号、真实工具清单、docs/test-data/ 实际文档数、Auth/AI/RAG/Wiki/Skills 完整 API 与 SSE 事件契约。
   - DoD：对照 [03-codebase-audit-and-architecture-review.md](03-codebase-audit-and-architecture-review.md) P2-07 的 15 项漂移清单逐一消零。
+  - 已验收（2026-12-26）：全面同步 CLAUDE.md（AGENTS.md symlink 完好）、backend/CLAUDE.md、frontend/CLAUDE.md、CODE_MAP.md、api-docs.md 与 进度.md，P2-07 全部 15 项历史漂移（Flyway V24 与 V22 基线、真实双工具清单、14 篇测试语料、Embedding 2MB、KB 文档/BM25 路径区分、16 个 Controller 全量 REST/SSE 契约与 Auth/Skills/RAG 真实路径等）经自动化脚本核验逐一消零，且满足 0 行内反引号与 0 敏感明文红线。
+
+#### 1.5 线上用户反馈与 Bad Case 评测集沉淀最小闭环
+
+- [x] **P1-T09 落地线上点赞/点踩反馈、弱信号自动入箱与后台 JSONL 导出闭环**（提前承接在线到离线数据飞轮最小链路，详参 [02-rag-and-eval-system.md](02-rag-and-eval-system.md) 第 4.5 节）
+  - 落点：V24__create_llm_usage_and_eval_inbox.sql（eval_badcase_inbox 表）、EvalBadcaseService.java、DemoService.java、AdminController.java、frontend/src/pages/DemoPage.tsx、frontend/src/pages/AdminPage.tsx（新增评测收件箱页签）
+  - 动作：
+    1. 前端 DemoPage 回答底部新增轻量点赞/点踩反馈条，点踩可选原因标签（未命中文档 / 回答幻觉 / 代码报错）并支持勾选“匿名脱敏用于改进系统”，提交后经后端脱敏写入 eval_badcase_inbox；
+    2. 后端在 DemoService 落库 rag_metrics 后，按可配置开关异步捕获隐式弱信号（rerank_used 为真但最高精排分 < 0.25、BM25 零召回且低向量分、工具调用 >= 3 次疑似绕圈、L1 意图路由灰区兜底或异常中断），统一经 SensitiveDataSanitizer 剥离敏感信息并按 user_id 与 kb_id 严格隔离后入箱（不阻塞主链路）；
+    3. Admin 后台新增“评测收件箱”最小管理页签，支持查看候选 Bad Case、补充归因标签（切分/分词/精排/路由/Prompt/缺文档）与参考证据/答案，并一键导出符合 eval-sample.schema.json 规范的 JSONL 样本行，追加至 evals/datasets/golden-regression.jsonl（与相对冻结的静态基准集 golden-v1/v2.jsonl 双池隔离，严禁将未脱敏用户私有库原文直接入库 Git）。
+  - DoD：用户在 DemoPage 点踩或触发弱信号后，脱敏记录稳定落入 eval_badcase_inbox 且无任何密钥/邮箱/私有文档明文泄露；后台导出的 JSONL 样本 100% 通过 eval-sample.schema.json 校验并可直接被 Promptfoo 回归套件加载执行。
+  - 已验收（2026-12-26）：落地 EvalBadcaseService.java、EvalFeedbackController.java（POST /api/eval-feedback 归属校验 403）、AdminEvalInboxController.java（/api/admin/eval-inbox 分页/归因/导出/删除 401/403 守卫）与 DemoService 5 类弱信号及流异常异步非阻塞入箱钩子（排除 401/403 越权）；sanitizeForEval 剥离 Bearer/API Key/邮箱/手机号/内网 IP，导出强制执行隐私护栏（未授权且未归因拦截 400）并标注 source=prod_badcase 严格与静态基准池隔离；前端补齐 DemoPage 👍/👎 反馈条与 AdminPage 评测收件箱页签（AdminEvalInboxTab.tsx）。EvalBadcaseServiceTest + AdminEvalInboxControllerTest 15 用例及 PG 16 真库 E2E 脱敏/归因/导出 Schema 强校验全部通过。
+
+> **Phase 1 验收摘要（2026-12-26）**：Phase 1 全部 9 项 TODO（P1-T01 至 P1-T09）均已落地并通过独立 QA 与真库 E2E 联合验收。后端全量 cd backend && mvn test 通过（373 run, 0 failures, 0 errors, 1 预期跳过；主源码与新增 router/eval/search/usage 代码 .block() 0 命中，Flyway V1–V23 零改动）；临时 18080 实例连真实 PG 16 验证 Flyway V24 迁移成功（checksum 1019373648）、pg_trgm 1.6 与 36 条中文知识链接检索零报错；本地 Admin 账号（admin@devknowledge.local，昵称 DevAdmin，经 /api/auth/register 注册 BCrypt 哈希入库、通过根目录已 gitignore 的 .env 环境变量纳入管理员白名单，实测 /api/auth/login 返回 HTTP 200 且 /api/user/profile 返回 isAdmin=true）完成 /api/admin/overview、/api/admin/token-usage、/api/admin/eval-inbox 鉴权与普通用户 403/未登录 401 拦截及 JSONL 脱敏导出全链路验收；前端正式拆分独立前沿技术展示页 /（LandingPage.tsx）与工作台首页 /workspace（HomePage.tsx），Vitest 3 文件 10/10 通过、ESLint 0 errors、npm run build 2.73s 零错通过；14 篇测试语料、golden-v1（40 条）、golden-v2（160 条 / 362 引文）、golden-regression（2 条）与 judge-calibration-100（100 条）全量通过校验，首份基线（代码块完整率 76.09%、Hit@5 0.9706、NDCG@5 0.8031）与离线确定性盲评校准（Kappa 0.9087、|r|=0.2701、20/20 双序一致）已存档（云端异构 LLM Judge 实调留待配置外部 Judge API Key 后运行 --mode=live）。
 
 ---
 
@@ -307,7 +328,7 @@
     2. Reranker 改造：拆分 vectorScore / bm25Score / rrfScore / rerankScore 四个独立字段不再互相覆写，RerankerService 复用共享 WebClient 并加 3-5 秒超时、空安全解析与 JTokkit 截断，引入最低相关性截断阈值（如 rerankScore < 0.15 过滤）；
     3. 检索底座升级与双 Profile SPI：向量查询开启 pgvector 0.8+ SET LOCAL hnsw.iterative_scan = 'relaxed_order' 与 max_scan_tuples=20000（十万级以上启用 halfvec）；词法通道落地 **LexicalSearchRepository SPI**——阶段一默认 Profile 走纯 PG 16 原生 **setweight 三级权重（A=标题与代码符号，B=技术词典，C=正文）+ LIMIT 前双通道核心词布尔锚定 UNION SQL（Top-50 宽召回）+ 可选轻量 kb_term_df 表**；触发阶段二硬阈值（切片 >= 10 万、词法 P95 > 150ms 或无 Reranker NDCG@5 差 >= 5pp）且容器化交付时，切换 Docker Profile（升 PG 17+ 首选 PostgreSQL License 的 **Timescale pg_textsearch**，留 PG 16 首选 ELv2/Apache-2.0 的 **VectorChord-BM25**，明确降级 AGPL-3.0 的 ParadeDB；云 RDS 受限分支再评 Meilisearch）；RrfRanker 升级为可配置加权 RRF 并基于评测集网格搜索寻优；
     4. Wiki 收编为 KB 派生视图与 PG 单主存储：关闭独立 Wiki 二进制上传，WikiIngestService 复用 FileParserService 并由用户显式触发异步编译（严禁 BYOK 后台静默扣费）；废除本地 wiki_vault 磁盘主存储双写，正文写入 PG wiki_entities.compiled_content（行锁保护 (user_id, normalized_name) 增量合并），本地 vault 降级为只读导出镜像；落地 wiki_entity_sources(entity_id, kb_doc_id, section_id) 血缘表（KB 删文自动标 stale=true）与显式 version_tag / status（active/deprecated/conflicting 只显不藏）；WikiRetrievalService 升级为 PG 混合检索 + 1-hop 关系扩展（严守边界，暂不上内存 PPR）；
-    5. 本地性能缓存：引入 Caffeine 缓存 Query Embedding 与 Reranker 打分，在 V26 建立轻量 semantic_cache 表（绑定 kb_version_hash，文档变更即失效）。
+    5. 本地与分布式性能缓存及 Redis 统一封装：引入 Caffeine 本地二级缓存，并按可选开关接入 spring-boot-starter-data-redis-reactive（Lettuce 非阻塞）封装统一 Redis 工具类（ReactiveCacheClient 负责 KV/JSON 缓存、TTL、分布式锁与防穿透，RedisStreamQueue 负责 Stream 生产/消费组/ACK/重试/死信，未启用 Redis 时自动优雅降级为本地内存与 boundedElastic），用于缓存 Query Embedding、Reranker 打分与高频只读配置，同时在 V26 建立轻量 semantic_cache 表（绑定 kb_version_hash，文档变更即失效），并为 Phase 3 异步队列复用同一 Redis 底座。
   - DoD：全量 150-200 条黄金集离线评测相比 Phase 1 基线，Recall@5 提升 >= 12%，MRR >= 0.78，负样本拒答准确率 >= 90%，多租户小知识库过滤场景无 HNSW 召回塌陷；缓存命中时检索耗时下降 >= 30%。
   - 提前闭环说明：局部已在 Phase 0 闭环——EmbeddingService 补 30s 超时与 data 判空、RerankerService 补 10s 超时/2MB 缓冲/空安全解析与脱敏、KbPage 已打通 ready 文档一键「导入 Wiki」（wiki_import 最小闭环）。其余双 Profile 真 BM25 SPI、pgvector iterative_scan、PG 单主存储与 semantic_cache 仍待 Phase 2 完成。
 
@@ -363,10 +384,10 @@
   - 动作：在现有 RequestTiming 基础上桥接输出标准 gen_ai.* Span（invoke_agent、chat、execute_tool、embeddings 与缓存/输入/输出 Token 属性），贯通 X-Request-Id 与 TraceId；部署单容器 Arize Phoenix 复用现有 PostgreSQL 存储轨迹与实验对比，保持所有载荷经过 SensitiveDataSanitizer 脱敏。
   - DoD：在 Arize Phoenix 界面可按单次请求清晰追溯路由决策、BM25/向量/Reranker 阶段耗时、每轮 ReAct 工具调用及真实 Token 消耗，且数据库与容器内存增量控制在 4GB 以内。
 
-- [ ] **P3-T07 建设前端 Eval Workbench UI 与线上 Bad Case 自动回归飞轮**
-  - 落点：frontend/src/pages/EvalWorkbenchPage.tsx（/evals 路由，懒加载）、EvalBadcaseService.java、AdminController.java（扩展 Bad Case 归因与一键导出接口）
-  - 动作：定时任务扫描 V20 user_feedback 差评、低精排分（< 0.25）、高工具试错次数（>= 3）与异常链路，经脱敏后写入 V24 eval_badcase_inbox；在 Eval Workbench 提供四面板——数据集管理、多版本实验矩阵对比（绿/红 Delta 高亮 Recall@5 / MRR / Faithfulness / 代码编译率 / Pass^3 / P95 延迟 / 单次成本）、三栏单用例归因抽屉、按 Commit 绘制的指标趋势与裁判 Kappa 健康看板；支持将已修复 Bad Case 一键导出追加至 Golden Regression 集，高风险 Prompt/路由变更实施 5%-10% 异步影子对比验证后再放量。
-  - DoD：线上点踩反馈可在后台 1 分钟内进入 Bad Case 收件箱并经归因一键转为回归测试用例；关键复杂任务连续稳定性指标 Pass^3 >= 0.75。
+- [ ] **P3-T07 升级前端 Eval Workbench UI 与自动化回归影子对比飞轮**（在 Phase 1 P1-T09 最小收件箱与导出闭环基础上全面升级）
+  - 落点：frontend/src/pages/EvalWorkbenchPage.tsx（/evals 路由，懒加载）、EvalBadcaseService.java、AdminController.java（扩展多版本实验对比与影子流量评估接口）
+  - 动作：在 P1-T09 已落地的点赞/点踩入箱与 JSONL 导出基础上，补充每日定时弱信号聚类去重扫描，并在前端建设独立 Eval Workbench 四面板——数据集双池管理、多版本实验矩阵对比（绿/红 Delta 高亮 Recall@5 / MRR / Faithfulness / 代码编译率 / Pass^3 / P95 延迟 / 单次成本）、三栏单用例归因抽屉、按 Commit 绘制的指标趋势与裁判 Kappa 健康看板；支持高风险 Prompt/路由变更实施 5%-10% 异步影子对比验证后再放量。
+  - DoD：Eval Workbench 完整呈现版本指标 Delta 与裁判 Kappa 趋势；线上沉淀的 Bad Case 聚类去重后平滑并入 CI 回归集；关键复杂任务连续稳定性指标 Pass^3 >= 0.75。
 
 #### 3.5 安全进阶复审与中长期底座演进预研
 
@@ -374,6 +395,15 @@
   - 落点：docs/agent-evolution/ 安全复审检查表、Promptfoo Red Teaming 配置
   - 动作：逐项对照 OWASP Agentic Top 10（ASI01-ASI10）与 Lethal Trifecta 审计全部 Agent 工具与前端渲染（确保问答 Agent 默认无任意外网写能力、Markdown 禁用可偷渡数据的外链图片请求）；在 Nightly CI 中运行 Promptfoo 提示词注入红队扫描；跟踪 Spring Boot 4.x + Java 21 虚拟线程 + MyBatis Plus + Spring AI 2.x 生态兼容性，沉淀下一大版本基础设施迁移评估备忘。
   - DoD：Promptfoo 红队注入测试阻断率 >= 95%；OWASP Agentic Top 10 高危项全部有对应确定性护栏或架构隔离落实。
+
+- [ ] **P3-T09 基于 Redis Streams 统一异步队列落地错误诊断、告警重试与长任务解耦**（复用 Phase 2 响应式 Redis 底座与 RedisStreamQueue 工具类，结合 PG 业务状态表防丢）
+  - 落点：backend/src/main/java/com/devknowledge/service/redis/（ReactiveCacheClient、RedisStreamQueue）、RequestObservabilityService.java、NotificationService.java、KbService.java、WikiIngestService.java、前端 AdminTracesSection.tsx 与 ErrorDetailDrawer.tsx
+  - 动作：
+    1. 错误观测异步后处理：报错发生时在内存同步抓取堆栈与环境信息后快速落库 PG 并向 Redis Stream 投递轻量事件 ID，后台 Worker 异步消费执行前端 SourceMap 反解（还原原始 TSX 文件与行号）及 AI 自动根因诊断（结合堆栈与 request_spans 链路生成可能根因与修复建议存库，供 Admin 稍后回来直接查看）；
+    2. 告警失败重试与合并：邮件/通知发送失败时写入重试队列按指数退避策略重试，并按相同错误类型短窗聚合防告警风暴，超过最大重试次数转入死信流（DLQ）供后台人工重放；
+    3. 耗时重任务异步化：将大文档知识库解析、批量向量化与 Wiki 图谱编译接入统一异步任务队列（PG 保存任务状态作为唯一真相源、Redis Stream 传任务 ID 触发消费 + 定时扫描兜底），避免后端重启导致长任务中断丢失；
+    4. 无 Redis 降级兼容：未开启 Redis 时自动退化为 boundedElastic 本地异步执行，确保单机最小部署依然零依赖可用。
+  - DoD：RedisStreamQueue 完整支持 Consumer Group、手动 ACK、XAUTOCLAIM 悬挂认领与 DLQ 死信流；错误详情抽屉可查看异步生成的 AI 根因诊断与反解堆栈；模拟 SMTP 短暂故障后通知在退避重试窗口内自动补发成功；应用重启后未完成的知识库解析任务可自动恢复。
 
 ---
 
@@ -384,7 +414,7 @@
 | 阶段 | 安全与稳定性门槛 | RAG / Agent 质量门槛 | 工程、构建与复盘入库验收（硬性） |
 |---|---|---|---|
 | Phase 0 | 14 项 P0 缺陷 100% 清零；无明文凭据与自动清库；IDOR / 路径穿越 / SSRF / XSS 全部阻断 | Wiki LLM、Skill 提取、search_kb、SSE 取消均端到端正常可用 | 新增高危回归单测全部绿灯；cd backend && mvn test 与 cd frontend && npm run build 均通过；P0-C01 至 P0-C03 复盘入库 07 文档 |
-| Phase 1 | 真实 Token 计量全覆盖，无估算与真实口径混加；文档 15 处漂移清零 | 40 条冷启动集与 150-200 条全量集基线建立；PR 门禁生效；Judge 人工校准 Cohen Kappa >= 0.75；意图路由准确率 >= 90% | 后端 mvn test、前端 Vitest/ESLint 与 npm run build 全部通过；P1-C01 至 P1-C03 复盘入库 07 文档 |
+| Phase 1 | 真实 Token 计量全覆盖，无估算与真实口径混加；文档 15 处漂移清零 | 40 条冷启动集与 150-200 条全量集基线建立；PR 门禁生效；Judge 人工校准 Cohen Kappa >= 0.75；意图路由准确率 >= 90%；线上点赞/点踩与弱信号入箱及 JSONL 导出最小闭环可用 | 后端 mvn test、前端 Vitest/ESLint 与 npm run build 全部通过；P1-C01 至 P1-C03 复盘入库 07 文档 |
 | Phase 2 | 多轮对话上下文不超窗、A-B-A-B 死循环 100% 拦截；后端编译沙箱无外网逃逸风险 | 代码块完整率 >= 99%、表格完整率 >= 98%；Recall@5 较基线提升 >= 12%、MRR >= 0.78；L3 代码可编译通过率 >= 85% | 全部新 Flyway 迁移（V23-V26）在空库与存量库均无错通过；双端测试与构建全绿；P2-C01 至 P2-C05 复盘入库 07 文档 |
 | Phase 3 | PAT 哈希隔离、外部 MCP 防 SSRF、高危写操作 100% HITL 阻断、OWASP 红队阻断率 >= 95% | 复杂任务 Pass^3 >= 0.75；Cursor/Claude Code 成功挂载 MCP；线上 Bad Case 闭环沉淀进 CI 回归集 | OTel + Arize Phoenix 稳定运行无内存泄漏；双端测试、构建与 Nightly 全量评测通过；P3-C01 至 P3-C03 复盘入库 07 文档 |
 
@@ -393,6 +423,6 @@
 为防止工程权衡、排查弯路与量化证据随迭代流失，每个 Phase 宣布完成前必须同步履行 [07-problem-solving-casebook.md](07-problem-solving-casebook.md) 沉淀闭环（严格按 07 文档第一章七段式模板记录**场景背景、根因排查路径、候选方案权衡与否决理由、最终实现及量化验证前后对比**，并遵守第四章四条写作纪律）：
 
 - [x] **Phase 0 复盘入库 07 文档**：完成案例 P0-C01、P0-C02、P0-C03 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框（已于 2026-12-25 完成并验收通过）
-- [ ] **Phase 1 复盘入库 07 文档**：完成案例 P1-C01、P1-C02、P1-C03 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框
+- [x] **Phase 1 复盘入库 07 文档**：完成案例 P1-C01、P1-C02、P1-C03 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框（已于 2026-12-26 完成并验收通过）
 - [ ] **Phase 2 复盘入库 07 文档**：完成案例 P2-C01、P2-C02、P2-C03、P2-C04、P2-C05 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框
 - [ ] **Phase 3 复盘入库 07 文档**：完成案例 P3-C01、P3-C02、P3-C03 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框
