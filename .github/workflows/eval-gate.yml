@@ -1,0 +1,74 @@
+name: RAG & Agent Eval Fast Gate
+
+on:
+  pull_request:
+    paths:
+      - "evals/**"
+      - "docs/test-data/**"
+      - "backend/src/main/java/com/devknowledge/service/**"
+      - "backend/src/main/java/com/devknowledge/mapper/**"
+      - "backend/src/main/java/com/devknowledge/controller/EvalInternalController.java"
+      - "backend/src/test/java/com/devknowledge/eval/**"
+      - ".github/workflows/eval-gate.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fast-eval-gate:
+    name: Dataset Schema + Offline Chunking/IR + Optional Promptfoo
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Install frontend TypeScript toolchain (for code_check.mjs AST parser)
+        working-directory: frontend
+        run: npm ci --ignore-scripts
+
+      - name: Gate 1 - Validate Golden Dataset Schema & Verbatim Evidence Quotes
+        run: |
+          node evals/scripts/validate_dataset.mjs
+          node evals/scripts/code_check.mjs --self-test
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "maven"
+
+      - name: Gate 2 - Run Java Offline Chunking & Lexical IR Baseline Suite
+        working-directory: backend
+        run: mvn -B test -Dtest=OfflineEvalBaselineTest,EvalInternalControllerTest
+
+      - name: Upload Offline Eval Baseline Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-eval-baseline-v1
+          path: evals/reports/baseline-v1.json
+          if-no-files-found: warn
+
+      - name: Gate 3 - Optional End-to-End Promptfoo Regression (when secrets are configured)
+        if: ${{ env.EVAL_INTERNAL_TOKEN != '' && env.EVAL_KB_ID != '' && env.OPENAI_API_KEY != '' && env.EVAL_SERVER_READY == 'true' }}
+        env:
+          EVAL_INTERNAL_TOKEN: ${{ secrets.EVAL_INTERNAL_TOKEN }}
+          EVAL_KB_ID: ${{ secrets.EVAL_KB_ID }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          EVAL_SERVER_READY: ${{ vars.EVAL_SERVER_READY }}
+        run: |
+          mkdir -p evals/reports
+          npx --yes promptfoo@latest eval \
+            -c evals/promptfooconfig.yaml \
+            --output evals/reports/promptfoo-regression.json

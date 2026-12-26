@@ -1,0 +1,71 @@
+# DevKnowledge RAG + ReAct Agent PR 回归评测配置
+# 运行前提：
+#   1. 以 eval profile 启动后端：SPRING_PROFILES_ACTIVE=eval EVAL_INTERNAL_TOKEN=<secret> mvn spring-boot:run
+#   2. 配置环境变量：EVAL_INTERNAL_TOKEN、EVAL_KB_ID（已导入 docs/test-data/ 两篇基准文档）及异构裁判 API Key（OPENAI_API_KEY）
+#   3. 执行回归：npx promptfoo@latest eval -c evals/promptfooconfig.yaml
+
+description: "DevKnowledge RAG + Agent PR Fast Gate Regression Suite (Debiased Judge + Deterministic Code Check)"
+
+providers:
+  - id: http
+    label: "devknowledge-hybrid-rag-eval"
+    config:
+      url: "http://localhost:8080/api/internal/eval/run"
+      method: POST
+      headers:
+        Content-Type: "application/json"
+        X-Eval-Token: "{{env.EVAL_INTERNAL_TOKEN}}"
+      body:
+        kbId: "{{env.EVAL_KB_ID}}"
+        prompt: "{{query}}"
+        language: "{{language}}"
+        topK: 5
+      transformResponse: |
+        {
+          output: json.answer || "",
+          context: Array.isArray(json.retrievedChunks)
+            ? json.retrievedChunks.map(c => c.content).join("\n---\n")
+            : "",
+          metadata: {
+            chunkHeadings: Array.isArray(json.retrievedChunks)
+              ? json.retrievedChunks.map(c => c.headingPath)
+              : [],
+            toolCalls: Array.isArray(json.toolTrajectory) ? json.toolTrajectory : [],
+            retrievalMs: json.retrievalMs ?? 0,
+            totalTokens: json.totalTokens ?? 0,
+            bm25Count: json.bm25Count ?? 0,
+            vectorCount: json.vectorCount ?? 0,
+            rerankUsed: Boolean(json.rerankUsed)
+          }
+        }
+
+# 去偏 LLM-as-a-Judge 全局配置（详见 docs/agent-evolution/02-rag-and-eval-system.md 第 6.2 节）：
+# 1. 消除自我偏好偏置（Self-Preference Bias）：
+#    若被测业务模型使用 DeepSeek-V3 / Qwen3，裁判模型必须使用异构模型家族（如 openai:gpt-4o-mini / anthropic:claude-3-5-sonnet），严禁同模型自评。
+# 2. 消除长度与冗余偏置（Verbosity Bias）：
+#    全局自定义 rubricPrompt 强制要求先逐条核对上下文证据，严禁因回答更长、堆砌套话或重复粘贴代码而加分；简洁准确优于冗长啰嗦。
+# 3. 消除位置偏置（Position Bias）：
+#    日常 CI 门禁采用下方三分制（0/1/2）Pointwise 结构化 Rubric；当进行切分/检索/Prompt 版本 A/B 选型对比时，
+#    必须执行 (A, B) 与 (B, A) 双向互换顺序盲测（Position Swapping），前后结论不一致一律判为平局（Tie）。
+defaultTest:
+  options:
+    provider: "openai:gpt-4o-mini"
+    rubricPrompt: |
+      你是一名严格、客观的软件工程与 RAG 质量评审裁判。请按以下去偏规则评估被测系统的回答：
+      【防偏置硬性准则】
+      1. 防长度偏置（Anti-Verbosity）：严禁因为回答字数更多、语气更客气、堆砌无关背景或重复代码块而给高分；简洁、忠实、切中要害的回答应获得最高评价。
+      2. 严格证据锚定（Faithfulness）：所有 API、配置项、安装命令与架构规范必须忠实于检索上下文与评审标准，编造不存在的方法名、注解或伪造章节引用直接判 0 分（pass: false）。
+      3. 三分制量化门槛（0 / 1 / 2 -> 映射 0.0 / 0.5 / 1.0）：
+         - 2 分（score=1.0, pass=true）：完整覆盖核心事实/代码规范，无幻觉、无禁用反模式。
+         - 1 分（score=0.5, pass=false）：方向正确但遗漏关键约束或存在次要瑕疵。
+         - 0 分（score=0.0, pass=false）：出现事实错误、API 幻觉、违反禁用约束或应拒答时强行编造。
+
+      【待评估回答】
+      {{output}}
+
+      【本道题具体评审标准（Rubric）】
+      {{rubric}}
+
+      请先逐条对照证据简要列出核验依据，最后输出 JSON：{"reason": "逐条核验说明", "score": 0.0~1.0, "pass": true|false}
+
+tests: file://datasets/golden-regression-promptfoo.yaml

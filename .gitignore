@@ -58,3 +58,5 @@ logs/
 
 #测试集
 */test-data/
+!docs/test-data/
+!docs/test-data/*.md

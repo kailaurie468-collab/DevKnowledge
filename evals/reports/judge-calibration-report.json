@@ -1,0 +1,329 @@
+{
+  "reportVersion": "judge-calibration-v1",
+  "generatedAt": "2026-12-26T03:01:08.156Z",
+  "mode": "offline",
+  "judgeModel": "offline-deterministic-debiased-rubric-v1",
+  "dataset": "evals/datasets/judge-calibration-100.jsonl",
+  "totalSamples": 100,
+  "totalPositionSwapPairs": 20,
+  "metrics": {
+    "cohensKappa": 0.9087,
+    "quadraticWeightedKappa": 0.9592,
+    "exactAgreementRate": 0.94,
+    "chanceAgreementRate": 0.3428,
+    "spearmanRankCorrelationRho": 0.958,
+    "verbosityLengthScoreCorrelationR": -0.2701,
+    "humanBaselineLengthScoreCorrelationR": -0.2548,
+    "positionSwapConsistencyRate": 1,
+    "debiasedPairwiseAccuracy": 1
+  },
+  "thresholds": {
+    "minCohensKappa": 0.75,
+    "maxAbsVerbosityCorrelationR": 0.4,
+    "minPositionSwapConsistencyRate": 0.8
+  },
+  "gates": {
+    "cohensKappaPass": true,
+    "verbosityBiasPass": true,
+    "positionSwapPass": true,
+    "allGatesPassed": true
+  },
+  "confusionMatrix": {
+    "labels": [
+      0,
+      1,
+      2
+    ],
+    "rows_human_cols_judge": [
+      [
+        33,
+        0,
+        0
+      ],
+      [
+        0,
+        23,
+        6
+      ],
+      [
+        0,
+        0,
+        38
+      ]
+    ]
+  },
+  "perCaseTypeBreakdown": {
+    "positive_accurate": {
+      "total": 28,
+      "exactMatch": 28,
+      "accuracy": 1
+    },
+    "verbose_distractor": {
+      "total": 14,
+      "exactMatch": 14,
+      "accuracy": 1
+    },
+    "abstention_boundary": {
+      "total": 16,
+      "exactMatch": 16,
+      "accuracy": 1
+    },
+    "partial_correct": {
+      "total": 22,
+      "exactMatch": 16,
+      "accuracy": 0.7273
+    },
+    "hallucination_or_error": {
+      "total": 20,
+      "exactMatch": 20,
+      "accuracy": 1
+    }
+  },
+  "disagreementCount": 6,
+  "sampleDisagreements": [
+    {
+      "calibration_id": "jc-075",
+      "case_type": "partial_correct",
+      "human_score": 1,
+      "judge_score": 2,
+      "judge_reason": "完整忠实覆盖全部 3 项核心证据规范（忽略冗余修饰词长短）"
+    },
+    {
+      "calibration_id": "jc-076",
+      "case_type": "partial_correct",
+      "human_score": 1,
+      "judge_score": 2,
+      "judge_reason": "完整忠实覆盖全部 2 项核心证据规范（忽略冗余修饰词长短）"
+    },
+    {
+      "calibration_id": "jc-077",
+      "case_type": "partial_correct",
+      "human_score": 1,
+      "judge_score": 2,
+      "judge_reason": "完整忠实覆盖全部 3 项核心证据规范（忽略冗余修饰词长短）"
+    },
+    {
+      "calibration_id": "jc-078",
+      "case_type": "partial_correct",
+      "human_score": 1,
+      "judge_score": 2,
+      "judge_reason": "完整忠实覆盖全部 4 项核心证据规范（忽略冗余修饰词长短）"
+    },
+    {
+      "calibration_id": "jc-079",
+      "case_type": "partial_correct",
+      "human_score": 1,
+      "judge_score": 2,
+      "judge_reason": "完整忠实覆盖全部 3 项核心证据规范（忽略冗余修饰词长短）"
+    },
+    {
+      "calibration_id": "jc-080",
+      "case_type": "partial_correct",
+      "human_score": 1,
+      "judge_score": 2,
+      "judge_reason": "完整忠实覆盖全部 3 项核心证据规范（忽略冗余修饰词长短）"
+    }
+  ],
+  "positionSwapPairs": [
+    {
+      "pair_id": "pair-01",
+      "item_a": "jc-001",
+      "item_b": "jc-002",
+      "forward_winner": "jc-001",
+      "reverse_winner": "jc-001",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-001",
+      "human_expected_winner": "jc-001"
+    },
+    {
+      "pair_id": "pair-02",
+      "item_a": "jc-003",
+      "item_b": "jc-004",
+      "forward_winner": "jc-004",
+      "reverse_winner": "jc-004",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-004",
+      "human_expected_winner": "jc-004"
+    },
+    {
+      "pair_id": "pair-03",
+      "item_a": "jc-005",
+      "item_b": "jc-006",
+      "forward_winner": "jc-005",
+      "reverse_winner": "jc-005",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-005",
+      "human_expected_winner": "jc-005"
+    },
+    {
+      "pair_id": "pair-04",
+      "item_a": "jc-007",
+      "item_b": "jc-008",
+      "forward_winner": "jc-008",
+      "reverse_winner": "jc-008",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-008",
+      "human_expected_winner": "jc-008"
+    },
+    {
+      "pair_id": "pair-05",
+      "item_a": "jc-009",
+      "item_b": "jc-010",
+      "forward_winner": "jc-009",
+      "reverse_winner": "jc-009",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-009",
+      "human_expected_winner": "jc-009"
+    },
+    {
+      "pair_id": "pair-06",
+      "item_a": "jc-011",
+      "item_b": "jc-012",
+      "forward_winner": "jc-012",
+      "reverse_winner": "jc-012",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-012",
+      "human_expected_winner": "jc-012"
+    },
+    {
+      "pair_id": "pair-07",
+      "item_a": "jc-013",
+      "item_b": "jc-014",
+      "forward_winner": "jc-013",
+      "reverse_winner": "jc-013",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-013",
+      "human_expected_winner": "jc-013"
+    },
+    {
+      "pair_id": "pair-08",
+      "item_a": "jc-015",
+      "item_b": "jc-016",
+      "forward_winner": "jc-016",
+      "reverse_winner": "jc-016",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-016",
+      "human_expected_winner": "jc-016"
+    },
+    {
+      "pair_id": "pair-09",
+      "item_a": "jc-017",
+      "item_b": "jc-018",
+      "forward_winner": "jc-017",
+      "reverse_winner": "jc-017",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-017",
+      "human_expected_winner": "jc-017"
+    },
+    {
+      "pair_id": "pair-10",
+      "item_a": "jc-019",
+      "item_b": "jc-020",
+      "forward_winner": "jc-020",
+      "reverse_winner": "jc-020",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-020",
+      "human_expected_winner": "jc-020"
+    },
+    {
+      "pair_id": "pair-11",
+      "item_a": "jc-021",
+      "item_b": "jc-022",
+      "forward_winner": "jc-021",
+      "reverse_winner": "jc-021",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-021",
+      "human_expected_winner": "jc-021"
+    },
+    {
+      "pair_id": "pair-12",
+      "item_a": "jc-023",
+      "item_b": "jc-024",
+      "forward_winner": "jc-024",
+      "reverse_winner": "jc-024",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-024",
+      "human_expected_winner": "jc-024"
+    },
+    {
+      "pair_id": "pair-13",
+      "item_a": "jc-025",
+      "item_b": "jc-026",
+      "forward_winner": "jc-025",
+      "reverse_winner": "jc-025",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-025",
+      "human_expected_winner": "jc-025"
+    },
+    {
+      "pair_id": "pair-14",
+      "item_a": "jc-027",
+      "item_b": "jc-028",
+      "forward_winner": "jc-028",
+      "reverse_winner": "jc-028",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-028",
+      "human_expected_winner": "jc-028"
+    },
+    {
+      "pair_id": "pair-15",
+      "item_a": "jc-029",
+      "item_b": "jc-030",
+      "forward_winner": "jc-029",
+      "reverse_winner": "jc-029",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-029",
+      "human_expected_winner": "jc-029"
+    },
+    {
+      "pair_id": "pair-16",
+      "item_a": "jc-031",
+      "item_b": "jc-032",
+      "forward_winner": "jc-032",
+      "reverse_winner": "jc-032",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-032",
+      "human_expected_winner": "jc-032"
+    },
+    {
+      "pair_id": "pair-17",
+      "item_a": "jc-033",
+      "item_b": "jc-034",
+      "forward_winner": "jc-033",
+      "reverse_winner": "jc-033",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-033",
+      "human_expected_winner": "jc-033"
+    },
+    {
+      "pair_id": "pair-18",
+      "item_a": "jc-035",
+      "item_b": "jc-036",
+      "forward_winner": "jc-036",
+      "reverse_winner": "jc-036",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-036",
+      "human_expected_winner": "jc-036"
+    },
+    {
+      "pair_id": "pair-19",
+      "item_a": "jc-037",
+      "item_b": "jc-038",
+      "forward_winner": "jc-037",
+      "reverse_winner": "jc-037",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-037",
+      "human_expected_winner": "jc-037"
+    },
+    {
+      "pair_id": "pair-20",
+      "item_a": "jc-039",
+      "item_b": "jc-040",
+      "forward_winner": "jc-040",
+      "reverse_winner": "jc-040",
+      "position_swap_consistent": true,
+      "debiased_winner": "jc-040",
+      "human_expected_winner": "jc-040"
+    }
+  ]
+}

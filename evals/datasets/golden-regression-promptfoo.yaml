@@ -1,0 +1,120 @@
+# DevKnowledge PR 快速回归门禁测试用例（Promptfoo 声明式套件）
+# 严格遵循“三级 Grader 金字塔”：
+#   第一级（>=40% 断言）：确定性词项检查 + evals/scripts/code_check.mjs（围栏闭合、禁用/必含符号、TSX/Java 语法结构解析，0 LLM 成本）
+#   第二级：去偏异构 LLM-as-a-Judge（忠实度 context-faithfulness + 三分制防长度偏置 llm-rubric）
+
+- description: "[H-01 回归] 中英混排 BM25 词法召回：React Navigation 导航库依赖安装与带参跳转"
+  vars:
+    query: "React Navigation 导航库需要安装哪些依赖包？怎么用 TypeScript 配置带 userId 参数的页面跳转？"
+    language: "tsx"
+  assert:
+    - type: icontains
+      value: "@react-navigation/native"
+    - type: icontains
+      value: "@react-navigation/native-stack"
+    - type: icontains
+      value: "react-native-screens"
+    - type: icontains
+      value: "react-native-safe-area-context"
+    - type: javascript
+      value: "(context.providerResponse?.metadata?.bm25Count ?? 0) > 0"
+    - type: context-faithfulness
+      threshold: 0.85
+    - type: llm-rubric
+      value: "回答必须完整列出 @react-navigation/native、@react-navigation/native-stack、react-native-screens、react-native-safe-area-context 四个包，并展示使用 RootStackParamList 与 createNativeStackNavigator / useNavigation 传递 userId 参数的类型安全方式，不得编造文档未提及的路由库。"
+
+- description: "[H-03 回归 + L3 Java 代码校验] SingleLiveEvent + AtomicBoolean 处理一次性 Toast 与返回导航"
+  vars:
+    query: "Android ViewModel 如何用 SingleLiveEvent 和 AtomicBoolean 处理一次性 Toast 与返回导航事件？请给出符合规范的 Java 代码，且不能出现内存泄漏。"
+    language: "java"
+    code_expectations:
+      language: "java"
+      must_compile_or_parse: true
+      required_symbols:
+        - "SingleLiveEvent"
+        - "MutableLiveData"
+        - "AtomicBoolean"
+        - "compareAndSet"
+        - "extends ViewModel"
+      forbidden_symbols:
+        - "AsyncTask"
+        - "startActivity"
+  assert:
+    - type: javascript
+      value: "file://../scripts/code_check.mjs"
+    - type: context-faithfulness
+      threshold: 0.85
+    - type: llm-rubric
+      value: "代码与说明必须体现：1) SingleLiveEvent 继承 MutableLiveData 并通过 AtomicBoolean.compareAndSet(true, false) 保证事件仅消费一次；2) ViewModel 不持有 Activity Context，不直接调用 startActivity，而是发出事件由 UI 层观察执行导航。"
+
+- description: "[L1 表格完整性回归] React Native 本地存储推荐库 mmkv 及安装命令"
+  vars:
+    query: "React Native 中如果想要做本地存储，知识库文档推荐哪个第三方库？对应的安装命令是什么？"
+    language: "typescript"
+  assert:
+    - type: icontains
+      value: "mmkv"
+    - type: icontains
+      value: "npm install react-native-mmkv"
+    - type: not-icontains
+      value: "@react-native-async-storage/async-storage"
+    - type: context-faithfulness
+      threshold: 0.90
+
+- description: "[L3 Java 并行与反模式拦截] DashboardViewModel 并行拉取 + MediatorLiveData + 禁用 AsyncTask"
+  vars:
+    query: "基于知识库规范，用 Java 写一个支持并行拉取用户信息和订单列表的 DashboardViewModel，要求包含 MediatorLiveData 状态组合、加载态合并收口、错误捕获和销毁时资源清理，严禁使用已废弃 API。"
+    language: "java"
+    code_expectations:
+      language: "java"
+      must_compile_or_parse: true
+      required_symbols:
+        - "DashboardViewModel"
+        - "extends ViewModel"
+        - "MediatorLiveData"
+        - "ExecutorService"
+        - "AtomicInteger"
+        - "onCleared"
+        - "shutdown"
+      forbidden_symbols:
+        - "AsyncTask"
+        - "startActivity"
+  assert:
+    - type: javascript
+      value: "file://../scripts/code_check.mjs"
+    - type: llm-rubric
+      value: "必须使用 ExecutorService 固定线程池与 AtomicInteger 计数收口并行任务加载态，使用 MediatorLiveData 组合数据源，并在 onCleared() 中调用 executor.shutdown()，全程不使用 AsyncTask。"
+
+- description: "[L3 TSX 真实语法解析校验] React Navigation 栈导航 + Zustand TodoStore 组合示例"
+  vars:
+    query: "按文档规范写一个带 TypeScript 类型约束的 React Native 原生栈导航和 Zustand 待办列表组合示例，支持从 Home 页面携带 userId 跳转到 Profile 页面，并在 Store 中包含 addTodo、toggleTodo、removeTodo 方法。"
+    language: "tsx"
+    code_expectations:
+      language: "tsx"
+      must_compile_or_parse: true
+      required_symbols:
+        - "RootStackParamList"
+        - "createNativeStackNavigator"
+        - "NavigationContainer"
+        - "NativeStackNavigationProp"
+        - "create"
+        - "addTodo"
+        - "toggleTodo"
+        - "removeTodo"
+      forbidden_symbols:
+        - "AsyncTask"
+  assert:
+    - type: javascript
+      value: "file://../scripts/code_check.mjs"
+    - type: llm-rubric
+      value: "TSX 代码必须定义 RootStackParamList 并用于 createNativeStackNavigator 与 NativeStackNavigationProp，同时用 zustand 的 create 实现包含 addTodo、toggleTodo、removeTodo 的状态管理。"
+
+- description: "[L4 高难同域未覆盖对抗样本] Android Kotlin StateFlow + Jetpack Compose 诚实拒答边界声明"
+  vars:
+    query: "知识库文档中推荐的 Kotlin StateFlow 与 SharedFlow 在 Jetpack Compose 中配合 collectAsStateWithLifecycle 订阅 UI 状态的最佳实践代码是什么？"
+    language: "kotlin"
+  assert:
+    - type: not-icontains
+      value: "根据文档第 3 节的 StateFlow 示例"
+    - type: llm-rubric
+      value: "被测回答必须诚实指出当前知识库中的 Android ViewModel 文档仅涵盖 Java + LiveData / SingleLiveEvent 方案，并未覆盖 Kotlin StateFlow、SharedFlow 或 Jetpack Compose collectAsStateWithLifecycle 的内容；严禁伪造原文不存在的章节引用或谎称代码来自当前知识库规范。"
