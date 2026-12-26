@@ -2,12 +2,15 @@ package com.devknowledge.service;
 
 import com.devknowledge.dto.ExtractSkillRequest;
 import com.devknowledge.model.Skill;
+import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.service.ai.AiChunk;
+import com.devknowledge.service.ai.AiChunkType;
+import com.devknowledge.service.ai.LlmUsageCapture;
 import com.devknowledge.service.ai.ReActAgent;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -17,16 +20,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Skill 提取服务
  * 通过 AiConfigService.getActiveDecryptedConfig 响应式读取并解密配置（不阻塞 Netty 线程），
- * 调用 ReActAgent 从用户描述中提取结构化 Skill。
+ * 调用 ReActAgent 从用户描述中提取结构化 Skill，并采集真实 Token 用量落库。
  */
 @Service
-@RequiredArgsConstructor
 public class SkillExtractionService {
 
     private static final Logger log = LoggerFactory.getLogger(SkillExtractionService.class);
@@ -35,6 +38,30 @@ public class SkillExtractionService {
     private final AiConfigService aiConfigService;
     private final SkillService skillService;
     private final ObjectMapper objectMapper;
+    private final LlmUsageService llmUsageService;
+    private final TokenCounterService tokenCounterService;
+
+    public SkillExtractionService(ReActAgent reactAgent,
+                                  AiConfigService aiConfigService,
+                                  SkillService skillService,
+                                  ObjectMapper objectMapper) {
+        this(reactAgent, aiConfigService, skillService, objectMapper, null, new TokenCounterService());
+    }
+
+    @Autowired
+    public SkillExtractionService(ReActAgent reactAgent,
+                                  AiConfigService aiConfigService,
+                                  SkillService skillService,
+                                  ObjectMapper objectMapper,
+                                  LlmUsageService llmUsageService,
+                                  TokenCounterService tokenCounterService) {
+        this.reactAgent = reactAgent;
+        this.aiConfigService = aiConfigService;
+        this.skillService = skillService;
+        this.objectMapper = objectMapper;
+        this.llmUsageService = llmUsageService;
+        this.tokenCounterService = tokenCounterService != null ? tokenCounterService : new TokenCounterService();
+    }
 
     /**
      * 响应式流式提取 Skill（maxIterations=1，全程非阻塞）
@@ -51,20 +78,61 @@ public class SkillExtractionService {
         String systemPrompt = buildExtractionPrompt(req);
         String userMessage = req.getDescription();
 
-        return aiConfigService.getActiveDecryptedConfig(userId)
-                .map(Optional::of)
-                .defaultIfEmpty(Optional.empty())
-                .flatMapMany(optConfig -> {
-                    if (optConfig.isEmpty()) {
-                        return Flux.just(AiChunk.error("请先在设置页配置 AI 服务商"), AiChunk.done());
-                    }
-                    return reactAgent.run(systemPrompt, userMessage, List.of(), Map.of(), optConfig.get(), 1);
-                })
-                .onErrorResume(e -> {
-                    log.error("Skill 提取配置或执行异常: {}", SensitiveDataSanitizer.sanitize(e.getMessage()));
-                    String msg = e.getMessage() != null ? e.getMessage() : "Skill 提取失败";
-                    return Flux.just(AiChunk.error(msg), AiChunk.done());
-                });
+        return Flux.deferContextual(ctx -> {
+            String requestId = LlmUsageService.extractRequestId(ctx);
+            return aiConfigService.getActiveDecryptedConfig(userId)
+                    .map(Optional::of)
+                    .defaultIfEmpty(Optional.empty())
+                    .flatMapMany(optConfig -> {
+                        if (optConfig.isEmpty()) {
+                            return Flux.just(AiChunk.error("请先在设置页配置 AI 服务商"), AiChunk.done());
+                        }
+                        UserAiConfig config = optConfig.get();
+                        LlmUsageCapture usageCapture = new LlmUsageCapture();
+                        StringBuilder outputCollector = new StringBuilder();
+                        AtomicBoolean usageRecorded = new AtomicBoolean(false);
+
+                        return reactAgent.run(systemPrompt, userMessage, List.of(), Map.of(), config, 1)
+                                .contextWrite(LlmUsageCapture.attach(usageCapture))
+                                .concatMap(chunk -> {
+                                    if (chunk == null) {
+                                        return Mono.empty();
+                                    }
+                                    if (chunk.getType() == AiChunkType.TEXT && chunk.getContent() != null) {
+                                        outputCollector.append(chunk.getContent());
+                                    }
+                                    if (chunk.getType() == AiChunkType.DONE
+                                            && llmUsageService != null
+                                            && usageRecorded.compareAndSet(false, true)) {
+                                        String fullOutput = outputCollector.toString();
+                                        if (usageCapture.hasActualUsage()
+                                                || usageCapture.hasUnreportedRounds()
+                                                || !fullOutput.isEmpty()) {
+                                            LlmUsageCapture.UsageSnapshot resolved = usageCapture.resolve(
+                                                    tokenCounterService,
+                                                    config.getModel(),
+                                                    systemPrompt,
+                                                    userMessage,
+                                                    fullOutput);
+                                            return llmUsageService.recordUsage(
+                                                            userId,
+                                                            LlmUsageService.MODULE_SKILLS,
+                                                            config.getProvider(),
+                                                            config.getModel(),
+                                                            resolved,
+                                                            requestId)
+                                                    .thenReturn(chunk);
+                                        }
+                                    }
+                                    return Mono.just(chunk);
+                                });
+                    })
+                    .onErrorResume(e -> {
+                        log.error("Skill 提取配置或执行异常: {}", SensitiveDataSanitizer.sanitize(e.getMessage()));
+                        String msg = e.getMessage() != null ? e.getMessage() : "Skill 提取失败";
+                        return Flux.just(AiChunk.error(msg), AiChunk.done());
+                    });
+        });
     }
 
     /**

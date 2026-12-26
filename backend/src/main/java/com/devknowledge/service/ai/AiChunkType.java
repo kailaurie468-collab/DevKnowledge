@@ -21,6 +21,9 @@ public enum AiChunkType {
     /** RAG / Wiki 检索命中的引用来源列表（JSON 数组） */
     SOURCES,
 
+    /** 非阻断性告警（如模型输出因长度上限被截断） */
+    WARNING,
+
     /** 生成完成 */
     DONE,
 

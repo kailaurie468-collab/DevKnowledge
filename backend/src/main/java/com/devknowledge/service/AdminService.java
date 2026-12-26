@@ -8,7 +8,9 @@ import com.devknowledge.dto.AdminRequestTraceResponse;
 import com.devknowledge.dto.AdminTraceDetailResponse;
 import com.devknowledge.dto.AdminUserResponse;
 import com.devknowledge.mapper.AdminMapper;
-import lombok.RequiredArgsConstructor;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -20,10 +22,20 @@ import java.util.List;
  * 所有查询均在 boundedElastic 执行，避免阻塞 WebFlux EventLoop。
  */
 @Service
-@RequiredArgsConstructor
 public class AdminService {
 
     private final AdminMapper adminMapper;
+    private final LlmUsageService llmUsageService;
+
+    public AdminService(AdminMapper adminMapper) {
+        this(adminMapper, null);
+    }
+
+    @Autowired
+    public AdminService(AdminMapper adminMapper, LlmUsageService llmUsageService) {
+        this.adminMapper = adminMapper;
+        this.llmUsageService = llmUsageService;
+    }
 
     public Mono<AdminOverviewResponse> getOverview() {
         return Mono.fromCallable(() -> {
@@ -33,17 +45,73 @@ public class AdminService {
                     ? 0
                     : (double) successfulRequests / totalRequests * 100;
 
+            long llmTotalTokens = adminMapper.sumTokens();
+            long llmPromptTokens = adminMapper.sumLlmPromptTokens();
+            long llmCompletionTokens = adminMapper.sumLlmCompletionTokens();
+            long llmCachedTokens = adminMapper.sumLlmCachedTokens();
+            long llmActualTokens = adminMapper.sumActualLlmTokens();
+            long llmEstimatedTokens = adminMapper.sumEstimatedLlmTokens();
+            long embeddingTokens = adminMapper.sumEmbeddingTokens();
+
             return new AdminOverviewResponse(
                     adminMapper.countUsers(),
-                    adminMapper.sumTokens(),
+                    llmTotalTokens,
                     totalRequests,
                     successfulRequests,
                     successRate,
                     adminMapper.averageLatencyMs(),
                     adminMapper.p95LatencyMs(),
                     adminMapper.countErrors(),
-                    adminMapper.countFeedback());
+                    adminMapper.countFeedback(),
+                    llmTotalTokens,
+                    llmPromptTokens,
+                    llmCompletionTokens,
+                    llmCachedTokens,
+                    llmActualTokens,
+                    llmEstimatedTokens,
+                    embeddingTokens);
         }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    /**
+     * 获取独立拆解的 LLM 与 Embedding Token 账单统计（区分真实 vs 估算、按 module 拆解）。
+     */
+    public Mono<AdminTokenUsageResponse> getTokenUsageSummary() {
+        Mono<LlmUsageService.UsageOverview> llmMono = llmUsageService != null
+                ? llmUsageService.getGlobalSummary()
+                : Mono.fromCallable(() -> new LlmUsageService.UsageOverview(
+                        0L,
+                        adminMapper.sumLlmPromptTokens(),
+                        adminMapper.sumLlmCompletionTokens(),
+                        adminMapper.sumTokens(),
+                        adminMapper.sumLlmCachedTokens(),
+                        adminMapper.sumActualLlmTokens(),
+                        adminMapper.sumEstimatedLlmTokens(),
+                        0L,
+                        0L,
+                        List.of())).subscribeOn(Schedulers.boundedElastic());
+
+        Mono<Long> embeddingMono = Mono.fromCallable(adminMapper::sumEmbeddingTokens)
+                .subscribeOn(Schedulers.boundedElastic());
+
+        return Mono.zip(llmMono, embeddingMono)
+                .map(tuple -> {
+                    LlmUsageService.UsageOverview llm = tuple.getT1();
+                    long embeddingTokens = tuple.getT2();
+                    return new AdminTokenUsageResponse(
+                            llm.getTotalTokens(),
+                            llm.getTotalTokens(),
+                            llm.getPromptTokens(),
+                            llm.getCompletionTokens(),
+                            llm.getCachedTokens(),
+                            llm.getActualTokens(),
+                            llm.getEstimatedTokens(),
+                            llm.getCallCount(),
+                            llm.getActualCalls(),
+                            llm.getEstimatedCalls(),
+                            embeddingTokens,
+                            llm.getByModule());
+                });
     }
 
     public Mono<List<AdminErrorResponse>> listErrors(int limit) {
@@ -156,5 +224,25 @@ public class AdminService {
 
     private int normalizePageSize(int size) {
         return Math.max(1, Math.min(size, 100));
+    }
+
+    /**
+     * 开发者后台 Token 账单拆解响应（LLM 与 Embedding 彻底分离，保留 totalTokens 兼容字段）。
+     */
+    @Data
+    @AllArgsConstructor
+    public static class AdminTokenUsageResponse {
+        private long totalTokens;
+        private long llmTokens;
+        private long promptTokens;
+        private long completionTokens;
+        private long cachedTokens;
+        private long actualTokens;
+        private long estimatedTokens;
+        private long callCount;
+        private long actualCalls;
+        private long estimatedCalls;
+        private long embeddingTokens;
+        private List<LlmUsageService.ModuleUsageSummary> byModule;
     }
 }

@@ -64,6 +64,11 @@ public class AiChunk {
         return new AiChunk(AiChunkType.SOURCES, sourcesJson, null, null, null);
     }
 
+    /** 创建非阻断性告警块（如输出长度截断提示） */
+    public static AiChunk warning(String message) {
+        return new AiChunk(AiChunkType.WARNING, message, null, null, null);
+    }
+
     /** 创建完成标记块 */
     public static AiChunk done() {
         return new AiChunk(AiChunkType.DONE, null, null, null, null);

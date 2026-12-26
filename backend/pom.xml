@@ -127,6 +127,13 @@
             <version>0.64.8</version>
         </dependency>
 
+        <!-- BPE Token 精确计数（JTokkit，作为流式无 usage 返回时的兜底计数） -->
+        <dependency>
+            <groupId>com.knuddels</groupId>
+            <artifactId>jtokkit</artifactId>
+            <version>1.1.0</version>
+        </dependency>
+
         <!-- Test -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

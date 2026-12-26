@@ -44,6 +44,15 @@ public class AdminController {
                 .map(ResponseEntity::ok);
     }
 
+    /** 独立 LLM / Embedding Token 账单明细（区分真实 vs 估算，按模块拆解） */
+    @GetMapping("/token-usage")
+    public Mono<ResponseEntity<AdminService.AdminTokenUsageResponse>> tokenUsage(
+            @RequestHeader(value = "Authorization", required = false) String authorization) {
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.getTokenUsageSummary())
+                .map(ResponseEntity::ok);
+    }
+
     @GetMapping("/errors")
     public Mono<ResponseEntity<List<AdminErrorResponse>>> errors(
             @RequestHeader(value = "Authorization", required = false) String authorization,

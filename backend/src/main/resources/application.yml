@@ -72,3 +72,8 @@ app:
   # 邮件 SMTP 配置通过环境变量提供，避免把凭据提交到仓库
   notifications:
     developer-email: ${DEVKNOWLEDGE_DEVELOPER_EMAIL:}
+  # 离线/CI 评测配置（/api/internal/eval/run 仅在 SPRING_PROFILES_ACTIVE=eval 下注册，未配 token 默认 Fail-Closed 返回 403）
+  eval:
+    internal-token: ${EVAL_INTERNAL_TOKEN:}
+    default-user-id: ${EVAL_DEFAULT_USER_ID:}
+    weak-signal-capture-enabled: ${EVAL_WEAK_SIGNAL_CAPTURE_ENABLED:true}

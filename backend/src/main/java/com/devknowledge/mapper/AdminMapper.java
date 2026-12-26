@@ -23,13 +23,31 @@ public interface AdminMapper {
     long countUsers();
 
     /**
-     * 汇总 Demo 生成估算 token 和 Embedding 消耗 token。
+     * 独立统计全模块 LLM Token 总消耗（基于统一 llm_usage 表，不再与 embedding_usage 或 demos 估算值混加）。
      */
-    @Select("""
-            SELECT COALESCE((SELECT SUM(COALESCE(tokens_used, 0)) FROM demos), 0)
-                 + COALESCE((SELECT SUM(COALESCE(prompt_tokens, 0)) FROM embedding_usage), 0)
-            """)
+    @Select("SELECT COALESCE(SUM(COALESCE(total_tokens, 0)), 0) FROM llm_usage")
     long sumTokens();
+
+    @Select("SELECT COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) FROM llm_usage")
+    long sumLlmPromptTokens();
+
+    @Select("SELECT COALESCE(SUM(COALESCE(completion_tokens, 0)), 0) FROM llm_usage")
+    long sumLlmCompletionTokens();
+
+    @Select("SELECT COALESCE(SUM(COALESCE(cached_tokens, 0)), 0) FROM llm_usage")
+    long sumLlmCachedTokens();
+
+    @Select("SELECT COALESCE(SUM(CASE WHEN NOT estimated THEN COALESCE(total_tokens, 0) ELSE 0 END), 0) FROM llm_usage")
+    long sumActualLlmTokens();
+
+    @Select("SELECT COALESCE(SUM(CASE WHEN estimated THEN COALESCE(total_tokens, 0) ELSE 0 END), 0) FROM llm_usage")
+    long sumEstimatedLlmTokens();
+
+    /**
+     * 独立统计 Embedding Token 消耗（与 LLM Token 账单分离）。
+     */
+    @Select("SELECT COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) FROM embedding_usage")
+    long sumEmbeddingTokens();
 
     @Select("SELECT COUNT(*) FROM request_traces")
     long countRequests();
@@ -130,11 +148,11 @@ public interface AdminMapper {
             """)
     List<AdminSpanResponse> listSpansByRequestId(@Param("requestId") String requestId);
 
-    /** 用户列表（含活跃时间与用量聚合；标量子查询，当前用户量小无性能问题） */
+    /** 用户列表（含活跃时间与 llm_usage 用量聚合；标量子查询，当前用户量小无性能问题） */
     @Select("""
             SELECT u.id, u.email, u.display_name AS displayName, u.created_at AS createdAt,
                    (SELECT MAX(t.created_at) FROM request_traces t WHERE t.user_id = u.id) AS lastActiveAt,
-                   (SELECT COALESCE(SUM(COALESCE(d.tokens_used, 0)), 0) FROM demos d WHERE d.user_id = u.id) AS totalTokens,
+                   (SELECT COALESCE(SUM(COALESCE(l.total_tokens, 0)), 0) FROM llm_usage l WHERE l.user_id = u.id) AS totalTokens,
                    (SELECT COUNT(*) FROM demos d WHERE d.user_id = u.id) AS demoCount,
                    (SELECT COUNT(*) FROM user_feedback f WHERE f.user_id = u.id) AS feedbackCount
             FROM users u

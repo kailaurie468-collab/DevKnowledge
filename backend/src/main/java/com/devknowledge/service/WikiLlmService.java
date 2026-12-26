@@ -2,10 +2,11 @@ package com.devknowledge.service;
 
 import com.devknowledge.service.ai.AiProviderAdapter;
 import com.devknowledge.service.ai.AiProviderFactory;
+import com.devknowledge.service.ai.LlmUsageCapture;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 
@@ -13,16 +14,38 @@ import java.util.*;
 
 /**
  * Wiki LLM 分析服务
- * 负责调用 LLM 进行实体提取、关系识别、页面生成与健康检查（统一通过 AiConfigService 解密配置）
+ * 负责调用 LLM 进行实体提取、关系识别、页面生成与健康检查（统一通过 AiConfigService 解密配置并采集真实 Token 用量）
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class WikiLlmService {
+
+    private static final String WIKI_SYSTEM_PROMPT = "你是知识图谱分析专家，擅长从文档中提取实体和关系。请用中文回答。";
 
     private final AiProviderFactory aiProviderFactory;
     private final AiConfigService aiConfigService;
     private final ObjectMapper objectMapper;
+    private final LlmUsageService llmUsageService;
+    private final TokenCounterService tokenCounterService;
+
+    public WikiLlmService(AiProviderFactory aiProviderFactory,
+                          AiConfigService aiConfigService,
+                          ObjectMapper objectMapper) {
+        this(aiProviderFactory, aiConfigService, objectMapper, null, new TokenCounterService());
+    }
+
+    @Autowired
+    public WikiLlmService(AiProviderFactory aiProviderFactory,
+                          AiConfigService aiConfigService,
+                          ObjectMapper objectMapper,
+                          LlmUsageService llmUsageService,
+                          TokenCounterService tokenCounterService) {
+        this.aiProviderFactory = aiProviderFactory;
+        this.aiConfigService = aiConfigService;
+        this.objectMapper = objectMapper;
+        this.llmUsageService = llmUsageService;
+        this.tokenCounterService = tokenCounterService != null ? tokenCounterService : new TokenCounterService();
+    }
 
     /**
      * 基础分析：生成文档摘要
@@ -252,19 +275,41 @@ public class WikiLlmService {
     }
 
     /**
-     * 响应式获取已解密的 AI 配置并调用流式文本补全聚合完整回复
+     * 响应式获取已解密的 AI 配置并调用流式文本补全聚合完整回复，同时采集真实 Token 用量落库
      */
     private Mono<String> callLlm(UUID userId, String userMessage) {
-        return aiConfigService.getActiveDecryptedConfig(userId)
-                .switchIfEmpty(Mono.error(new IllegalArgumentException("请先配置 AI 服务商")))
-                .flatMap(config -> {
-                    AiProviderAdapter adapter = aiProviderFactory.getAdapter(config.getProvider());
-                    return adapter.streamCompletion(
-                            "你是知识图谱分析专家，擅长从文档中提取实体和关系。请用中文回答。",
-                            userMessage,
-                            config
-                    ).collectList().map(parts -> String.join("", parts));
-                });
+        return Mono.deferContextual(ctx -> {
+            String requestId = LlmUsageService.extractRequestId(ctx);
+            return aiConfigService.getActiveDecryptedConfig(userId)
+                    .switchIfEmpty(Mono.error(new IllegalArgumentException("请先配置 AI 服务商")))
+                    .flatMap(config -> {
+                        AiProviderAdapter adapter = aiProviderFactory.getAdapter(config.getProvider());
+                        LlmUsageCapture usageCapture = new LlmUsageCapture();
+                        return adapter.streamCompletion(WIKI_SYSTEM_PROMPT, userMessage, config)
+                                .contextWrite(LlmUsageCapture.attach(usageCapture))
+                                .collectList()
+                                .map(parts -> String.join("", parts))
+                                .flatMap(reply -> {
+                                    if (llmUsageService == null) {
+                                        return Mono.just(reply);
+                                    }
+                                    LlmUsageCapture.UsageSnapshot resolved = usageCapture.resolve(
+                                            tokenCounterService,
+                                            config.getModel(),
+                                            WIKI_SYSTEM_PROMPT,
+                                            userMessage,
+                                            reply);
+                                    return llmUsageService.recordUsage(
+                                                    userId,
+                                                    LlmUsageService.MODULE_WIKI,
+                                                    config.getProvider(),
+                                                    config.getModel(),
+                                                    resolved,
+                                                    requestId)
+                                            .thenReturn(reply);
+                                });
+                    });
+        });
     }
 
     private String truncate(String text, int maxLen) {

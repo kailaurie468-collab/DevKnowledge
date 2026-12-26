@@ -159,7 +159,7 @@ public class ReActAgent {
                             }
                             return Flux.just(chunk);
                         }
-                        if (chunk.getType() == AiChunkType.THOUGHT) {
+                        if (chunk.getType() == AiChunkType.THOUGHT || chunk.getType() == AiChunkType.WARNING) {
                             return Flux.just(chunk);
                         }
                         if (chunk.getType() == AiChunkType.ERROR) {
