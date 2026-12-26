@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { ApiError } from '@/api/client'
 import { useDemoStore } from '@/stores/demoStore'
 import { reportClientError } from '@/utils/errorReporting'
 import type { DemoSourceItem } from '@/types/api'
@@ -115,6 +116,7 @@ function useDemoScopedSSE(enabled: boolean) {
 
     const controller = new AbortController()
     activeDemoController = controller
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
     store.reset()
     store.setIsStreaming(true)
 
@@ -143,10 +145,20 @@ function useDemoScopedSSE(enabled: boolean) {
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err)) return
       const error = err instanceof Error ? err : new Error(String(err))
+      const durationMs = Math.max(
+        0,
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+      )
+      const apiMeta = error instanceof ApiError ? error : null
       reportClientError({
+        requestId: apiMeta?.requestId,
         errorSummary: error.message,
+        errorDetail: error.stack || `SSETransportError: ${error.message}`,
         errorType: 'SSETransportError',
         stage: 'sse',
+        method: apiMeta?.method || 'POST',
+        path: apiMeta?.path || '/api/demos/generate',
+        durationMs,
       })
       if (mountedRef.current) {
         onError?.(error)
@@ -214,6 +226,7 @@ export function useLocalSSE() {
 
     const controller = new AbortController()
     abortRef.current = controller
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
 
     setOutput('')
     setEvents([])
@@ -243,10 +256,20 @@ export function useLocalSSE() {
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err)) return
       const error = err instanceof Error ? err : new Error(String(err))
+      const durationMs = Math.max(
+        0,
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+      )
+      const apiMeta = error instanceof ApiError ? error : null
       reportClientError({
+        requestId: apiMeta?.requestId,
         errorSummary: error.message,
+        errorDetail: error.stack || `SSETransportError: ${error.message}`,
         errorType: 'SSETransportError',
         stage: 'sse',
+        method: apiMeta?.method || 'POST',
+        path: apiMeta?.path,
+        durationMs,
       })
       if (mountedRef.current) {
         onError?.(error)

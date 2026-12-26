@@ -27,6 +27,12 @@ public class ClientErrorReportRequest {
     @Size(max = 64)
     private String stage;
 
+    @Size(max = 16)
+    private String method;
+
+    @Size(max = 512)
+    private String path;
+
     @Size(max = 512)
     private String page;
 

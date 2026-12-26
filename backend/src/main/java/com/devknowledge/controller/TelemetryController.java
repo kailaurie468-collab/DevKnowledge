@@ -56,6 +56,8 @@ public class TelemetryController {
                         report.setErrorType(sanitizeSingleLine(request.getErrorType(), 128));
                         report.setErrorSummary(request.getErrorSummary());
                         report.setErrorDetail(request.getErrorDetail());
+                        report.setMethod(sanitizeSingleLine(request.getMethod(), 16));
+                        report.setPath(sanitizeSingleLine(request.getPath(), 512));
                         report.setPage(sanitizeSingleLine(request.getPage(), 512));
                         report.setAppVersion(sanitizeSingleLine(request.getAppVersion(), 128));
                         String ua = (request.getUserAgent() != null && !request.getUserAgent().isBlank())

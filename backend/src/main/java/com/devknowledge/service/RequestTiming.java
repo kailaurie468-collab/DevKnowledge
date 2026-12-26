@@ -65,9 +65,19 @@ public final class RequestTiming {
      * 这类错误会正常 complete，WebFilter 只能通过这里识别为 ERROR。
      */
     public void markLogicalError(String errorCode, String errorMessage) {
+        markLogicalError(errorCode, errorMessage, null);
+    }
+
+    /**
+     * 记录业务层已转换为 SSE error 事件的逻辑错误及诊断上下文，避免错误详情堆栈完全为空。
+     */
+    public void markLogicalError(String errorCode, String errorMessage, String diagnosticDetail) {
         if (logicalErrorCode == null) {
             logicalErrorCode = errorCode;
             logicalErrorMessage = errorMessage;
+            if (diagnosticDetail != null && !diagnosticDetail.isBlank()) {
+                logicalErrorStackTrace = diagnosticDetail;
+            }
         }
     }
 

@@ -855,7 +855,14 @@ public class DemoService {
                     if (chunk.getType() == AiChunkType.ERROR) {
                         hasError.set(true);
                         if (timing != null) {
-                            timing.markLogicalError("AI_ERROR", chunk.getContent());
+                            String diag = String.format(
+                                    "LogicalError in DemoService.runAgent%nprovider=%s, model=%s, retrievalSource=%s, demoId=%s%nmessage=%s",
+                                    config != null ? config.getProvider() : "unknown",
+                                    config != null ? config.getModel() : "unknown",
+                                    req != null ? req.resolveRetrievalSource() : "unknown",
+                                    demoId,
+                                    chunk.getContent());
+                            timing.markLogicalError("AI_ERROR", chunk.getContent(), diag);
                         }
                     }
 

@@ -161,4 +161,33 @@ describe('ApiClient 401 自动 Refresh 队列与扩展方法', () => {
     expect(doc.id).toBe('doc-1')
     expect(capturedUploadContentType).toBeNull()
   })
+
+  it('HTTP 500 错误上报自动附带 method、path、堆栈 errorDetail、耗时与环境信息', async () => {
+    const client = new ApiClient()
+    const captured: Array<Record<string, unknown>> = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url === '/api/telemetry/errors') {
+        captured.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>)
+        return new Response(null, { status: 202 })
+      }
+      return jsonResponse({ message: 'Internal boom' }, 500)
+    })
+
+    await expect(client.post('/demos/generate', { prompt: 'hi' })).rejects.toMatchObject({
+      status: 500,
+      method: 'POST',
+      path: '/api/demos/generate',
+    })
+
+    expect(captured).toHaveLength(1)
+    const telemetryBody = captured[0]
+    expect(telemetryBody.method).toBe('POST')
+    expect(telemetryBody.path).toBe('/api/demos/generate')
+    expect(String(telemetryBody.errorDetail || '')).toContain('HTTP 500 POST /api/demos/generate')
+    expect(typeof telemetryBody.environment).toBe('string')
+    expect(String(telemetryBody.environment || '').length).toBeGreaterThan(0)
+    expect(typeof telemetryBody.durationMs).toBe('number')
+  })
 })

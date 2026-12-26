@@ -120,16 +120,34 @@ public class AdminService {
     }
 
     public Mono<AdminPageResponse<AdminRequestTraceResponse>> listTraces(int page, int size) {
+        return listTraces(page, size, null, null, 1000);
+    }
+
+    /**
+     * 支持按异常/慢请求/AI核心接口及关键词过滤的请求追踪分页查询。
+     */
+    public Mono<AdminPageResponse<AdminRequestTraceResponse>> listTraces(
+            int page, int size, String filter, String keyword, int slowThresholdMs) {
         return Mono.fromCallable(() -> {
             int normalizedSize = normalizePageSize(size);
             int requestedPage = Math.max(page, 1);
-            long total = adminMapper.countTraces();
+            String normalizedFilter = normalizeTraceFilter(filter);
+            String keywordPattern = buildIlikePattern(keyword);
+            int safeSlowMs = Math.max(100, Math.min(slowThresholdMs, 600_000));
+
+            boolean unfiltered = normalizedFilter == null && keywordPattern == null;
+            long total = unfiltered
+                    ? adminMapper.countTraces()
+                    : adminMapper.countTracesFiltered(normalizedFilter, safeSlowMs, keywordPattern);
             int totalPages = total == 0
                     ? 0
                     : (int) ((total + normalizedSize - 1) / normalizedSize);
             int actualPage = totalPages == 0 ? 1 : Math.min(requestedPage, totalPages);
             int offset = (actualPage - 1) * normalizedSize;
-            List<AdminRequestTraceResponse> items = adminMapper.listTraces(offset, normalizedSize);
+            List<AdminRequestTraceResponse> items = unfiltered
+                    ? adminMapper.listTraces(offset, normalizedSize)
+                    : adminMapper.listTracesFiltered(
+                            normalizedFilter, safeSlowMs, keywordPattern, offset, normalizedSize);
             return new AdminPageResponse<>(
                     items,
                     actualPage,
@@ -140,6 +158,28 @@ public class AdminService {
                     actualPage > 1);
         })
                 .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private String normalizeTraceFilter(String filter) {
+        if (filter == null || filter.isBlank()) {
+            return null;
+        }
+        String normalized = filter.trim().toLowerCase();
+        return switch (normalized) {
+            case "issues", "error", "slow", "ai" -> normalized;
+            default -> null;
+        };
+    }
+
+    private String buildIlikePattern(String keyword) {
+        if (keyword == null || keyword.isBlank()) {
+            return null;
+        }
+        String escaped = keyword.trim()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+        return "%" + escaped + "%";
     }
 
     /** 错误详情（含完整堆栈） */

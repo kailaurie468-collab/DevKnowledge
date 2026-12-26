@@ -58,4 +58,19 @@ class AdminServiceTest {
         assertThat(result.isHasPrevious()).isFalse();
         assertThat(result.isHasNext()).isFalse();
     }
+
+    @Test
+    @DisplayName("支持按异常/慢请求筛选与关键词通配符转义查询请求记录")
+    void listTracesWithFilterAndEscapedKeyword() {
+        when(adminMapper.countTracesFiltered("issues", 1000, "%/api/demos\\_generate%")).thenReturn(5L);
+        when(adminMapper.listTracesFiltered("issues", 1000, "%/api/demos\\_generate%", 0, 20))
+                .thenReturn(List.of());
+
+        var result = adminService.listTraces(1, 20, "issues", "/api/demos_generate", 1000).block();
+
+        assertThat(result).isNotNull();
+        assertThat(result.getTotal()).isEqualTo(5L);
+        assertThat(result.getTotalPages()).isEqualTo(1);
+        verify(adminMapper).listTracesFiltered(eq("issues"), eq(1000), eq("%/api/demos\\_generate%"), eq(0), eq(20));
+    }
 }

@@ -7,13 +7,23 @@ const CLIENT_VERSION = import.meta.env.VITE_APP_VERSION || 'dev'
 /** 不触发 401 自动刷新的认证自身端点，避免无限递归与死循环 */
 const AUTH_EXCLUDED_ENDPOINTS = ['/auth/login', '/auth/register', '/auth/refresh']
 
-/** 带 HTTP 状态码的业务请求异常，便于上层按 403/404 等状态精准分流 */
+/** 带 HTTP 状态码与关联 requestId 的业务请求异常，便于上层按 403/404 分流与链路追溯 */
 export class ApiError extends Error {
   status: number
-  constructor(message: string, status: number) {
+  requestId?: string
+  method?: string
+  path?: string
+  constructor(
+    message: string,
+    status: number,
+    meta?: { requestId?: string; method?: string; path?: string }
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.requestId = meta?.requestId
+    this.method = meta?.method
+    this.path = meta?.path
   }
 }
 
@@ -193,17 +203,31 @@ export class ApiClient {
       includeJsonContentType
     )
 
+    const method = (init.method || 'GET').toUpperCase()
+    const pathOnly = url.split('?')[0]
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const elapsedMs = () =>
+      Math.max(
+        0,
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+      )
+
     let response: Response
     try {
       response = await fetch(url, { ...init, headers })
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        const errMsg = error instanceof Error ? error.message : '网络请求失败'
+        const stack = error instanceof Error && error.stack ? error.stack : new Error(errMsg).stack
         reportClientError({
           requestId,
-          errorSummary: error instanceof Error ? error.message : '网络请求失败',
-          errorDetail: error instanceof Error ? error.stack : undefined,
+          errorSummary: errMsg,
+          errorDetail: `Request: ${method} ${pathOnly}\n${stack || errMsg}`,
           errorType: stage === 'sse' ? 'SSENetworkError' : 'NetworkError',
           stage,
+          method,
+          path: pathOnly,
+          durationMs: elapsedMs(),
         })
       }
       throw error
@@ -213,14 +237,14 @@ export class ApiClient {
       // 登录/注册/刷新自身收到 401 时绝不刷新，防死循环
       if (isAuthExcluded(endpoint)) {
         const message = await extractErrorMessage(response)
-        throw new ApiError(message || '认证失败', 401)
+        throw new ApiError(message || '认证失败', 401, { requestId, method, path: pathOnly })
       }
 
       // 已经重放过一次仍 401：彻底清理并跳转登录
       if (_retried) {
         clearAuthTokens()
         redirectToLoginSafely()
-        throw new ApiError('登录已过期，请重新登录', 401)
+        throw new ApiError('登录已过期，请重新登录', 401, { requestId, method, path: pathOnly })
       }
 
       // 并发请求在此处排队等待同一次 refresh 完成
@@ -238,15 +262,24 @@ export class ApiClient {
 
     if (!response.ok) {
       const message = await extractErrorMessage(response)
+      const apiErr = new ApiError(message || `HTTP ${response.status}`, response.status, {
+        requestId,
+        method,
+        path: pathOnly,
+      })
       if (response.status >= 500 || response.status === 408 || response.status === 429) {
         reportClientError({
           requestId,
           errorSummary: message,
+          errorDetail: `HTTP ${response.status} ${method} ${pathOnly}\nMessage: ${message}\n${apiErr.stack || ''}`,
           errorType: stage === 'sse' ? `SSEHttp${response.status}` : `Http${response.status}`,
           stage,
+          method,
+          path: pathOnly,
+          durationMs: elapsedMs(),
         })
       }
-      throw new ApiError(message || `HTTP ${response.status}`, response.status)
+      throw apiErr
     }
 
     return response

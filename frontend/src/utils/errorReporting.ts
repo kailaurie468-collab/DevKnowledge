@@ -5,6 +5,8 @@ export interface ClientErrorPayload {
   errorDetail?: string
   errorType?: string
   stage?: string
+  method?: string
+  path?: string
   page?: string
   appVersion?: string
   userAgent?: string
@@ -14,24 +16,57 @@ export interface ClientErrorPayload {
 
 const APP_VERSION = import.meta.env.VITE_APP_VERSION || 'dev'
 
+function buildEnvironmentTag(explicit?: string): string {
+  const mode = (explicit || import.meta.env.MODE || 'web').trim()
+  if (typeof window === 'undefined') return mode.slice(0, 64)
+  const vp = `${window.innerWidth}x${window.innerHeight}`
+  const lang = navigator.language || ''
+  const net = navigator.onLine ? 'online' : 'offline'
+  return [mode, vp, lang, net].filter(Boolean).join(' · ').slice(0, 64)
+}
+
+function buildFallbackStack(payload: ClientErrorPayload): string | undefined {
+  const parts: string[] = []
+  if (payload.method || payload.path) {
+    parts.push(`Request: ${payload.method || 'GET'} ${payload.path || ''}`.trim())
+  }
+  if (payload.stage) {
+    parts.push(`Stage: ${payload.stage}`)
+  }
+  if (payload.durationMs != null) {
+    parts.push(`Duration: ${payload.durationMs}ms`)
+  }
+  const capturedStack = new Error(payload.errorSummary || 'ClientError').stack
+  if (capturedStack) {
+    parts.push(capturedStack)
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+
 /**
  * 发送前端错误摘要。使用独立 fetch 避免依赖 ApiClient，防止上报失败形成递归。
  */
 export function reportClientError(payload: ClientErrorPayload) {
+  const rawDetail = payload.errorDetail?.trim()
+    ? payload.errorDetail
+    : buildFallbackStack(payload)
+
   const body = {
     ...payload,
     errorSummary: sanitize(payload.errorSummary),
     // 堆栈独立脱敏：保留换行（逐行可读），截断上限比摘要宽松
-    errorDetail: payload.errorDetail
-      ? payload.errorDetail
+    errorDetail: rawDetail
+      ? rawDetail
           .replace(/Bearer\s+[^\s]+/gi, 'Bearer [REDACTED]')
           .replace(/\b(api[-_ ]?key|password|secret)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
           .slice(0, 16000)
       : undefined,
+    method: payload.method ? payload.method.toUpperCase().slice(0, 16) : undefined,
+    path: payload.path ? payload.path.slice(0, 512) : undefined,
     page: payload.page || window.location.pathname,
     appVersion: payload.appVersion || APP_VERSION,
     userAgent: payload.userAgent || navigator.userAgent,
-    environment: payload.environment || import.meta.env.MODE,
+    environment: buildEnvironmentTag(payload.environment),
   }
 
   const headers: Record<string, string> = {

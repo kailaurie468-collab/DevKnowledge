@@ -4,6 +4,18 @@ import { FiX } from 'react-icons/fi'
 import { adminApi, type AdminError, type AdminTraceDetail } from '@/api/admin'
 import { Badge } from '@/components/ui'
 
+function formatMs(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(ms >= 10000 ? 1 : 2)} s`
+  return `${ms} ms`
+}
+
+function spanBarTone(status: string): string {
+  const s = status.toUpperCase()
+  if (s.includes('ERR') || s.includes('FAIL')) return 'bg-[var(--accent-danger)]'
+  if (s.includes('CANCEL') || s.includes('TIMEOUT')) return 'bg-[var(--accent-amber)]'
+  return 'bg-[var(--accent-primary)]'
+}
+
 /** 错误详情抽屉：完整堆栈 + 关联请求链路 + 环境信息 */
 export function ErrorDetailDrawer({
   error,
@@ -105,25 +117,33 @@ export function ErrorDetailDrawer({
                 {traceDetail.trace.statusCode ? ` (${traceDetail.trace.statusCode})` : ''} ·{' '}
                 {traceDetail.trace.totalMs} ms
               </p>
-              {traceDetail.spans.length > 0 && (
-                <ul className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
-                  {traceDetail.spans.map((span, i) => (
-                    <li key={`${span.stage}-${i}`} className="flex items-center gap-3">
-                      <div className="w-28 h-1.5 rounded-full bg-[var(--surface-subtle)] overflow-hidden shrink-0">
-                        <div
-                          className="h-full rounded-full bg-[var(--accent-primary)]"
-                          style={{
-                            width: `${Math.max(4, Math.min(100, span.durationMs / 10))}%`,
-                          }}
-                        />
-                      </div>
-                      <span className="text-[var(--text-secondary)] font-mono tabular-nums">
-                        {span.stage} · {span.status} · {span.durationMs} ms
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              {traceDetail.spans.length > 0 && (() => {
+                const baseMs = Math.max(
+                  1,
+                  traceDetail.trace?.totalMs || 0,
+                  traceDetail.spans.reduce((acc, s) => Math.max(acc, s.durationMs), 0)
+                )
+                return (
+                  <ul className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
+                    {traceDetail.spans.map((span, i) => {
+                      const pct = Math.max(3, Math.min(100, Math.round((span.durationMs / baseMs) * 100)))
+                      return (
+                        <li key={`${span.stage}-${i}`} className="flex items-center gap-3">
+                          <div className="w-32 h-2 rounded-full bg-[var(--surface-subtle)] overflow-hidden shrink-0">
+                            <div
+                              className={`h-full rounded-full ${spanBarTone(span.status)}`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span className="text-[var(--text-secondary)] font-mono tabular-nums">
+                            {span.stage} · {span.status} · {formatMs(span.durationMs)}
+                          </span>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )
+              })()}
             </div>
           )}
         </section>
@@ -142,6 +162,20 @@ export function ErrorDetailDrawer({
               <dt className="text-[var(--text-muted)] mb-0.5">版本</dt>
               <dd className="font-mono text-[var(--text-primary)]">{merged.appVersion || '—'}</dd>
             </div>
+            <div>
+              <dt className="text-[var(--text-muted)] mb-0.5">请求接口</dt>
+              <dd className="font-mono text-[var(--text-primary)] break-all">
+                {merged.method || merged.path
+                  ? `${merged.method || ''} ${merged.path || ''}`.trim()
+                  : '—'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[var(--text-muted)] mb-0.5">运行环境</dt>
+              <dd className="font-mono text-[var(--text-primary)] break-all">
+                {merged.environment || '—'}
+              </dd>
+            </div>
             <div className="col-span-2">
               <dt className="text-[var(--text-muted)] mb-0.5">UserAgent</dt>
               <dd className="text-[var(--text-secondary)] break-all leading-relaxed">
@@ -151,7 +185,7 @@ export function ErrorDetailDrawer({
             <div>
               <dt className="text-[var(--text-muted)] mb-0.5">耗时</dt>
               <dd className="font-mono tabular-nums text-[var(--text-primary)]">
-                {merged.durationMs != null ? `${merged.durationMs} ms` : '—'}
+                {merged.durationMs != null ? formatMs(merged.durationMs) : '—'}
               </dd>
             </div>
             <div>

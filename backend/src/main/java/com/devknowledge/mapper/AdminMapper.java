@@ -87,6 +87,76 @@ public interface AdminMapper {
             @Param("offset") int offset,
             @Param("size") int size);
 
+    /** 支持按异常/慢请求/AI核心接口与关键词过滤的分页请求追踪 */
+    @Select("""
+            <script>
+            SELECT request_id AS requestId, method, path,
+                   status_code AS statusCode, outcome,
+                   total_ms AS totalMs, first_event_ms AS firstEventMs,
+                   first_text_ms AS firstTextMs, created_at AS createdAt
+            FROM request_traces
+            <where>
+                <if test="filter == 'issues'">
+                    (outcome != 'SUCCESS' OR COALESCE(status_code, 0) &gt;= 400 OR COALESCE(total_ms, 0) &gt;= #{slowThresholdMs})
+                </if>
+                <if test="filter == 'error'">
+                    (outcome != 'SUCCESS' OR COALESCE(status_code, 0) &gt;= 400)
+                </if>
+                <if test="filter == 'slow'">
+                    COALESCE(total_ms, 0) &gt;= #{slowThresholdMs}
+                </if>
+                <if test="filter == 'ai'">
+                    (path LIKE '/api/demos/generate%'
+                     OR path LIKE '/api/kb/%/search%'
+                     OR path LIKE '/api/wiki/%'
+                     OR path LIKE '/api/skills/extract%')
+                </if>
+                <if test="keywordPattern != null and keywordPattern != ''">
+                    AND (path ILIKE #{keywordPattern} OR request_id ILIKE #{keywordPattern})
+                </if>
+            </where>
+            ORDER BY created_at DESC
+            LIMIT #{size} OFFSET #{offset}
+            </script>
+            """)
+    List<AdminRequestTraceResponse> listTracesFiltered(
+            @Param("filter") String filter,
+            @Param("slowThresholdMs") int slowThresholdMs,
+            @Param("keywordPattern") String keywordPattern,
+            @Param("offset") int offset,
+            @Param("size") int size);
+
+    @Select("""
+            <script>
+            SELECT COUNT(*)
+            FROM request_traces
+            <where>
+                <if test="filter == 'issues'">
+                    (outcome != 'SUCCESS' OR COALESCE(status_code, 0) &gt;= 400 OR COALESCE(total_ms, 0) &gt;= #{slowThresholdMs})
+                </if>
+                <if test="filter == 'error'">
+                    (outcome != 'SUCCESS' OR COALESCE(status_code, 0) &gt;= 400)
+                </if>
+                <if test="filter == 'slow'">
+                    COALESCE(total_ms, 0) &gt;= #{slowThresholdMs}
+                </if>
+                <if test="filter == 'ai'">
+                    (path LIKE '/api/demos/generate%'
+                     OR path LIKE '/api/kb/%/search%'
+                     OR path LIKE '/api/wiki/%'
+                     OR path LIKE '/api/skills/extract%')
+                </if>
+                <if test="keywordPattern != null and keywordPattern != ''">
+                    AND (path ILIKE #{keywordPattern} OR request_id ILIKE #{keywordPattern})
+                </if>
+            </where>
+            </script>
+            """)
+    long countTracesFiltered(
+            @Param("filter") String filter,
+            @Param("slowThresholdMs") int slowThresholdMs,
+            @Param("keywordPattern") String keywordPattern);
+
     @Select("""
             SELECT id, request_id AS requestId, user_id AS userId, source, stage,
                    error_type AS errorType, error_summary AS errorSummary,

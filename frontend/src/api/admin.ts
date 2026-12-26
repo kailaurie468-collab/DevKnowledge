@@ -89,6 +89,7 @@ export interface AdminUser {
 }
 
 export type FeedbackStatus = 'NEW' | 'IN_PROGRESS' | 'RESOLVED'
+export type TraceFilter = 'issues' | 'error' | 'slow' | 'ai' | 'all'
 
 export interface AdminPageResponse<T> {
   items: T[]
@@ -102,10 +103,13 @@ export interface AdminPageResponse<T> {
 
 export const adminApi = {
   overview: () => api.get<AdminOverview>('/admin/overview'),
-  traces: (page = 1, size = 20) =>
+  traces: (page = 1, size = 20, options?: { filter?: TraceFilter; keyword?: string; slowMs?: number }) =>
     api.get<AdminPageResponse<AdminRequestTrace>>('/admin/traces', {
       page: String(page),
       size: String(size),
+      ...(options?.filter && options.filter !== 'all' ? { filter: options.filter } : {}),
+      ...(options?.keyword?.trim() ? { keyword: options.keyword.trim() } : {}),
+      ...(options?.slowMs ? { slowMs: String(options.slowMs) } : {}),
     }),
   errors: (limit = 50) => api.get<AdminError[]>('/admin/errors', { limit: String(limit) }),
   errorDetail: (id: string) => api.get<AdminError>(`/admin/errors/${id}`),

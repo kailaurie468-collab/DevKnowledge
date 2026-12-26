@@ -100,9 +100,12 @@ public class AdminController {
     public Mono<ResponseEntity<AdminPageResponse<AdminRequestTraceResponse>>> traces(
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @RequestParam(defaultValue = "1") int page,
-            @RequestParam(defaultValue = "20") int size) {
+            @RequestParam(defaultValue = "20") int size,
+            @RequestParam(required = false) String filter,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(defaultValue = "1000") int slowMs) {
         return requireAdmin(authorization)
-                .flatMap(ignored -> adminService.listTraces(page, size))
+                .flatMap(ignored -> adminService.listTraces(page, size, filter, keyword, slowMs))
                 .map(ResponseEntity::ok);
     }
 

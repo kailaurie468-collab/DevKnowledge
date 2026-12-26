@@ -153,6 +153,12 @@ interface TriageDraft {
   expectedSources: EvalExpectedSource[]
 }
 
+function isExportEligible(item: EvalInboxItem): boolean {
+  if (item.status === 'dismissed') return false
+  if (item.consentForEval) return true
+  return item.status === 'triaged' && Boolean(item.attributionTag?.trim())
+}
+
 function createDraftFromItem(item: EvalInboxItem): TriageDraft {
   const initialStatus: EvalTriageStatus =
     item.status === 'pending' || item.status === 'triaged' || item.status === 'dismissed'
@@ -220,6 +226,20 @@ export function AdminEvalInboxTab() {
   }, [exportPreview])
 
   const items = pageData?.items || []
+  const exportableItemsOnPage = items.filter(isExportEligible)
+
+  const handleSelectAllExportable = () => {
+    if (exportableItemsOnPage.length === 0) {
+      notify('当前页暂无可导出样本，请先展开记录完成归因标注并保存', 'warning')
+      return
+    }
+    const allSelected = exportableItemsOnPage.every(item => selectedIds.has(item.id))
+    if (allSelected) {
+      setSelectedIds(new Set())
+    } else {
+      setSelectedIds(new Set(exportableItemsOnPage.map(item => item.id)))
+    }
+  }
 
   const toggleExpand = (item: EvalInboxItem) => {
     if (expandedId === item.id) {
@@ -437,6 +457,14 @@ export function AdminEvalInboxTab() {
             />
           </div>
 
+          {exportableItemsOnPage.length > 0 && (
+            <Button variant="ghost" size="sm" onClick={handleSelectAllExportable}>
+              {exportableItemsOnPage.every(item => selectedIds.has(item.id))
+                ? '取消全选'
+                : `全选可导出 (${exportableItemsOnPage.length})`}
+            </Button>
+          )}
+
           <Button
             variant="primary"
             size="sm"
@@ -447,6 +475,18 @@ export function AdminEvalInboxTab() {
             {selectedIds.size > 0 ? `导出已选 (${selectedIds.size})` : '一键导出 JSONL'}
           </Button>
         </div>
+      </div>
+
+      {/* 导出合规规则极简说明条 */}
+      <div className="px-5 py-2 border-b border-[var(--border-subtle)] bg-[var(--surface-subtle)]/35 text-[11.5px] text-[var(--text-secondary)] flex flex-wrap items-center justify-between gap-2">
+        <span>
+          隐私导出护栏：仅<strong>用户已授权评测</strong>或<strong>管理员已归因（选择归因标签并将状态设为「已归因」）</strong>的脱敏记录可导出为 JSONL。
+        </span>
+        {items.length > 0 && (
+          <span className="font-mono tabular-nums text-[var(--text-muted)]">
+            本页可导出 {exportableItemsOnPage.length} / {items.length}
+          </span>
+        )}
       </div>
 
       {/* 列表主体 */}
@@ -461,6 +501,7 @@ export function AdminEvalInboxTab() {
         <div className="divide-y divide-[var(--border-subtle)]">
           {items.map(item => {
             const st = statusMeta(item.status)
+            const exportable = isExportEligible(item)
             const isExpanded = expandedId === item.id
             const draft = drafts[item.id] ?? createDraftFromItem(item)
             const isSaving = savingId === item.id
@@ -476,9 +517,15 @@ export function AdminEvalInboxTab() {
                   <input
                     type="checkbox"
                     checked={selectedIds.has(item.id)}
+                    disabled={!exportable}
                     onChange={() => toggleSelect(item.id)}
+                    title={
+                      exportable
+                        ? '勾选纳入本次 JSONL 导出'
+                        : '该记录未获用户授权且未归因，请先展开选择归因标签并将状态设为「已归因」'
+                    }
                     aria-label={`选择样本 ${item.id}`}
-                    className="mt-1 w-3.5 h-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer shrink-0"
+                    className="mt-1 w-3.5 h-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
                   />
 
                   <div className="flex-1 min-w-0 space-y-2">
@@ -489,6 +536,11 @@ export function AdminEvalInboxTab() {
                       <Badge variant={st.variant} size="sm" dot pill>
                         {st.label}
                       </Badge>
+                      {item.status !== 'dismissed' && item.status !== 'exported' && (
+                        <Badge variant={exportable ? 'sage' : 'amber'} size="sm">
+                          {exportable ? '可导出' : '需先归因后导出'}
+                        </Badge>
+                      )}
                       {item.userReason && (
                         <Badge variant="neutral" size="sm">
                           用户反馈：{REASON_LABELS[item.userReason] || item.userReason}
@@ -575,11 +627,16 @@ export function AdminEvalInboxTab() {
                         </label>
                         <CustomSelect
                           value={draft.attributionTag}
-                          onChange={val =>
+                          onChange={val => {
+                            const nextTag = val as EvalAttributionTag | ''
                             updateDraft(item.id, {
-                              attributionTag: val as EvalAttributionTag | '',
+                              attributionTag: nextTag,
+                              // 选中归因标签时若仍为 pending，自动流转为 triaged 减少漏选导致导出失败
+                              ...(nextTag && draft.status === 'pending'
+                                ? { status: 'triaged' as EvalTriageStatus }
+                                : {}),
                             })
-                          }
+                          }}
                           placeholder="选择归因分类"
                           options={ATTRIBUTION_OPTIONS}
                         />
