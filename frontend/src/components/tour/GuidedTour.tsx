@@ -7,8 +7,16 @@ import { useAuthStore } from '@/stores/authStore'
 import { isTourDone, useTourStore } from '@/stores/tourStore'
 import { TOUR_STEPS, type TourStep } from './tourSteps'
 
-/** 触发引导的功能页前缀（首页 /、/login、/admin 不触发） */
-const FUNCTIONAL_PREFIXES = ['/knowledge', '/demos', '/skills', '/kb', '/wiki', '/settings']
+/** 触发引导的功能页前缀（独立展示页 /、/login、/admin 不触发；工作台 /workspace 可触发） */
+const FUNCTIONAL_PREFIXES = [
+  '/workspace',
+  '/knowledge',
+  '/demos',
+  '/skills',
+  '/kb',
+  '/wiki',
+  '/settings',
+]
 
 function isFunctionalPage(pathname: string): boolean {
   return FUNCTIONAL_PREFIXES.some(p => pathname === p || pathname.startsWith(p + '/'))

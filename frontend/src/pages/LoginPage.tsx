@@ -27,7 +27,7 @@ export function LoginPage() {
       } else {
         await login(email, password, remember)
       }
-      navigate('/')
+      navigate('/workspace')
     } catch (err) {
       notify(err instanceof Error ? err.message : '发生错误', 'error')
     } finally {
@@ -43,16 +43,20 @@ export function LoginPage() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--surface-canvas)] text-[var(--text-primary)] transition-colors duration-150">
-      {/* 顶栏轻导航 */}
+      {/* 顶栏轻导航（预留右侧安全留白，避免通知 Toast 遮挡主题切换按钮） */}
       <div className="flex items-center justify-between px-5 sm:px-8 h-14 shrink-0">
-        <Link
-          to="/"
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-        >
-          <FiArrowLeft className="w-4 h-4" />
-          <span>返回首页</span>
-        </Link>
-        <ThemeToggle />
+        <div className="flex items-center gap-3">
+          <Link
+            to="/"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            <FiArrowLeft className="w-4 h-4" />
+            <span>返回展示页</span>
+          </Link>
+        </div>
+        <div className="pr-1">
+          <ThemeToggle />
+        </div>
       </div>
 
       {/* 居中温暖纸感卡片 */}

@@ -1,5 +1,8 @@
 import { api } from './client'
-import type { KnowledgeBase, KbDocument } from '@/types/api'
+import type { KnowledgeBase, KbDocument, KbChunkSearchResult } from '@/types/api'
+
+/** 后端 KbController 批量上传单次上限 */
+export const KB_BATCH_UPLOAD_LIMIT = 10
 
 export const kbApi = {
   createKb: (data: { name: string; description?: string; embeddingModel?: string }) =>
@@ -20,29 +23,13 @@ export const kbApi = {
   uploadDocument: (kbId: string, file: File) => {
     const formData = new FormData()
     formData.append('file', file)
-    const token = localStorage.getItem('accessToken') || sessionStorage.getItem('accessToken')
-    return fetch(`/api/kb/${kbId}/documents`, {
-      method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      body: formData,
-    }).then(res => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      return res.json() as Promise<KbDocument>
-    })
+    return api.uploadFormData<KbDocument>(`/kb/${kbId}/documents`, formData)
   },
 
   batchUpload: (kbId: string, files: File[]) => {
     const formData = new FormData()
-    files.forEach(file => formData.append('files', file))
-    const token = localStorage.getItem('accessToken') || sessionStorage.getItem('accessToken')
-    return fetch(`/api/kb/${kbId}/documents/batch`, {
-      method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      body: formData,
-    }).then(res => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      return res.json() as Promise<KbDocument[]>
-    })
+    files.forEach((file) => formData.append('files', file))
+    return api.uploadFormData<KbDocument[]>(`/kb/${kbId}/documents/batch`, formData)
   },
 
   getDocuments: (kbId: string) =>
@@ -56,4 +43,15 @@ export const kbApi = {
 
   searchKb: (kbId: string, query: string) =>
     api.get<KbDocument[]>(`/kb/${kbId}/search`, { q: query }),
+
+  /** BM25 关键词切片检索（Jieba + PostgreSQL tsvector） */
+  searchKbBm25: (kbId: string, query: string, topK = 10) =>
+    api.get<KbChunkSearchResult[]>(`/kb/${kbId}/search/bm25`, {
+      q: query,
+      topK: String(topK),
+    }),
+
+  /** 重建知识库 BM25 索引，返回重建切片数量 */
+  reindexBm25: (kbId: string) =>
+    api.post<{ reindexed: number }>(`/kb/${kbId}/reindex-bm25`),
 }

@@ -1,7 +1,11 @@
 import { reportClientError } from '@/utils/errorReporting'
+import type { AuthResponse } from '@/types/api'
 
 const API_BASE = '/api'
 const CLIENT_VERSION = import.meta.env.VITE_APP_VERSION || 'dev'
+
+/** 不触发 401 自动刷新的认证自身端点，避免无限递归与死循环 */
+const AUTH_EXCLUDED_ENDPOINTS = ['/auth/login', '/auth/register', '/auth/refresh']
 
 /** 带 HTTP 状态码的业务请求异常，便于上层按 403/404 等状态精准分流 */
 export class ApiError extends Error {
@@ -15,35 +19,180 @@ export class ApiError extends Error {
 
 interface RequestConfig extends RequestInit {
   params?: Record<string, string>
+  /** 内部标记：是否已尝试过一次 token 刷新重放 */
+  _retried?: boolean
 }
 
-class ApiClient {
+function isAuthExcluded(endpoint: string): boolean {
+  const path = endpoint.split('?')[0]
+  return AUTH_EXCLUDED_ENDPOINTS.some((excluded) => path === excluded || path.endsWith(excluded))
+}
+
+function getStoredToken(key: 'accessToken' | 'refreshToken'): string | null {
+  return localStorage.getItem(key) || sessionStorage.getItem(key)
+}
+
+function persistTokens(tokens: AuthResponse): void {
+  // 保持与登录时「记住我」一致的存储位置
+  const useLocal = localStorage.getItem('refreshToken') !== null
+  if (useLocal) {
+    localStorage.setItem('accessToken', tokens.accessToken)
+    localStorage.setItem('refreshToken', tokens.refreshToken)
+    sessionStorage.removeItem('accessToken')
+    sessionStorage.removeItem('refreshToken')
+  } else {
+    sessionStorage.setItem('accessToken', tokens.accessToken)
+    sessionStorage.setItem('refreshToken', tokens.refreshToken)
+    localStorage.removeItem('accessToken')
+    localStorage.removeItem('refreshToken')
+  }
+}
+
+export function clearAuthTokens(): void {
+  localStorage.removeItem('accessToken')
+  localStorage.removeItem('refreshToken')
+  sessionStorage.removeItem('accessToken')
+  sessionStorage.removeItem('refreshToken')
+}
+
+function redirectToLoginSafely(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.dispatchEvent(new CustomEvent('auth-session-expired'))
+    if (window.location.pathname !== '/login') {
+      window.location.href = '/login'
+    }
+  } catch {
+    // 测试环境（如 jsdom）可能不支持页面跳转赋值，忽略导航异常
+  }
+}
+
+function buildUrl(endpoint: string, params?: Record<string, string>): string {
+  const base = `${API_BASE}${endpoint}`
+  if (!params) return base
+  const search = new URLSearchParams(params).toString()
+  return search ? `${base}?${search}` : base
+}
+
+async function extractErrorMessage(response: Response): Promise<string> {
+  const contentType = response.headers?.get('content-type') || ''
+  if (contentType.includes('application/json')) {
+    const error = (await response.json().catch(() => null)) as
+      | { message?: string; error?: string }
+      | null
+    if (error?.message) return error.message
+    if (error?.error) return error.error
+  } else {
+    const text = await response.text().catch(() => '')
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { message?: string; error?: string }
+        if (parsed.message) return parsed.message
+        if (parsed.error) return parsed.error
+      } catch {
+        return text
+      }
+    }
+  }
+  return response.statusText || `HTTP ${response.status}`
+}
+
+export class ApiClient {
+  /** 单飞刷新队列：并发 401 时仅发起一次 /api/auth/refresh */
+  private refreshPromise: Promise<string> | null = null
+
   private getToken(): string | null {
-    return localStorage.getItem('accessToken') || sessionStorage.getItem('accessToken')
+    return getStoredToken('accessToken')
   }
 
-  private async request<T>(endpoint: string, config: RequestConfig = {}): Promise<T> {
-    const { params, ...init } = config
-    let url = `${API_BASE}${endpoint}`
+  private getRefreshToken(): string | null {
+    return getStoredToken('refreshToken')
+  }
 
-    if (params) {
-      const search = new URLSearchParams(params).toString()
-      url += `?${search}`
-    }
-
+  private buildHeaders(
+    extraHeaders: Record<string, string> | undefined,
+    includeJsonContentType: boolean,
+    tokenOverride?: string | null
+  ): { headers: Record<string, string>; requestId: string } {
+    const requestId = extraHeaders?.['X-Request-Id'] || crypto.randomUUID()
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+      ...(includeJsonContentType ? { 'Content-Type': 'application/json' } : {}),
       'X-Client-Version': CLIENT_VERSION,
-      'X-Request-Id': crypto.randomUUID(),
-      ...(init.headers as Record<string, string>),
+      'X-Request-Id': requestId,
+      ...extraHeaders,
     }
-
-    const token = this.getToken()
+    const token = tokenOverride !== undefined ? tokenOverride : this.getToken()
     if (token) {
       headers['Authorization'] = `Bearer ${token}`
     }
+    return { headers, requestId }
+  }
 
-    const requestId = headers['X-Request-Id']
+  private async refreshAccessToken(): Promise<string> {
+    if (this.refreshPromise) {
+      return this.refreshPromise
+    }
+
+    const refreshToken = this.getRefreshToken()
+    if (!refreshToken) {
+      clearAuthTokens()
+      redirectToLoginSafely()
+      throw new ApiError('登录已过期，请重新登录', 401)
+    }
+
+    this.refreshPromise = (async () => {
+      const response = await fetch(`${API_BASE}/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Version': CLIENT_VERSION,
+          'X-Request-Id': crypto.randomUUID(),
+        },
+        body: JSON.stringify({ refreshToken }),
+      })
+
+      if (!response.ok) {
+        const message = await extractErrorMessage(response).catch(() => '登录已过期，请重新登录')
+        clearAuthTokens()
+        redirectToLoginSafely()
+        throw new ApiError(message || '登录已过期，请重新登录', 401)
+      }
+
+      const data = (await response.json()) as AuthResponse
+      if (!data?.accessToken || !data?.refreshToken) {
+        clearAuthTokens()
+        redirectToLoginSafely()
+        throw new ApiError('刷新登录态返回异常', 401)
+      }
+
+      persistTokens(data)
+      return data.accessToken
+    })()
+
+    try {
+      return await this.refreshPromise
+    } finally {
+      this.refreshPromise = null
+    }
+  }
+
+  /**
+   * 统一底层 fetch：携带认证头、网络异常上报、401 并发单次刷新与至多 1 次自动重放
+   */
+  private async send(
+    endpoint: string,
+    config: RequestConfig = {},
+    options: { includeJsonContentType?: boolean; stage?: 'http' | 'sse' } = {}
+  ): Promise<Response> {
+    const { params, _retried = false, ...init } = config
+    const { includeJsonContentType = true, stage = 'http' } = options
+    const url = buildUrl(endpoint, params)
+
+    const { headers, requestId } = this.buildHeaders(
+      init.headers as Record<string, string> | undefined,
+      includeJsonContentType
+    )
+
     let response: Response
     try {
       response = await fetch(url, { ...init, headers })
@@ -53,43 +202,64 @@ class ApiClient {
           requestId,
           errorSummary: error instanceof Error ? error.message : '网络请求失败',
           errorDetail: error instanceof Error ? error.stack : undefined,
-          errorType: 'NetworkError',
-          stage: 'http',
+          errorType: stage === 'sse' ? 'SSENetworkError' : 'NetworkError',
+          stage,
         })
       }
       throw error
     }
 
     if (response.status === 401) {
-      localStorage.removeItem('accessToken')
-      localStorage.removeItem('refreshToken')
-      sessionStorage.removeItem('accessToken')
-      sessionStorage.removeItem('refreshToken')
-      window.location.href = '/login'
-      throw new Error('Unauthorized')
+      // 登录/注册/刷新自身收到 401 时绝不刷新，防死循环
+      if (isAuthExcluded(endpoint)) {
+        const message = await extractErrorMessage(response)
+        throw new ApiError(message || '认证失败', 401)
+      }
+
+      // 已经重放过一次仍 401：彻底清理并跳转登录
+      if (_retried) {
+        clearAuthTokens()
+        redirectToLoginSafely()
+        throw new ApiError('登录已过期，请重新登录', 401)
+      }
+
+      // 并发请求在此处排队等待同一次 refresh 完成
+      const newAccessToken = await this.refreshAccessToken()
+      const retryHeaders = {
+        ...(init.headers as Record<string, string> | undefined),
+        Authorization: `Bearer ${newAccessToken}`,
+      }
+      return this.send(
+        endpoint,
+        { ...init, params, headers: retryHeaders, _retried: true },
+        { includeJsonContentType, stage }
+      )
     }
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({ message: response.statusText }))
-      const message = error.message || error.error || `HTTP ${response.status}`
+      const message = await extractErrorMessage(response)
       if (response.status >= 500 || response.status === 408 || response.status === 429) {
         reportClientError({
           requestId,
           errorSummary: message,
-          errorType: `Http${response.status}`,
-          stage: 'http',
+          errorType: stage === 'sse' ? `SSEHttp${response.status}` : `Http${response.status}`,
+          stage,
         })
       }
-      throw new ApiError(message, response.status)
+      throw new ApiError(message || `HTTP ${response.status}`, response.status)
     }
 
+    return response
+  }
+
+  private async request<T>(endpoint: string, config: RequestConfig = {}): Promise<T> {
+    const response = await this.send(endpoint, config, { includeJsonContentType: true })
     if (response.status === 204) {
       return undefined as T
     }
-
     const text = await response.text()
     if (!text) return undefined as T
-    return JSON.parse(text)
+    return JSON.parse(text) as T
   }
 
   get<T>(endpoint: string, params?: Record<string, string>) {
@@ -99,14 +269,14 @@ class ApiClient {
   post<T>(endpoint: string, body?: unknown) {
     return this.request<T>(endpoint, {
       method: 'POST',
-      body: body ? JSON.stringify(body) : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     })
   }
 
   put<T>(endpoint: string, body?: unknown) {
     return this.request<T>(endpoint, {
       method: 'PUT',
-      body: body ? JSON.stringify(body) : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     })
   }
 
@@ -117,56 +287,67 @@ class ApiClient {
   patch<T>(endpoint: string, body?: unknown) {
     return this.request<T>(endpoint, {
       method: 'PATCH',
-      body: body ? JSON.stringify(body) : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     })
   }
 
-  async *stream(endpoint: string, body: unknown, signal?: AbortSignal): AsyncGenerator<{ event: string; data: string }> {
-    const token = this.getToken()
-    const requestId = crypto.randomUUID()
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'X-Client-Version': CLIENT_VERSION,
-      'X-Request-Id': requestId,
+  /**
+   * 统一 Multipart/FormData 上传（自动保留 boundary，不覆盖 Content-Type，受 401 刷新队列保护）
+   */
+  async uploadFormData<T>(endpoint: string, formData: FormData, params?: Record<string, string>): Promise<T> {
+    const response = await this.send(
+      endpoint,
+      { method: 'POST', body: formData, params },
+      { includeJsonContentType: false }
+    )
+    if (response.status === 204) {
+      return undefined as T
     }
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`
-    }
+    const text = await response.text()
+    if (!text) return undefined as T
+    return JSON.parse(text) as T
+  }
 
-    let response: Response
-    try {
-      response = await fetch(`${API_BASE}${endpoint}`, {
+  /**
+   * 统一纯文本读取（带 Bearer Token 与 401 刷新队列保护）
+   */
+  async getText(endpoint: string, params?: Record<string, string>): Promise<string> {
+    const response = await this.send(
+      endpoint,
+      { method: 'GET', params },
+      { includeJsonContentType: false }
+    )
+    return response.text()
+  }
+
+  /**
+   * 统一原始响应请求（适用于下载导出文件、读取响应 Header 等场景）
+   */
+  async postRaw(endpoint: string, body?: unknown): Promise<Response> {
+    return this.send(
+      endpoint,
+      {
         method: 'POST',
-        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      },
+      { includeJsonContentType: body !== undefined }
+    )
+  }
+
+  async *stream(
+    endpoint: string,
+    body: unknown,
+    signal?: AbortSignal
+  ): AsyncGenerator<{ event: string; data: string }> {
+    const response = await this.send(
+      endpoint,
+      {
+        method: 'POST',
         body: JSON.stringify(body),
         signal,
-      })
-    } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        reportClientError({
-          requestId,
-          errorSummary: error instanceof Error ? error.message : 'SSE 网络请求失败',
-          errorDetail: error instanceof Error ? error.stack : undefined,
-          errorType: 'SSENetworkError',
-          stage: 'sse',
-        })
-      }
-      throw error
-    }
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ message: response.statusText }))
-      const message = error.message || `HTTP ${response.status}`
-      if (response.status >= 500 || response.status === 408 || response.status === 429) {
-        reportClientError({
-          requestId,
-          errorSummary: message,
-          errorType: `SSEHttp${response.status}`,
-          stage: 'sse',
-        })
-      }
-      throw new Error(message)
-    }
+      },
+      { includeJsonContentType: true, stage: 'sse' }
+    )
 
     if (!response.body) throw new Error('No response body')
 

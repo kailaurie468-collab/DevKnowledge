@@ -1,0 +1,817 @@
+import { useCallback, useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  FiCheck,
+  FiChevronDown,
+  FiChevronUp,
+  FiCopy,
+  FiDownload,
+  FiPlus,
+  FiTrash2,
+  FiX,
+} from 'react-icons/fi'
+import {
+  evalFeedbackApi,
+  type EvalAttributionTag,
+  type EvalExpectedSource,
+  type EvalInboxItem,
+  type EvalInboxPageResponse,
+  type EvalInboxStatus,
+  type EvalTriageStatus,
+} from '@/api/evalFeedback'
+import { CustomSelect } from '@/components/effects/CustomSelect'
+import { Badge, Button, Card, ConfirmDialog, type BadgeVariant } from '@/components/ui'
+import { useNotify } from '@/stores/notify'
+import { Pager, formatDate, notifyAdminError } from './shared'
+
+const STATUS_TABS: Array<{ value: EvalInboxStatus | undefined; label: string }> = [
+  { value: undefined, label: '全部' },
+  { value: 'pending', label: '待处理' },
+  { value: 'triaged', label: '已归因' },
+  { value: 'exported', label: '已导出' },
+  { value: 'dismissed', label: '已忽略' },
+]
+
+const SOURCE_OPTIONS = [
+  { value: '', label: '全部来源' },
+  { value: 'user_thumbs_down', label: '用户点踩' },
+  { value: 'user_thumbs_up', label: '用户点赞' },
+  { value: 'low_rerank', label: '精排低分' },
+  { value: 'zero_bm25', label: '关键词零命中' },
+  { value: 'tool_loop', label: '工具多轮循环' },
+  { value: 'route_fallback', label: '路由灰区兜底' },
+  { value: 'error_terminated', label: '异常终止' },
+]
+
+const ATTRIBUTION_OPTIONS: Array<{ value: EvalAttributionTag | ''; label: string }> = [
+  { value: '', label: '未归因' },
+  { value: 'chunking', label: '切分粒度问题' },
+  { value: 'tokenization', label: '分词问题' },
+  { value: 'rerank', label: '精排排序问题' },
+  { value: 'routing', label: '路由分流问题' },
+  { value: 'prompt', label: '提示词问题' },
+  { value: 'missing_doc', label: '知识库缺文档' },
+  { value: 'other', label: '其他原因' },
+]
+
+const TRIAGE_STATUS_OPTIONS: Array<{ value: EvalTriageStatus; label: string }> = [
+  { value: 'pending', label: '待处理' },
+  { value: 'triaged', label: '已归因' },
+  { value: 'dismissed', label: '已忽略' },
+]
+
+const SOURCE_LABELS: Record<string, string> = {
+  user_thumbs_down: '用户点踩',
+  user_thumbs_up: '用户点赞',
+  low_rerank: '精排低分',
+  zero_bm25: '关键词零命中',
+  tool_loop: '工具多轮循环',
+  route_fallback: '路由灰区兜底',
+  error_terminated: '异常终止',
+}
+
+const REASON_LABELS: Record<string, string> = {
+  missed_doc: '未命中文档',
+  hallucination: '回答幻觉',
+  code_error: '代码报错',
+  other: '其他',
+}
+
+const ATTRIBUTION_LABELS: Record<string, string> = {
+  chunking: '切分问题',
+  tokenization: '分词问题',
+  rerank: '精排问题',
+  routing: '路由问题',
+  prompt: '提示词问题',
+  missing_doc: '缺文档',
+  other: '其他',
+}
+
+const EXPORT_FILENAME = 'golden-regression-export.jsonl'
+
+const FIELD_CLS =
+  'w-full px-3 py-2 rounded-lg text-xs bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/15 transition-colors'
+
+function statusMeta(status: string): { label: string; variant: BadgeVariant } {
+  switch (status) {
+    case 'pending':
+      return { label: '待处理', variant: 'amber' }
+    case 'triaged':
+      return { label: '已归因', variant: 'slate' }
+    case 'exported':
+      return { label: '已导出', variant: 'sage' }
+    case 'dismissed':
+      return { label: '已忽略', variant: 'neutral' }
+    default:
+      return { label: status, variant: 'neutral' }
+  }
+}
+
+function sourceVariant(sourceType: string): BadgeVariant {
+  if (sourceType === 'user_thumbs_down' || sourceType === 'error_terminated') return 'danger'
+  if (sourceType === 'user_thumbs_up') return 'sage'
+  if (sourceType === 'low_rerank' || sourceType === 'zero_bm25') return 'amber'
+  return 'slate'
+}
+
+function normalizeInitialSources(raw?: unknown[]): EvalExpectedSource[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map(entry => ({
+      filename: typeof entry.filename === 'string' ? entry.filename : '',
+      heading: typeof entry.heading === 'string' ? entry.heading : '',
+      evidence_quote:
+        typeof entry.evidence_quote === 'string'
+          ? entry.evidence_quote
+          : typeof entry.evidenceQuote === 'string'
+            ? entry.evidenceQuote
+            : '',
+      relevance_grade:
+        typeof entry.relevance_grade === 'number' && entry.relevance_grade >= 1
+          ? Math.min(3, Math.round(entry.relevance_grade))
+          : 2,
+    }))
+}
+
+function triggerJsonlDownload(content: string, filename = EXPORT_FILENAME): void {
+  const blob = new Blob([content], { type: 'application/x-ndjson;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+
+interface TriageDraft {
+  attributionTag: EvalAttributionTag | ''
+  status: EvalTriageStatus
+  referenceAnswer: string
+  expectedSources: EvalExpectedSource[]
+}
+
+function createDraftFromItem(item: EvalInboxItem): TriageDraft {
+  const initialStatus: EvalTriageStatus =
+    item.status === 'pending' || item.status === 'triaged' || item.status === 'dismissed'
+      ? item.status
+      : 'triaged'
+  return {
+    attributionTag: (item.attributionTag as EvalAttributionTag | undefined) || '',
+    status: initialStatus,
+    referenceAnswer: item.referenceAnswer || '',
+    expectedSources: normalizeInitialSources(item.expectedSourcesJson),
+  }
+}
+
+/** 后台-评测收件箱：状态/来源筛选、分页、归因打标抽屉与 JSONL 导出预览 */
+export function AdminEvalInboxTab() {
+  const { notify } = useNotify()
+
+  const [pageData, setPageData] = useState<EvalInboxPageResponse | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [statusFilter, setStatusFilter] = useState<EvalInboxStatus | undefined>(undefined)
+  const [sourceFilter, setSourceFilter] = useState('')
+  const [pageNum, setPageNum] = useState(1)
+
+  const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [drafts, setDrafts] = useState<Record<string, TriageDraft>>({})
+  const [savingId, setSavingId] = useState<string | null>(null)
+
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [exporting, setExporting] = useState(false)
+  const [exportPreview, setExportPreview] = useState<{ jsonl: string; count: number } | null>(null)
+  const [copiedJsonl, setCopiedJsonl] = useState(false)
+
+  const [deleteTarget, setDeleteTarget] = useState<EvalInboxItem | null>(null)
+  const [deleting, setDeleting] = useState(false)
+
+  const loadInbox = useCallback(async () => {
+    setLoading(true)
+    try {
+      const data = await evalFeedbackApi.getAdminInbox({
+        status: statusFilter,
+        sourceType: sourceFilter || undefined,
+        page: pageNum,
+        size: 20,
+      })
+      setPageData(data)
+    } catch (error) {
+      notifyAdminError(error, '评测收件箱加载失败', notify)
+    } finally {
+      setLoading(false)
+    }
+  }, [notify, pageNum, sourceFilter, statusFilter])
+
+  useEffect(() => {
+    void loadInbox()
+  }, [loadInbox])
+
+  // Esc 关闭导出预览弹窗
+  useEffect(() => {
+    if (!exportPreview) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportPreview(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [exportPreview])
+
+  const items = pageData?.items || []
+
+  const toggleExpand = (item: EvalInboxItem) => {
+    if (expandedId === item.id) {
+      setExpandedId(null)
+      return
+    }
+    setDrafts(prev => ({
+      ...prev,
+      [item.id]: prev[item.id] ?? createDraftFromItem(item),
+    }))
+    setExpandedId(item.id)
+  }
+
+  const updateDraft = (id: string, patch: Partial<TriageDraft>) => {
+    setDrafts(prev => {
+      const current = prev[id]
+      if (!current) return prev
+      return { ...prev, [id]: { ...current, ...patch } }
+    })
+  }
+
+  const updateExpectedSource = (
+    itemId: string,
+    index: number,
+    patch: Partial<EvalExpectedSource>
+  ) => {
+    setDrafts(prev => {
+      const current = prev[itemId]
+      if (!current) return prev
+      const nextSources = current.expectedSources.map((src, idx) =>
+        idx === index ? { ...src, ...patch } : src
+      )
+      return { ...prev, [itemId]: { ...current, expectedSources: nextSources } }
+    })
+  }
+
+  const addExpectedSource = (itemId: string) => {
+    setDrafts(prev => {
+      const current = prev[itemId]
+      if (!current) return prev
+      return {
+        ...prev,
+        [itemId]: {
+          ...current,
+          expectedSources: [
+            ...current.expectedSources,
+            { filename: '', heading: '', evidence_quote: '', relevance_grade: 2 },
+          ],
+        },
+      }
+    })
+  }
+
+  const removeExpectedSource = (itemId: string, index: number) => {
+    setDrafts(prev => {
+      const current = prev[itemId]
+      if (!current) return prev
+      return {
+        ...prev,
+        [itemId]: {
+          ...current,
+          expectedSources: current.expectedSources.filter((_, idx) => idx !== index),
+        },
+      }
+    })
+  }
+
+  const handleSaveTriage = async (item: EvalInboxItem) => {
+    const draft = drafts[item.id] ?? createDraftFromItem(item)
+    setSavingId(item.id)
+    try {
+      const cleanedSources = draft.expectedSources
+        .map(src => ({
+          filename: src.filename.trim(),
+          ...(src.heading?.trim() ? { heading: src.heading.trim() } : {}),
+          ...(src.evidence_quote?.trim() ? { evidence_quote: src.evidence_quote.trim() } : {}),
+          relevance_grade: src.relevance_grade ?? 2,
+        }))
+        .filter(src => Boolean(src.filename))
+
+      const updated = await evalFeedbackApi.triageInboxItem(item.id, {
+        attributionTag: draft.attributionTag,
+        status: draft.status,
+        referenceAnswer: draft.referenceAnswer.trim(),
+        expectedSources: cleanedSources,
+      })
+
+      setPageData(prev => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          items: prev.items.map(row => (row.id === item.id ? updated : row)),
+        }
+      })
+      setDrafts(prev => ({ ...prev, [item.id]: createDraftFromItem(updated) }))
+      notify('归因标注已保存', 'success')
+    } catch (error) {
+      notifyAdminError(error, '保存归因失败', notify)
+    } finally {
+      setSavingId(null)
+    }
+  }
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return
+    setDeleting(true)
+    try {
+      await evalFeedbackApi.deleteInboxItem(deleteTarget.id)
+      setSelectedIds(prev => {
+        const next = new Set(prev)
+        next.delete(deleteTarget.id)
+        return next
+      })
+      if (expandedId === deleteTarget.id) setExpandedId(null)
+      setDeleteTarget(null)
+      notify('已删除该条评测样本', 'success')
+      await loadInbox()
+    } catch (error) {
+      notifyAdminError(error, '删除记录失败', notify)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const handleExport = async () => {
+    setExporting(true)
+    try {
+      const ids = selectedIds.size > 0 ? Array.from(selectedIds) : undefined
+      const result = await evalFeedbackApi.exportInboxJsonl(ids)
+      if (!result.jsonl.trim() || result.exportedCount === 0) {
+        notify('暂无可导出的样本，请先完成归因标注或确认用户已授权', 'warning')
+        return
+      }
+      triggerJsonlDownload(result.jsonl, EXPORT_FILENAME)
+      setExportPreview({ jsonl: result.jsonl, count: result.exportedCount })
+      setSelectedIds(new Set())
+      notify(`已导出 ${result.exportedCount} 条样本至 ${EXPORT_FILENAME}`, 'success')
+      await loadInbox()
+    } catch (error) {
+      notifyAdminError(error, '导出 JSONL 失败', notify)
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const handleCopyJsonl = async () => {
+    if (!exportPreview?.jsonl) return
+    try {
+      await navigator.clipboard.writeText(exportPreview.jsonl)
+      setCopiedJsonl(true)
+      window.setTimeout(() => setCopiedJsonl(false), 1600)
+    } catch {
+      notify('无法访问剪贴板', 'warning')
+    }
+  }
+
+  return (
+    <Card padding="none" className="overflow-hidden">
+      {/* 顶部工具栏：状态切换 + 来源筛选 + 一键导出 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">评测收件箱</h2>
+            {pageData && (
+              <Badge variant="neutral" size="sm">
+                {pageData.total} 条
+              </Badge>
+            )}
+          </div>
+
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
+            {STATUS_TABS.map(tab => {
+              const active = statusFilter === tab.value
+              return (
+                <button
+                  key={tab.value ?? 'all'}
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter(tab.value)
+                    setPageNum(1)
+                  }}
+                  className={[
+                    'px-2.5 py-1 rounded-md text-xs transition-all duration-150 cursor-pointer whitespace-nowrap',
+                    active
+                      ? 'bg-[var(--surface-card)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-card)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  ].join(' ')}
+                >
+                  {tab.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="w-36">
+            <CustomSelect
+              value={sourceFilter}
+              onChange={val => {
+                setSourceFilter(val)
+                setPageNum(1)
+              }}
+              placeholder="全部来源"
+              options={SOURCE_OPTIONS}
+            />
+          </div>
+
+          <Button
+            variant="primary"
+            size="sm"
+            loading={exporting}
+            icon={<FiDownload className="w-3.5 h-3.5" />}
+            onClick={handleExport}
+          >
+            {selectedIds.size > 0 ? `导出已选 (${selectedIds.size})` : '一键导出 JSONL'}
+          </Button>
+        </div>
+      </div>
+
+      {/* 列表主体 */}
+      {items.length === 0 && !loading ? (
+        <div className="py-12 px-6 text-center space-y-1.5">
+          <p className="text-sm font-medium text-[var(--text-primary)]">暂无符合条件的评测样本</p>
+          <p className="text-xs text-[var(--text-muted)]">
+            当用户在 Demo 工作台提交点踩反馈或系统捕获弱信号后，脱敏记录会出现在这里。
+          </p>
+        </div>
+      ) : (
+        <div className="divide-y divide-[var(--border-subtle)]">
+          {items.map(item => {
+            const st = statusMeta(item.status)
+            const isExpanded = expandedId === item.id
+            const draft = drafts[item.id] ?? createDraftFromItem(item)
+            const isSaving = savingId === item.id
+            const userComment =
+              typeof item.metricsJson?.userComment === 'string'
+                ? item.metricsJson.userComment
+                : ''
+
+            return (
+              <article key={item.id} className="px-5 py-4 space-y-3 text-sm">
+                {/* 摘要行 */}
+                <div className="flex items-start gap-3">
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.has(item.id)}
+                    onChange={() => toggleSelect(item.id)}
+                    aria-label={`选择样本 ${item.id}`}
+                    className="mt-1 w-3.5 h-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer shrink-0"
+                  />
+
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <Badge variant={sourceVariant(item.sourceType)} size="sm">
+                        {SOURCE_LABELS[item.sourceType] || item.sourceType}
+                      </Badge>
+                      <Badge variant={st.variant} size="sm" dot pill>
+                        {st.label}
+                      </Badge>
+                      {item.userReason && (
+                        <Badge variant="neutral" size="sm">
+                          用户反馈：{REASON_LABELS[item.userReason] || item.userReason}
+                        </Badge>
+                      )}
+                      {item.attributionTag && (
+                        <Badge variant="slate" size="sm">
+                          归因：{ATTRIBUTION_LABELS[item.attributionTag] || item.attributionTag}
+                        </Badge>
+                      )}
+                      {item.consentForEval && (
+                        <Badge variant="sage" size="sm">
+                          已授权评测
+                        </Badge>
+                      )}
+                      <span className="text-[var(--text-muted)] tabular-nums ml-auto">
+                        {formatDate(item.createdAt)}
+                      </span>
+                    </div>
+
+                    <p className="text-[var(--text-primary)] leading-relaxed line-clamp-2 break-words">
+                      {item.anonymizedQuery}
+                    </p>
+
+                    {userComment && (
+                      <p className="text-xs text-[var(--text-secondary)] bg-[var(--surface-elevated)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5">
+                        补充说明：{userComment}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => toggleExpand(item)}
+                        icon={
+                          isExpanded ? (
+                            <FiChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <FiChevronDown className="w-3.5 h-3.5" />
+                          )
+                        }
+                      >
+                        {isExpanded ? '收起归因面板' : '归因打标 / 详情'}
+                      </Button>
+
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(item)}
+                        aria-label="删除样本"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] transition-colors cursor-pointer"
+                      >
+                        <FiTrash2 className="w-3.5 h-3.5" />
+                        <span>删除</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 展开态：归因标注编辑面板 */}
+                {isExpanded && (
+                  <div className="ml-6 p-4 rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-default)] space-y-4 animate-editorial-in">
+                    {/* 脱敏快照预览 */}
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+                      <div className="space-y-1">
+                        <span className="font-medium text-[var(--text-secondary)]">脱敏提问</span>
+                        <div className="p-2.5 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)] text-[var(--text-primary)] whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
+                          {item.anonymizedQuery}
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <span className="font-medium text-[var(--text-secondary)]">脱敏回答</span>
+                        <div className="p-2.5 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)] text-[var(--text-secondary)] whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
+                          {item.anonymizedAnswer || '（无回答正文）'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 归因标签与流转状态 */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                          归因标签
+                        </label>
+                        <CustomSelect
+                          value={draft.attributionTag}
+                          onChange={val =>
+                            updateDraft(item.id, {
+                              attributionTag: val as EvalAttributionTag | '',
+                            })
+                          }
+                          placeholder="选择归因分类"
+                          options={ATTRIBUTION_OPTIONS}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                          流转状态
+                        </label>
+                        <CustomSelect
+                          value={draft.status}
+                          onChange={val =>
+                            updateDraft(item.id, {
+                              status: val as EvalTriageStatus,
+                            })
+                          }
+                          options={TRIAGE_STATUS_OPTIONS}
+                        />
+                      </div>
+                    </div>
+
+                    {/* 期望来源文档列表 */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-medium text-[var(--text-muted)]">
+                          期望证据来源（用于黄金评测集导出）
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => addExpectedSource(item.id)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                        >
+                          <FiPlus className="w-3 h-3" />
+                          <span>添加来源</span>
+                        </button>
+                      </div>
+
+                      {draft.expectedSources.length === 0 ? (
+                        <p className="text-[11px] text-[var(--text-muted)] py-2 px-3 rounded-lg bg-[var(--surface-card)] border border-dashed border-[var(--border-subtle)]">
+                          未填写期望来源时，导出 JSONL 将自动标记为应拒答（缺文档）样本。
+                        </p>
+                      ) : (
+                        <div className="space-y-2">
+                          {draft.expectedSources.map((src, idx) => (
+                            <div
+                              key={idx}
+                              className="p-2.5 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)] space-y-2"
+                            >
+                              <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_88px_auto] gap-2 items-center">
+                                <input
+                                  type="text"
+                                  value={src.filename}
+                                  onChange={e =>
+                                    updateExpectedSource(item.id, idx, { filename: e.target.value })
+                                  }
+                                  placeholder="文档文件名（如 hooks.md）"
+                                  className={FIELD_CLS}
+                                />
+                                <input
+                                  type="text"
+                                  value={src.heading || ''}
+                                  onChange={e =>
+                                    updateExpectedSource(item.id, idx, { heading: e.target.value })
+                                  }
+                                  placeholder="章节标题（可选）"
+                                  className={FIELD_CLS}
+                                />
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={3}
+                                  value={src.relevance_grade ?? 2}
+                                  onChange={e =>
+                                    updateExpectedSource(item.id, idx, {
+                                      relevance_grade: Math.max(
+                                        1,
+                                        Math.min(3, Number(e.target.value) || 2)
+                                      ),
+                                    })
+                                  }
+                                  title="相关度等级 1-3"
+                                  className={`${FIELD_CLS} tabular-nums`}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => removeExpectedSource(item.id, idx)}
+                                  aria-label="移除该证据来源"
+                                  className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] cursor-pointer justify-self-end"
+                                >
+                                  <FiX className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                              <textarea
+                                rows={2}
+                                value={src.evidence_quote || ''}
+                                onChange={e =>
+                                  updateExpectedSource(item.id, idx, {
+                                    evidence_quote: e.target.value,
+                                  })
+                                }
+                                placeholder="关键引文片段（可选，保存导出时自动脱敏）"
+                                className={`${FIELD_CLS} resize-y`}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 参考答案 */}
+                    <div>
+                      <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                        参考答案（保存时自动脱敏）
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={draft.referenceAnswer}
+                        onChange={e =>
+                          updateDraft(item.id, { referenceAnswer: e.target.value })
+                        }
+                        placeholder="填写标准参考答案，便于回归评测比对…"
+                        className={`${FIELD_CLS} resize-y`}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setExpandedId(null)}
+                      >
+                        收起
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        loading={isSaving}
+                        onClick={() => void handleSaveTriage(item)}
+                      >
+                        保存归因
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </article>
+            )
+          })}
+        </div>
+      )}
+
+      {pageData && pageData.totalPages > 0 && (
+        <Pager pageInfo={pageData} loading={loading} onPage={setPageNum} />
+      )}
+
+      {/* 导出 JSONL 预览/复制弹窗 */}
+      {exportPreview &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[220] flex items-center justify-center p-4 bg-black/35 dark:bg-black/55 backdrop-blur-[2px]"
+            role="presentation"
+            onMouseDown={() => setExportPreview(null)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              onMouseDown={e => e.stopPropagation()}
+              className="w-full max-w-[760px] rounded-2xl bg-[var(--surface-card)] border border-[var(--border-default)] shadow-[var(--shadow-popover)] p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                    JSONL 导出完成
+                  </h3>
+                  <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                    已导出 {exportPreview.count} 条样本并触发下载 {EXPORT_FILENAME}，下方可直接预览或复制。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExportPreview(null)}
+                  aria-label="关闭预览弹窗"
+                  className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                >
+                  <FiX className="w-4 h-4" />
+                </button>
+              </div>
+
+              <pre className="p-3.5 rounded-xl bg-[var(--surface-code)] border border-[var(--border-subtle)] text-[12px] font-mono text-[var(--text-primary)] max-h-[360px] overflow-auto whitespace-pre">
+                {exportPreview.jsonl}
+              </pre>
+
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<FiDownload className="w-3.5 h-3.5" />}
+                  onClick={() => triggerJsonlDownload(exportPreview.jsonl, EXPORT_FILENAME)}
+                >
+                  重新下载
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={
+                    copiedJsonl ? (
+                      <FiCheck className="w-3.5 h-3.5" />
+                    ) : (
+                      <FiCopy className="w-3.5 h-3.5" />
+                    )
+                  }
+                  onClick={() => void handleCopyJsonl()}
+                >
+                  {copiedJsonl ? '已复制' : '复制 JSONL'}
+                </Button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* 删除确认弹窗 */}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="确认删除评测样本"
+        description="删除后该条脱敏评测记录将无法恢复，确认继续吗？"
+        confirmText="确认删除"
+        variant="danger"
+        loading={deleting}
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => {
+          if (!deleting) setDeleteTarget(null)
+        }}
+      />
+    </Card>
+  )
+}

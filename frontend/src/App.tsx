@@ -7,6 +7,9 @@ import { ClientErrorReporter } from '@/components/ClientErrorReporter'
 import '@/stores/themeStore'
 
 // 路由级按需懒加载，显著降低首屏 JS 体积（并隔离 WikiGraph3D / three 依赖）
+const LandingPage = lazy(() =>
+  import('@/pages/LandingPage').then((m) => ({ default: m.LandingPage }))
+)
 const HomePage = lazy(() => import('@/pages/HomePage').then((m) => ({ default: m.HomePage })))
 const KnowledgePage = lazy(() =>
   import('@/pages/KnowledgePage').then((m) => ({ default: m.KnowledgePage }))
@@ -57,9 +60,10 @@ export default function App() {
         <BrowserRouter>
           <Suspense fallback={<RouteFallback />}>
             <Routes>
+              <Route path="/" element={<LandingPage />} />
               <Route path="/login" element={<LoginPage />} />
               <Route element={<Layout />}>
-                <Route path="/" element={<HomePage />} />
+                <Route path="/workspace" element={<HomePage />} />
                 <Route path="/knowledge" element={<KnowledgePage />} />
                 <Route path="/demos" element={<DemoPage />} />
                 <Route path="/skills" element={<SkillsPage />} />

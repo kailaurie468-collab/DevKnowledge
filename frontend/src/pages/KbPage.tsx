@@ -31,7 +31,7 @@ import {
   FiUploadCloud,
   FiX,
 } from 'react-icons/fi'
-import { kbApi } from '@/api/kb'
+import { KB_BATCH_UPLOAD_LIMIT, kbApi } from '@/api/kb'
 import { wikiApi } from '@/api/wiki'
 import { embeddingApi } from '@/api/embedding'
 import { useAuthStore } from '@/stores/authStore'
@@ -39,7 +39,12 @@ import { useNotify } from '@/stores/notify'
 import { SearchBar } from '@/components/knowledge/SearchBar'
 import { CustomSelect } from '@/components/effects/CustomSelect'
 import { Badge, Button, Card, ConfirmDialog, type BadgeVariant } from '@/components/ui'
-import type { KnowledgeBase, KbDocument, EmbeddingConfig } from '@/types/api'
+import type {
+  KnowledgeBase,
+  KbDocument,
+  KbChunkSearchResult,
+  EmbeddingConfig,
+} from '@/types/api'
 
 type DocFilter = 'all' | 'vectorized' | 'unvectorized' | 'pending' | 'error'
 
@@ -254,9 +259,14 @@ export function KbPage() {
   const [documents, setDocuments] = useState<KbDocument[]>([])
   const [docsLoading, setDocsLoading] = useState(false)
   const [docFilter, setDocFilter] = useState<DocFilter>('all')
+  const [searchMode, setSearchMode] = useState<'bm25' | 'docs'>('bm25')
+  const [searchQueryText, setSearchQueryText] = useState('')
   const [searchResults, setSearchResults] = useState<KbDocument[]>([])
+  const [bm25Results, setBm25Results] = useState<KbChunkSearchResult[]>([])
   const [hasSearched, setHasSearched] = useState(false)
   const [searching, setSearching] = useState(false)
+  const [reindexing, setReindexing] = useState(false)
+  const [lastReindexCount, setLastReindexCount] = useState<number | null>(null)
 
   // 上传与拖拽状态
   const [uploading, setUploading] = useState(false)
@@ -271,6 +281,7 @@ export function KbPage() {
   const [showCreate, setShowCreate] = useState(false)
   const [newName, setNewName] = useState('')
   const [newDesc, setNewDesc] = useState('')
+  const [newEmbeddingModel, setNewEmbeddingModel] = useState('')
   const [creating, setCreating] = useState(false)
 
   const [showEmbeddingConfig, setShowEmbeddingConfig] = useState(false)
@@ -365,9 +376,12 @@ export function KbPage() {
   useEffect(() => {
     if (selectedKb) {
       setDocFilter('all')
+      setSearchQueryText('')
       setSearchResults([])
+      setBm25Results([])
       setHasSearched(false)
       setLastImportedName(null)
+      setLastReindexCount(null)
       loadDocuments(selectedKb.id)
     } else {
       setDocuments([])
@@ -428,6 +442,7 @@ export function KbPage() {
   const handleClickCreate = () => {
     const active = embeddingConfigs.find(c => c.isActive) || embeddingConfigs[0]
     if (active?.id) setSelectedEmbedId(active.id)
+    setNewEmbeddingModel(active?.modelName || 'text-embedding-3-small')
     setShowCreate(true)
   }
 
@@ -498,12 +513,17 @@ export function KbPage() {
     }
     setCreating(true)
     try {
+      const selectedConfig = embeddingConfigs.find(c => c.id === selectedEmbedId)
+      const resolvedModel =
+        newEmbeddingModel.trim() || selectedConfig?.modelName?.trim() || undefined
       const created = await kbApi.createKb({
         name: newName.trim(),
         description: newDesc.trim() || undefined,
+        ...(resolvedModel ? { embeddingModel: resolvedModel } : {}),
       })
       setNewName('')
       setNewDesc('')
+      setNewEmbeddingModel('')
       setShowCreate(false)
       notify(`已创建知识库「${created.name}」`, 'success')
       hasAutoSelectedRef.current = true
@@ -519,9 +539,12 @@ export function KbPage() {
   const uploadFiles = useCallback(
     async (fileList: File[]) => {
       if (!selectedKb || fileList.length === 0) return
-      const files = fileList.slice(0, 3)
-      if (fileList.length > 3) {
-        notify('每次最多上传 3 个文档，已自动选取前 3 个', 'warning')
+      const files = fileList.slice(0, KB_BATCH_UPLOAD_LIMIT)
+      if (fileList.length > KB_BATCH_UPLOAD_LIMIT) {
+        notify(
+          `每次最多上传 ${KB_BATCH_UPLOAD_LIMIT} 个文档，已自动选取前 ${KB_BATCH_UPLOAD_LIMIT} 个`,
+          'warning'
+        )
       }
       setUploading(true)
       try {
@@ -559,10 +582,12 @@ export function KbPage() {
     }
   }
 
-  const handleSearch = useCallback(
-    async (query: string) => {
+  const runSearch = useCallback(
+    async (query: string, mode: 'bm25' | 'docs') => {
+      setSearchQueryText(query)
       if (!selectedKb || !query.trim()) {
         setSearchResults([])
+        setBm25Results([])
         setHasSearched(false)
         setSearching(false)
         return
@@ -570,8 +595,15 @@ export function KbPage() {
       setHasSearched(true)
       setSearching(true)
       try {
-        const results = await kbApi.searchKb(selectedKb.id, query)
-        setSearchResults(results)
+        if (mode === 'bm25') {
+          const chunks = await kbApi.searchKbBm25(selectedKb.id, query.trim(), 10)
+          setBm25Results(chunks || [])
+          setSearchResults([])
+        } else {
+          const results = await kbApi.searchKb(selectedKb.id, query.trim())
+          setSearchResults(results || [])
+          setBm25Results([])
+        }
       } catch (err) {
         console.error(err)
         notify('检索失败，请稍后重试', 'error')
@@ -581,6 +613,28 @@ export function KbPage() {
     },
     [selectedKb, notify]
   )
+
+  const handleSearch = useCallback(
+    (query: string) => {
+      void runSearch(query, searchMode)
+    },
+    [runSearch, searchMode]
+  )
+
+  const handleReindexBm25 = async () => {
+    if (!selectedKb || reindexing) return
+    setReindexing(true)
+    try {
+      const res = await kbApi.reindexBm25(selectedKb.id)
+      const count = res?.reindexed ?? 0
+      setLastReindexCount(count)
+      notify(`已完成 BM25 索引重建，共处理 ${count} 个分块`, 'success')
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重建 BM25 索引失败', 'error')
+    } finally {
+      setReindexing(false)
+    }
+  }
 
   // 删除单个知识库
   const confirmDeleteKb = async () => {
@@ -904,7 +958,16 @@ export function KbPage() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={reindexing}
+                      icon={<FiRotateCw className="w-3.5 h-3.5" />}
+                      onClick={() => void handleReindexBm25()}
+                    >
+                      {reindexing ? '重建中…' : '重建 BM25 索引'}
+                    </Button>
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -962,7 +1025,7 @@ export function KbPage() {
                         : '点击选择或拖拽文件到此处上传'}
                   </p>
                   <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                    支持 TXT / MD / PDF / DOCX，单文件 ≤ 10MB，每次最多 3 个，每库 ≤ 200 个文档
+                    支持 TXT / MD / PDF / DOCX，单文件 ≤ 10MB，每次最多 {KB_BATCH_UPLOAD_LIMIT} 个，每库 ≤ 200 个文档
                   </p>
                 </div>
 
@@ -988,6 +1051,25 @@ export function KbPage() {
                       </div>
                     </div>
                   )}
+
+                {/* BM25 索引重建结果提示条 */}
+                {lastReindexCount !== null && (
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[var(--accent-slate-soft)] border border-[var(--accent-slate-border)] text-xs">
+                    <span className="text-[var(--text-primary)]">
+                      BM25 全文索引已重建完成，共更新{' '}
+                      <strong className="font-semibold tabular-nums">{lastReindexCount}</strong>{' '}
+                      个文本分块。
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLastReindexCount(null)}
+                      aria-label="关闭重建提示"
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <FiX className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {/* 成功导入 Wiki 后的快捷跳转条 */}
                 {lastImportedName && (
@@ -1017,27 +1099,102 @@ export function KbPage() {
                 )}
               </Card>
 
-              {/* 检索测试 */}
+              {/* 混合检索入口（BM25 切片关键词 / 文档级检索） */}
               <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--text-secondary)]">
+                    检索测试入口
+                  </span>
+                  <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
+                    {(
+                      [
+                        { key: 'bm25' as const, label: 'BM25 切片检索' },
+                        { key: 'docs' as const, label: '文档搜索' },
+                      ] as const
+                    ).map(tab => (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => {
+                          setSearchMode(tab.key)
+                          if (searchQueryText.trim()) {
+                            void runSearch(searchQueryText, tab.key)
+                          }
+                        }}
+                        className={[
+                          'px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer',
+                          searchMode === tab.key
+                            ? 'bg-[var(--surface-card)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-card)]'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                        ].join(' ')}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <SearchBar
                   key={selectedKb.id}
                   onSearch={handleSearch}
-                  placeholder={`在「${selectedKb.name}」中检索测试…`}
+                  placeholder={
+                    searchMode === 'bm25'
+                      ? `在「${selectedKb.name}」中执行 BM25 分词切片检索…`
+                      : `在「${selectedKb.name}」中按文档搜索…`
+                  }
                 />
 
                 {hasSearched && (
                   <Card padding="sm" elevated className="space-y-2.5">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-medium text-[var(--text-secondary)]">
-                        {searching ? '正在检索…' : `检索结果`}
+                        {searching
+                          ? '正在检索…'
+                          : searchMode === 'bm25'
+                            ? 'BM25 切片命中结果'
+                            : '文档检索结果'}
                       </span>
                       {!searching && (
                         <Badge variant="neutral" size="sm">
-                          {searchResults.length} 条
+                          {searchMode === 'bm25' ? bm25Results.length : searchResults.length} 条
                         </Badge>
                       )}
                     </div>
-                    {searchResults.length > 0 ? (
+                    {searchMode === 'bm25' ? (
+                      bm25Results.length > 0 ? (
+                        <div className="space-y-2">
+                          {bm25Results.map(chunk => (
+                            <div
+                              key={chunk.id}
+                              className="p-3 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)]"
+                            >
+                              <div className="flex items-center justify-between gap-2 mb-1.5">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="text-xs font-medium text-[var(--text-primary)] truncate">
+                                    {chunk.filename}
+                                  </span>
+                                  <Badge variant="neutral" size="sm">
+                                    片段 #{chunk.chunkIndex + 1}
+                                  </Badge>
+                                </div>
+                                <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                                  得分 {Number.isFinite(chunk.score) ? chunk.score.toFixed(3) : '—'}
+                                </span>
+                              </div>
+                              <p className="text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap line-clamp-5">
+                                {chunk.content?.slice(0, 500) || '（无正文预览）'}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        !searching && (
+                          <p className="text-xs text-[var(--text-muted)] py-2">
+                            未找到匹配切片，可尝试点击「重建 BM25 索引」刷新分词索引
+                          </p>
+                        )
+                      )
+                    ) : searchResults.length > 0 ? (
                       <div className="space-y-2">
                         {searchResults.map(doc => (
                           <div
@@ -1253,7 +1410,13 @@ export function KbPage() {
               <div className="space-y-2">
                 <CustomSelect
                   value={selectedEmbedId}
-                  onChange={setSelectedEmbedId}
+                  onChange={val => {
+                    setSelectedEmbedId(val)
+                    const picked = embeddingConfigs.find(c => c.id === val)
+                    if (picked?.modelName) {
+                      setNewEmbeddingModel(picked.modelName)
+                    }
+                  }}
                   options={embeddingConfigs.map(c => ({
                     value: c.id || '',
                     label: `${c.name || 'Embedding AI'} · ${c.modelName || '未指定模型'}${
@@ -1302,6 +1465,19 @@ export function KbPage() {
               </p>
             </div>
           )}
+
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+              Embedding 模型名
+            </label>
+            <input
+              type="text"
+              value={newEmbeddingModel}
+              onChange={e => setNewEmbeddingModel(e.target.value)}
+              placeholder="默认透传当前活跃配置模型名"
+              className={`${INPUT_CLS} font-mono`}
+            />
+          </div>
 
           <div>
             <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">

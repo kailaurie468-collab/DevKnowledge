@@ -2,6 +2,7 @@ import { api } from './client'
 
 export interface AdminOverview {
   totalUsers: number
+  /** 向后兼容字段：等于 llmTokens（纯 llm_usage 统计，不含 embeddingTokens） */
   totalTokens: number
   totalRequests: number
   successfulRequests: number
@@ -10,6 +11,15 @@ export interface AdminOverview {
   p95LatencyMs: number
   errorCount: number
   feedbackCount: number
+  /** 独立 LLM Token 账单细分字段 */
+  llmTokens?: number
+  llmPromptTokens?: number
+  llmCompletionTokens?: number
+  llmCachedTokens?: number
+  llmActualTokens?: number
+  llmEstimatedTokens?: number
+  /** 独立 Embedding Token 统计（绝不混入 LLM Token） */
+  embeddingTokens?: number
 }
 
 export interface AdminError {

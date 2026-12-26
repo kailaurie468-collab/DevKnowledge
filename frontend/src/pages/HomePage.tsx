@@ -181,11 +181,23 @@ export function HomePage() {
         </div>
       )}
 
-      {/* 静谧欢迎抬头 */}
+      {/* 静谧欢迎抬头 + 返回独立技术展示页的小巧入口 */}
       <section className="text-center space-y-3 pt-2">
-        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
-          <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)]" aria-hidden="true" />
-          <span>DevKnowledge 个人 AI 知识工作台</span>
+        <div className="inline-flex flex-wrap items-center justify-center gap-2 px-3 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+          <span className="inline-flex items-center gap-2">
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)]" aria-hidden="true" />
+            <span>DevKnowledge 个人 AI 知识工作台</span>
+          </span>
+          <span className="text-[var(--border-strong)]" aria-hidden="true">
+            ·
+          </span>
+          <Link
+            to="/"
+            className="inline-flex items-center gap-0.5 font-medium text-[var(--accent-primary)] hover:underline"
+          >
+            <span>查看技术架构展示</span>
+            <FiArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+          </Link>
         </div>
 
         <h1 className="font-editorial text-[30px] sm:text-[34px] font-medium tracking-[-0.025em] leading-[1.2] text-[var(--text-primary)]">
@@ -251,7 +263,7 @@ export function HomePage() {
                 type="submit"
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--text-inverse)] text-xs font-medium transition-colors duration-150 cursor-pointer"
               >
-                <span>{mode === 'demo' ? '进入工作台' : '立即检索'}</span>
+                <span>{mode === 'demo' ? '开始生成' : '立即检索'}</span>
                 <FiArrowUpRight className="w-3.5 h-3.5" />
               </button>
             </div>

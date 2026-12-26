@@ -142,6 +142,31 @@ function formatDateShort(raw?: string): string {
   })
 }
 
+/** 将后端或网络返回的生硬英文错误映射为友好中文提示 */
+function toFriendlyWikiError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message.trim() : ''
+  if (!raw) return fallback
+  if (/internal server error|http\s*500/i.test(raw)) {
+    return '服务暂时异常，请稍后重试'
+  }
+  if (/bad gateway|service unavailable|gateway timeout|http\s*50[234]/i.test(raw)) {
+    return '后端服务暂不可用，请稍后再试'
+  }
+  if (/unauthorized|http\s*401/i.test(raw)) {
+    return '登录已过期，请重新登录'
+  }
+  if (/forbidden|http\s*403/i.test(raw)) {
+    return '无权访问该 Wiki 资源'
+  }
+  if (/not found|http\s*404/i.test(raw)) {
+    return '未找到请求的 Wiki 页面或文档'
+  }
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+    return '网络连接异常，请检查网络或确认服务已启动'
+  }
+  return raw
+}
+
 function GraphLoadingSkeleton() {
   return (
     <div className="flex-1 h-full flex flex-col items-center justify-center p-8 bg-[var(--surface-canvas)] text-center space-y-4">
@@ -197,8 +222,7 @@ export function WikiPage() {
       const data = await wikiApi.getPages()
       setPages(data || [])
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '加载页面列表失败'
-      setError(msg)
+      setError(toFriendlyWikiError(err, '加载页面列表失败，请稍后重试'))
     } finally {
       setLoading(false)
     }
@@ -261,7 +285,7 @@ export function WikiPage() {
         setPageContent(content || '（页面内容为空）')
       } catch (err) {
         if (lastLoadedPathRef.current !== path) return
-        const msg = err instanceof Error ? err.message : '加载失败'
+        const msg = toFriendlyWikiError(err, '加载失败，请稍后重试')
         setPageContent('')
         notify(`加载页面失败：${msg}`, 'error')
       } finally {
@@ -332,7 +356,7 @@ export function WikiPage() {
         openPage(selectedPage, { pushHistory: false, syncUrl: false, switchToContent: false })
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : '分析失败', 'error')
+      notify(toFriendlyWikiError(err, '深度分析失败，请稍后重试'), 'error')
     } finally {
       setAnalyzing(false)
     }
@@ -360,7 +384,7 @@ export function WikiPage() {
       setDeleteConfirm(null)
       notify('已删除相关 Wiki 文档', 'success')
     } catch (err) {
-      notify(err instanceof Error ? err.message : '删除失败', 'error')
+      notify(toFriendlyWikiError(err, '删除失败，请稍后重试'), 'error')
     } finally {
       setDeleting(false)
     }
@@ -375,7 +399,7 @@ export function WikiPage() {
       setLintResult(result)
       notify('健康检查已完成', 'success')
     } catch (err) {
-      notify(err instanceof Error ? err.message : '健康检查失败', 'error')
+      notify(toFriendlyWikiError(err, '健康检查失败，请稍后重试'), 'error')
     } finally {
       setLinting(false)
     }

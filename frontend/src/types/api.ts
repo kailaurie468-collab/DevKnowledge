@@ -75,7 +75,7 @@ export interface GenerateDemoRequest {
   maxIterations?: number
   kbId?: string
   topK?: number
-  retrievalSource?: 'none' | 'rag' | 'wiki'
+  retrievalSource?: 'none' | 'rag' | 'wiki' | 'auto'
   skillId?: string
 }
 
@@ -209,6 +209,16 @@ export interface KbChunk {
   similarity: number
 }
 
+/** BM25 切片检索结果（对齐后端 KbChunkSearchResult） */
+export interface KbChunkSearchResult {
+  id: string
+  docId: string
+  filename: string
+  chunkIndex: number
+  content: string
+  score: number
+}
+
 // AI Config
 export interface AiConfig {
   id?: string
@@ -244,6 +254,7 @@ export interface TokenUsage {
 
 // SSE — 支持 ReAct 推理过程与溯源可视化
 export type SSEEventType =
+  | 'route'        // 智能分流路由结果
   | 'thought'      // AI 推理过程
   | 'tool_call'    // 工具调用请求
   | 'tool_result'  // 工具返回结果

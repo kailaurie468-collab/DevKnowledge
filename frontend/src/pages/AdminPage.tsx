@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Navigate, NavLink, Route, Routes } from 'react-router-dom'
+import { AdminEvalInboxTab } from '@/components/admin/AdminEvalInboxTab'
 import { AdminFeedbackSection } from '@/components/admin/AdminFeedbackSection'
 import { AdminOverviewSection } from '@/components/admin/AdminOverviewSection'
 import { AdminTracesSection } from '@/components/admin/AdminTracesSection'
@@ -12,12 +13,13 @@ const ADMIN_TABS = [
   { to: '/admin/users', label: '用户', end: false },
   { to: '/admin/traces', label: '请求与错误', end: false },
   { to: '/admin/feedback', label: '反馈', end: false },
+  { to: '/admin/eval-inbox', label: '评测收件箱', end: false },
 ]
 
 /**
  * 开发者后台壳：温暖纸感下划线 tab 导航 + 子路由。
- * 前端先按登录态与 user.isAdmin 拦截（未登录跳登录页，非管理员直接跳首页不渲染后台界面）；
- * 后端邮箱白名单仍作为最终强鉴权，收到 403 同样由壳层单次提示并弹回首页。
+ * 前端先按登录态与 user.isAdmin 拦截（未登录跳登录页，非管理员直接跳工作台不渲染后台界面）；
+ * 后端邮箱白名单仍作为最终强鉴权，收到 403 同样由壳层单次提示并弹回工作台。
  */
 export function AdminPage() {
   const { isAuthenticated, user, isLoading, loadProfile } = useAuthStore()
@@ -53,7 +55,7 @@ export function AdminPage() {
   }
 
   if (isForbidden) {
-    return <Navigate to="/" replace />
+    return <Navigate to="/workspace" replace />
   }
 
   // 用户信息仍在拉取中，先不渲染后台壳与子组件，避免普通用户看到后台界面或触发无效 403 请求
@@ -106,6 +108,7 @@ export function AdminPage() {
           <Route path="users" element={<AdminUsersSection />} />
           <Route path="traces" element={<AdminTracesSection />} />
           <Route path="feedback" element={<AdminFeedbackSection />} />
+          <Route path="eval-inbox" element={<AdminEvalInboxTab />} />
           <Route path="*" element={<Navigate to="/admin" replace />} />
         </Routes>
       </div>

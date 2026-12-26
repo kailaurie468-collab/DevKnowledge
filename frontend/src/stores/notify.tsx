@@ -56,9 +56,9 @@ export function NotifyProvider({ children }: { children: ReactNode }) {
   return (
     <NotifyContext.Provider value={{ notify }}>
       {children}
-      {/* 温暖纸感轻通知栈 */}
+      {/* 温暖纸感轻通知栈：置于顶栏（56px）下方，避免遮挡右上角主题切换等操作按钮 */}
       <div
-        className="fixed top-4 right-4 z-[240] space-y-2 max-w-sm w-[calc(100vw-2rem)] sm:w-auto"
+        className="fixed top-[68px] right-4 z-[240] space-y-2 max-w-sm w-[calc(100vw-2rem)] sm:w-auto"
         style={{ pointerEvents: 'none' }}
       >
         {notices.map((n) => (

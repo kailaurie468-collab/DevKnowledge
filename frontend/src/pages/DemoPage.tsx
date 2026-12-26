@@ -22,10 +22,17 @@ import {
   FiSearch,
   FiSend,
   FiSquare,
+  FiThumbsDown,
+  FiThumbsUp,
   FiTrash2,
   FiX,
 } from 'react-icons/fi'
 import { demosApi } from '@/api/demos'
+import {
+  buildEvalFeedbackPayload,
+  evalFeedbackApi,
+  type EvalFeedbackReasonTag,
+} from '@/api/evalFeedback'
 import { kbApi } from '@/api/kb'
 import { settingsApi } from '@/api/settings'
 import { embeddingApi } from '@/api/embedding'
@@ -45,7 +52,7 @@ import {
 } from '@/components/ui'
 import type { Demo, DemoSourceItem, Framework, KnowledgeBase, Skill } from '@/types/api'
 
-type RetrievalSource = 'none' | 'rag' | 'wiki'
+type RetrievalSource = 'none' | 'rag' | 'wiki' | 'auto'
 type RightTab = 'result' | 'sources'
 type MobilePane = 'composer' | 'reader'
 
@@ -57,11 +64,145 @@ interface DemoLocationState {
 
 interface ReasoningStepItem {
   id: string
-  type: 'thought' | 'tool_call' | 'tool_result'
+  type: 'thought' | 'tool_call' | 'tool_result' | 'info'
   title: string
   summary: string
   detail: string
   toolResult?: string
+  durationMs?: number
+}
+
+const FEEDBACK_REASON_OPTIONS: Array<{ value: EvalFeedbackReasonTag; label: string }> = [
+  { value: 'missed_doc', label: '未命中文档' },
+  { value: 'hallucination', label: '回答幻觉' },
+  { value: 'code_error', label: '代码报错' },
+  { value: 'other', label: '其他' },
+]
+
+const ROUTE_TIER_LABELS: Record<string, string> = {
+  l0_rule: '快速规则层',
+  l0: '快速规则层',
+  rule: '快速规则层',
+  rules: '快速规则层',
+  l1_semantic: '语义判断层',
+  l1: '语义判断层',
+  l2: '语义判断层',
+  semantic: '语义判断层',
+  vector: '语义判断层',
+  l3_llm: '模型判别层',
+  l3: '模型判别层',
+  llm: '模型判别层',
+  fallback: '兜底规则层',
+}
+
+const ROUTE_TARGET_LABELS: Record<string, string> = {
+  kb_rag: '知识库混合检索',
+  wiki_graph: 'Wiki 知识图谱导航',
+  exact_search: '精准符号与文档检索',
+  agent_demo_tool: 'Agent 工具与 Demo 代码生成',
+  direct_llm: '直接轻量回答',
+  clarify_or_refuse: '主动澄清或安全拒答',
+  // 兼容旧简写别名
+  none: '直接轻量回答',
+  direct: '直接轻量回答',
+  rag: '知识库混合检索',
+  kb: '知识库混合检索',
+  wiki: 'Wiki 知识图谱导航',
+  exact: '精准符号与文档检索',
+  search: '精准符号与文档检索',
+  demo: 'Agent 工具与 Demo 代码生成',
+  hybrid: '知识库与图谱混合检索',
+  both: '知识库与图谱混合检索',
+  auto: '混合检索',
+}
+
+/** 将后端 SSE route 事件解析为友好中文摘要与明细（优先展示 targetLabel，兼容全量标准枚举） */
+function parseRouteStep(raw: string, id: string): ReasoningStepItem {
+  let tierLabel = ''
+  let targetLabel = ''
+  let durationMs: number | undefined
+  let isGrayZone = false
+  const detailLines: string[] = []
+
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      const rec = parsed as Record<string, unknown>
+      const rawTier = String(rec.tier ?? rec.layer ?? rec.level ?? rec.stage ?? '')
+        .trim()
+        .toLowerCase()
+      const rawTarget = String(
+        rec.target ?? rec.route ?? rec.destination ?? rec.retrievalSource ?? rec.source ?? ''
+      )
+        .trim()
+        .toLowerCase()
+      const rawTargetLabel = typeof rec.targetLabel === 'string' ? rec.targetLabel.trim() : ''
+      const rawLatency = rec.latencyMs ?? rec.durationMs ?? rec.elapsedMs ?? rec.costMs
+      if (typeof rawLatency === 'number' && Number.isFinite(rawLatency) && rawLatency >= 0) {
+        durationMs = rawLatency
+      }
+
+      isGrayZone = Boolean(rec.grayZone)
+      if (rawTier) tierLabel = ROUTE_TIER_LABELS[rawTier] || '自动判断层'
+      // 优先使用后端下发的中文 targetLabel，其次按标准枚举映射
+      if (rawTargetLabel) {
+        targetLabel = rawTargetLabel
+      } else if (rawTarget) {
+        targetLabel = ROUTE_TARGET_LABELS[rawTarget] || '混合检索'
+      }
+
+      if (tierLabel) {
+        detailLines.push(`命中层级：${tierLabel}${isGrayZone ? '（灰区复核）' : ''}`)
+      }
+      if (targetLabel) detailLines.push(`分流目标：${targetLabel}`)
+      if (durationMs !== undefined) detailLines.push(`判断耗时：${Math.round(durationMs)} 毫秒`)
+      if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) {
+        const pct =
+          rec.confidence <= 1 ? Math.round(rec.confidence * 100) : Math.round(rec.confidence)
+        detailLines.push(`判断把握：${pct}%`)
+      }
+      if (typeof rec.rewrittenQuery === 'string' && rec.rewrittenQuery.trim()) {
+        detailLines.push(`改写查询：${rec.rewrittenQuery.trim()}`)
+      }
+      if (typeof rec.reason === 'string' && rec.reason.trim()) {
+        detailLines.push(`判断说明：${rec.reason.trim()}`)
+      }
+      if (Array.isArray(rec.clarifyOptions) && rec.clarifyOptions.length > 0) {
+        const optionsText = rec.clarifyOptions
+          .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+          .join(' / ')
+        if (optionsText) detailLines.push(`建议澄清：${optionsText}`)
+      }
+    }
+  } catch {
+    const trimmed = raw.trim()
+    const lower = trimmed.toLowerCase()
+    for (const [k, label] of Object.entries(ROUTE_TARGET_LABELS)) {
+      if (lower.includes(k)) {
+        targetLabel = label
+        break
+      }
+    }
+    if (trimmed) detailLines.push(`分流说明：${trimmed}`)
+  }
+
+  const summaryParts = [
+    tierLabel ? `层级：${tierLabel}${isGrayZone ? '（灰区）' : ''}` : '',
+    targetLabel ? `目标：${targetLabel}` : '',
+    durationMs !== undefined ? `耗时 ${Math.round(durationMs)}ms` : '',
+  ].filter(Boolean)
+
+  return {
+    id,
+    type: 'info',
+    title: '智能分流路由',
+    summary: summaryParts.length > 0 ? summaryParts.join(' · ') : '已自动选择检索策略',
+    detail:
+      detailLines.length > 0
+        ? detailLines.join('\n')
+        : '系统已完成问题意图判断并分流检索策略。',
+    durationMs,
+  }
 }
 
 const LANGUAGE_OPTIONS = [
@@ -249,6 +390,16 @@ export function DemoPage() {
   const [copiedOutput, setCopiedOutput] = useState(false)
   const [sourcesStripOpen, setSourcesStripOpen] = useState(false)
 
+  // 最近一次流式生成完成后关联的真实 demoId（供反馈条提交）
+  const [latestGeneratedDemoId, setLatestGeneratedDemoId] = useState<string | null>(null)
+  const [feedbackSubmitted, setFeedbackSubmitted] = useState<'up' | 'down' | null>(null)
+  const [feedbackPopoverOpen, setFeedbackPopoverOpen] = useState(false)
+  const [feedbackDrawerAnchor, setFeedbackDrawerAnchor] = useState<'header' | 'footer'>('header')
+  const [feedbackReason, setFeedbackReason] = useState<EvalFeedbackReasonTag | ''>('')
+  const [feedbackConsent, setFeedbackConsent] = useState(false)
+  const [feedbackComment, setFeedbackComment] = useState('')
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false)
+
   // 删除确认弹窗状态
   const [deleteTarget, setDeleteTarget] = useState<Demo | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -344,7 +495,12 @@ export function DemoPage() {
 
     if (qpPrompt) setPrompt(qpPrompt)
     if (qpSkillId) setSelectedSkillId(qpSkillId)
-    if (qpSource === 'none' || qpSource === 'rag' || qpSource === 'wiki') {
+    if (
+      qpSource === 'none' ||
+      qpSource === 'rag' ||
+      qpSource === 'wiki' ||
+      qpSource === 'auto'
+    ) {
       setRetrievalSource(qpSource)
     }
     if (qpLang && LANGUAGE_OPTIONS.some((o) => o.value === qpLang)) {
@@ -381,11 +537,13 @@ export function DemoPage() {
     }
   }, [isAuthenticated, selectedSkillId, skills])
 
-  // 将 SSE 推理事件整理为 CollapsibleStep 胶囊列表（自动配对 tool_call 与 tool_result）
+  // 将 SSE 路由与推理事件整理为 CollapsibleStep 胶囊列表（自动配对 tool_call 与 tool_result）
   const reasoningSteps = useMemo<ReasoningStepItem[]>(() => {
     const steps: ReasoningStepItem[] = []
     events.forEach((evt, idx) => {
-      if (evt.event === 'thought' && evt.data.trim()) {
+      if (evt.event === 'route' && evt.data.trim()) {
+        steps.push(parseRouteStep(evt.data, `route-${idx}`))
+      } else if (evt.event === 'thought' && evt.data.trim()) {
         steps.push({
           id: `thought-${idx}`,
           type: 'thought',
@@ -462,20 +620,32 @@ export function DemoPage() {
 
     reset()
     setSelectedDemo(null)
+    setLatestGeneratedDemoId(null)
+    setFeedbackSubmitted(null)
+    setFeedbackPopoverOpen(false)
+    setFeedbackReason('')
+    setFeedbackConsent(false)
+    setFeedbackComment('')
     setOpenSteps({})
     setSourcesStripOpen(false)
     setRightTab('result')
     setMobilePane('reader')
 
+    const submittedPrompt = prompt.trim()
+    const requestKbId =
+      retrievalSource === 'rag' || retrievalSource === 'auto'
+        ? selectedKbId || undefined
+        : undefined
+
     try {
       await stream(
         (signal) =>
           demosApi.generate({
-            prompt: prompt.trim(),
+            prompt: submittedPrompt,
             language: language || 'typescript',
             frameworkId: frameworkId || undefined,
-            kbId: retrievalSource === 'rag' ? selectedKbId || undefined : undefined,
-            topK: retrievalSource === 'rag' && selectedKbId ? topK : undefined,
+            kbId: requestKbId,
+            topK: requestKbId ? topK : undefined,
             retrievalSource,
             skillId: selectedSkillId || undefined,
           })(signal),
@@ -485,11 +655,31 @@ export function DemoPage() {
               notify(chunk.data.replace(/^\[ERROR\]/, '').trim() || '生成出错', 'error')
             } else if (chunk.event === 'warning') {
               notify(chunk.data, 'warning')
+            } else if (chunk.event === 'metadata' || chunk.event === 'done') {
+              try {
+                const parsed = JSON.parse(chunk.data) as { demoId?: string }
+                if (typeof parsed?.demoId === 'string' && parsed.demoId.trim()) {
+                  setLatestGeneratedDemoId(parsed.demoId.trim())
+                }
+              } catch {
+                // 非 JSON 控制帧（如 [DONE]），忽略即可
+              }
             }
           },
           onDone: () => {
             if (isAuthenticated) {
               fetchDemos(1, demoKeyword)
+              demosApi
+                .getDemos({ page: 1, size: 3 })
+                .then((res) => {
+                  const matched =
+                    (res.records || []).find((d) => (d.prompt || '').trim() === submittedPrompt) ||
+                    res.records?.[0]
+                  if (matched?.id) {
+                    setLatestGeneratedDemoId((prev) => prev || matched.id)
+                  }
+                })
+                .catch(() => {})
             }
           },
         }
@@ -567,11 +757,177 @@ export function DemoPage() {
     return [...base, ...list]
   }, [fallbackSkillName, mountedSkill, selectedSkillId, skills])
 
+  const activeDemoId = selectedDemo?.id || (!isStreaming ? latestGeneratedDemoId : null)
+
+  // 切换查看的历史/当前 Demo 时重置反馈栏状态
+  useEffect(() => {
+    setFeedbackSubmitted(null)
+    setFeedbackPopoverOpen(false)
+    setFeedbackReason('')
+    setFeedbackConsent(false)
+    setFeedbackComment('')
+  }, [activeDemoId])
+
+  const handleSubmitThumbsUp = async () => {
+    if (!activeDemoId || feedbackSubmitting || feedbackSubmitted) return
+    setFeedbackSubmitting(true)
+    try {
+      const payload = buildEvalFeedbackPayload({
+        demoId: activeDemoId,
+        rating: 'thumbs_up',
+        consentForEval: false,
+        kbId:
+          !selectedDemo && (retrievalSource === 'rag' || retrievalSource === 'auto')
+            ? selectedKbId || undefined
+            : undefined,
+      })
+      await evalFeedbackApi.submitFeedback(payload)
+      setFeedbackSubmitted('up')
+      setFeedbackPopoverOpen(false)
+      notify('感谢你的认可，反馈已记录', 'success')
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '提交反馈失败，请稍后重试', 'error')
+    } finally {
+      setFeedbackSubmitting(false)
+    }
+  }
+
+  const handleSubmitThumbsDown = async () => {
+    if (!activeDemoId || feedbackSubmitting || feedbackSubmitted) return
+    setFeedbackSubmitting(true)
+    try {
+      const payload = buildEvalFeedbackPayload({
+        demoId: activeDemoId,
+        rating: 'thumbs_down',
+        reasonTag: feedbackReason,
+        consentForEval: feedbackConsent,
+        comment: feedbackComment,
+        kbId:
+          !selectedDemo && (retrievalSource === 'rag' || retrievalSource === 'auto')
+            ? selectedKbId || undefined
+            : undefined,
+      })
+      await evalFeedbackApi.submitFeedback(payload)
+      setFeedbackSubmitted('down')
+      setFeedbackPopoverOpen(false)
+      notify(
+        feedbackConsent
+          ? '反馈已提交，感谢授权匿名脱敏样本用于改进评测集'
+          : '反馈已提交，我们会持续改进回答质量',
+        'success'
+      )
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '提交反馈失败，请稍后重试', 'error')
+    } finally {
+      setFeedbackSubmitting(false)
+    }
+  }
+
   const activeSources = selectedDemo ? [] : sources
+  const streamWarnings = useMemo(() => {
+    if (selectedDemo) return []
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const evt of events) {
+      if (evt.event === 'warning') {
+        const text = evt.data.trim()
+        if (text && !seen.has(text)) {
+          seen.add(text)
+          list.push(text)
+        }
+      }
+    }
+    return list
+  }, [events, selectedDemo])
+  const lengthTruncationWarning = useMemo(
+    () =>
+      streamWarnings.find(
+        (w) => w.includes('finish_reason=length') || w.includes('长度上限')
+      ) || null,
+    [streamWarnings]
+  )
+  const canShowFeedback = Boolean(
+    isAuthenticated && !isStreaming && activeDemoId && displayedMarkdown
+  )
   const canGenerate =
     Boolean(prompt.trim()) &&
     !isStreaming &&
     (retrievalSource !== 'rag' || Boolean(selectedKbId))
+
+  const toggleFeedbackPopover = (anchor: 'header' | 'footer') => {
+    if (feedbackPopoverOpen && feedbackDrawerAnchor === anchor) {
+      setFeedbackPopoverOpen(false)
+    } else {
+      setFeedbackDrawerAnchor(anchor)
+      setFeedbackPopoverOpen(true)
+    }
+  }
+
+  const renderFeedbackForm = () => (
+    <div className="p-3.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-elevated)] space-y-3 animate-editorial-in">
+      <div className="space-y-1.5">
+        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+          问题原因（可选）
+        </span>
+        <div className="flex flex-wrap gap-1.5">
+          {FEEDBACK_REASON_OPTIONS.map((opt) => {
+            const active = feedbackReason === opt.value
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() =>
+                  setFeedbackReason((prev) => (prev === opt.value ? '' : opt.value))
+                }
+                className={`px-2.5 py-1 rounded-full text-xs border transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary-border)] font-medium'
+                    : 'bg-[var(--surface-card)] text-[var(--text-secondary)] border-[var(--border-default)] hover:border-[var(--border-strong)]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      <div>
+        <textarea
+          rows={2}
+          maxLength={1000}
+          value={feedbackComment}
+          onChange={(e) => setFeedbackComment(e.target.value)}
+          placeholder="补充说明哪里偏了（可选，系统提交前会自动脱敏）"
+          className="w-full px-3 py-2 rounded-lg text-xs bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] resize-y"
+        />
+      </div>
+
+      <label className="flex items-start gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={feedbackConsent}
+          onChange={(e) => setFeedbackConsent(e.target.checked)}
+          className="mt-0.5 w-3.5 h-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer"
+        />
+        <span>匿名脱敏后用于改进系统评测集</span>
+      </label>
+
+      <div className="flex items-center justify-end gap-2">
+        <Button variant="ghost" size="sm" onClick={() => setFeedbackPopoverOpen(false)}>
+          取消
+        </Button>
+        <Button
+          variant="primary"
+          size="sm"
+          loading={feedbackSubmitting}
+          onClick={() => void handleSubmitThumbsDown()}
+        >
+          提交反馈
+        </Button>
+      </div>
+    </div>
+  )
 
   return (
     <div className="max-w-[1440px] mx-auto space-y-5 animate-editorial-in">
@@ -741,10 +1097,11 @@ export function DemoPage() {
                   <span className="text-xs font-medium text-[var(--text-secondary)]">
                     知识检索增强
                   </span>
-                  <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
+                  <div className="inline-flex flex-wrap items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
                     {(
                       [
                         { value: 'none' as const, label: '无' },
+                        { value: 'auto' as const, label: '智能分流 (Auto)' },
                         { value: 'rag' as const, label: '知识库 RAG' },
                         { value: 'wiki' as const, label: 'Wiki 图谱' },
                       ] as const
@@ -754,7 +1111,9 @@ export function DemoPage() {
                         type="button"
                         onClick={() => {
                           setRetrievalSource(source.value)
-                          if (source.value !== 'rag') setSelectedKbId('')
+                          if (source.value !== 'rag' && source.value !== 'auto') {
+                            setSelectedKbId('')
+                          }
                         }}
                         className={`px-2.5 py-1 rounded-[6px] text-xs font-medium transition-colors duration-150 cursor-pointer ${
                           retrievalSource === source.value
@@ -767,6 +1126,40 @@ export function DemoPage() {
                     ))}
                   </div>
                 </div>
+
+                {/* 智能分流 (Auto) 说明及可选知识库 */}
+                {retrievalSource === 'auto' && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] leading-relaxed">
+                      <FiCpu className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0 mt-0.5" />
+                      <span>
+                        自动根据提问意图判断是否检索知识库或 Wiki 图谱，路由命中层级与耗时将展示在下方轨迹中。
+                      </span>
+                    </div>
+                    {kbs.length > 0 && (
+                      <div>
+                        <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                          默认关联知识库（可选）
+                        </label>
+                        <CustomSelect
+                          value={selectedKbId}
+                          onChange={setSelectedKbId}
+                          placeholder="不指定默认知识库"
+                          options={[
+                            { value: '', label: '不指定默认知识库' },
+                            ...kbs.map((kb) => ({
+                              value: kb.id,
+                              label:
+                                kb.documentCount !== undefined
+                                  ? `${kb.name} (${kb.documentCount} 篇)`
+                                  : kb.name,
+                            })),
+                          ]}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* RAG 知识库与 Top-K 选项 */}
                 {retrievalSource === 'rag' && (
@@ -923,6 +1316,7 @@ export function DemoPage() {
                       type={step.type}
                       title={step.title}
                       summary={step.summary}
+                      durationMs={step.durationMs}
                       status={isRunning ? 'running' : 'done'}
                       open={Boolean(openSteps[step.id])}
                       onOpenChange={(nextOpen) =>
@@ -1087,15 +1481,15 @@ export function DemoPage() {
           )}
         </div>
 
-        {/* ================= 右栏：Claude 风格结果阅读与引用溯源区 ================= */}
+        {/* ================= 右栏：Claude 风格结果阅读与引用溯源区（桌面端视口固定高度独立滚动） ================= */}
         <Card
           padding="none"
-          className={`min-w-0 min-h-[540px] lg:min-h-[calc(100vh-9.5rem)] flex flex-col overflow-hidden ${
+          className={`min-w-0 min-h-[540px] lg:h-[calc(100vh-8.5rem)] lg:max-h-[calc(100vh-8.5rem)] lg:sticky lg:top-0 flex flex-col overflow-hidden ${
             mobilePane === 'composer' ? 'hidden lg:flex' : 'flex'
           }`}
         >
-          {/* 阅读区顶栏：Tab 切换 + 状态与快捷动作 */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-5 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]/80">
+          {/* 阅读区吸顶顶栏：Tab 切换 + 点赞/踩快捷入口 + 状态与快捷动作 */}
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-5 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]/90">
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -1206,6 +1600,46 @@ export function DemoPage() {
                 </Button>
               )}
 
+              {/* 顶栏常驻点赞/踩快捷入口，长代码块场景无需滚到底部即可随时反馈 */}
+              {canShowFeedback && (
+                <div className="inline-flex items-center gap-1 pl-1.5 ml-0.5 border-l border-[var(--border-subtle)]">
+                  {feedbackSubmitted ? (
+                    <Badge variant={feedbackSubmitted === 'up' ? 'sage' : 'amber'} pill>
+                      {feedbackSubmitted === 'up' ? '已赞' : '已反馈'}
+                    </Badge>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={feedbackSubmitting}
+                        onClick={() => void handleSubmitThumbsUp()}
+                        title="回答有帮助（点赞）"
+                        aria-label="点赞这次回答"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--accent-sage)] hover:bg-[var(--accent-sage-soft)] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <FiThumbsUp className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">有帮助</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={feedbackSubmitting}
+                        onClick={() => toggleFeedbackPopover('header')}
+                        title="回答有偏差（点踩并反馈原因）"
+                        aria-label="踩这次回答"
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                          feedbackPopoverOpen && feedbackDrawerAnchor === 'header'
+                            ? 'bg-[var(--accent-danger-soft)] text-[var(--accent-danger)]'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)]'
+                        }`}
+                      >
+                        <FiThumbsDown className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">答偏了</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+
               {(selectedDemo || (!isStreaming && output)) && (
                 <Button
                   variant="ghost"
@@ -1226,8 +1660,18 @@ export function DemoPage() {
             </div>
           </div>
 
-          {/* 阅读区正文 */}
-          <div className="flex-1 px-6 sm:px-9 py-7 overflow-y-auto">
+          {/* 顶栏触发的点踩反馈抽屉（就地展开，无需滚动） */}
+          {canShowFeedback &&
+            !feedbackSubmitted &&
+            feedbackPopoverOpen &&
+            feedbackDrawerAnchor === 'header' && (
+              <div className="shrink-0 px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--surface-card)]">
+                {renderFeedbackForm()}
+              </div>
+            )}
+
+          {/* 阅读区正文（min-h-0 保证独立滚动区完整滚到底，底部保留充足留白） */}
+          <div className="flex-1 min-h-0 px-6 sm:px-9 pt-6 pb-12 overflow-y-auto">
             {rightTab === 'result' ? (
               <div className="max-w-[760px] mx-auto space-y-5">
                 {/* 历史记录元信息条 */}
@@ -1331,9 +1775,84 @@ export function DemoPage() {
                   </div>
                 )}
 
+                {/* 本次流式生成的告警提示（含模型长度截断 finish_reason=length 告警） */}
+                {!selectedDemo && streamWarnings.length > 0 && (
+                  <div className="space-y-2">
+                    {streamWarnings.map((warn, idx) => (
+                      <div
+                        key={`warn-${idx}`}
+                        className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-xs text-[var(--accent-amber)] leading-relaxed"
+                      >
+                        <FiAlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{warn}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* 正文渲染（严格走安全 MarkdownView，零手写正则 / 零 XSS） */}
                 {displayedMarkdown ? (
-                  <MarkdownView content={displayedMarkdown} />
+                  <div className="space-y-6">
+                    <MarkdownView content={displayedMarkdown} />
+
+                    {/* 若模型因长度上限被截断，在正文末尾再给一次醒目提醒 */}
+                    {lengthTruncationWarning && !isStreaming && (
+                      <div className="flex items-start gap-2.5 px-4 py-3 rounded-xl border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-xs text-[var(--accent-amber)] leading-relaxed">
+                        <FiAlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <div className="space-y-1">
+                          <div className="font-semibold">末尾内容可能未输出完整</div>
+                          <p className="opacity-90">{lengthTruncationWarning}</p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 回答质量反馈条（仅登录且存在有效 demoId 时展示） */}
+                    {canShowFeedback && (
+                      <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs text-[var(--text-muted)]">
+                            {feedbackSubmitted === 'up'
+                              ? '已收到你的认可，感谢反馈。'
+                              : feedbackSubmitted === 'down'
+                                ? '已记录该条反馈，感谢帮助我们持续改进。'
+                                : '这次回答对你有帮助吗？'}
+                          </span>
+
+                          {!feedbackSubmitted && (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={feedbackSubmitting}
+                                onClick={() => void handleSubmitThumbsUp()}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border border-[var(--border-default)] bg-[var(--surface-elevated)] text-[var(--text-secondary)] hover:text-[var(--accent-sage)] hover:border-[var(--accent-sage-border)] hover:bg-[var(--accent-sage-soft)] transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                <FiThumbsUp className="w-3.5 h-3.5" />
+                                <span>有帮助</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={feedbackSubmitting}
+                                onClick={() => toggleFeedbackPopover('footer')}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
+                                  feedbackPopoverOpen && feedbackDrawerAnchor === 'footer'
+                                    ? 'border-[var(--accent-danger-border)] bg-[var(--accent-danger-soft)] text-[var(--accent-danger)]'
+                                    : 'border-[var(--border-default)] bg-[var(--surface-elevated)] text-[var(--text-secondary)] hover:text-[var(--accent-danger)] hover:border-[var(--accent-danger-border)] hover:bg-[var(--accent-danger-soft)]'
+                                }`}
+                              >
+                                <FiThumbsDown className="w-3.5 h-3.5" />
+                                <span>答偏了</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {feedbackPopoverOpen &&
+                          feedbackDrawerAnchor === 'footer' &&
+                          !feedbackSubmitted &&
+                          renderFeedbackForm()}
+                      </div>
+                    )}
+                  </div>
                 ) : isStreaming ? (
                   <div className="py-16 flex flex-col items-center justify-center text-center space-y-3">
                     <span className="relative flex h-3 w-3">

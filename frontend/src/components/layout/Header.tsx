@@ -12,7 +12,7 @@ interface BreadcrumbMeta {
 }
 
 function resolveBreadcrumb(pathname: string): BreadcrumbMeta {
-  if (pathname === '/') return { title: '工作台概览' }
+  if (pathname === '/workspace' || pathname === '/workspace/') return { title: '工作台概览' }
   if (pathname.startsWith('/demos')) return { group: '工作台', title: 'Demo 生成' }
   if (pathname.startsWith('/skills')) return { group: '工作台', title: 'Skills 构建' }
   if (pathname.startsWith('/knowledge')) return { group: '知识资产', title: '知识搜索' }

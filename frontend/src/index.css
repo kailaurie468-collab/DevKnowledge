@@ -17,6 +17,16 @@
   --surface-active: #e7e2d7;
   --surface-code: #f4f1ea;
 
+  /* 语法高亮暖纸感色板（亮色：高可读低刺眼） */
+  --code-tok-comment: #8b8579;
+  --code-tok-string: #3b6f47;
+  --code-tok-keyword: #b84a2d;
+  --code-tok-type: #8e5614;
+  --code-tok-number: #9c4a6b;
+  --code-tok-function: #2c5b84;
+  --code-tok-annotation: #7b4e93;
+  --code-tok-property: #34606b;
+
   /* 边框（1px 极细暖灰描边） */
   --border-subtle: #eeebe2;
   --border-default: #e6e3da;
@@ -74,6 +84,16 @@
   --surface-subtle: #302d28;
   --surface-active: #393630;
   --surface-code: #161513;
+
+  /* 语法高亮暖炭纸色板（暗色：温和清晰） */
+  --code-tok-comment: #857f74;
+  --code-tok-string: #90bd8f;
+  --code-tok-keyword: #e68a6a;
+  --code-tok-type: #e0b467;
+  --code-tok-number: #d88fb0;
+  --code-tok-function: #8ab4d8;
+  --code-tok-annotation: #c19be0;
+  --code-tok-property: #8ac2c9;
 
   --border-subtle: #2e2b26;
   --border-default: #35322c;
@@ -445,4 +465,123 @@ samp,
 .prose-editorial input[type="checkbox"] {
   accent-color: var(--accent-primary);
   margin-right: 0.45rem;
+}
+
+/* ==========================================================================
+   首页技术展示区轻量动效（纯 CSS，亮/暗主题通用，支持减少动态偏好）
+   ========================================================================== */
+
+/* 极浅工程蓝图点阵底纹（用于金句卡与架构图舞台） */
+.home-blueprint-grid {
+  background-image: radial-gradient(color-mix(in srgb, var(--border-strong) 55%, transparent) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* 管道流动数据光点（横向） */
+@keyframes home-packet-x {
+  0% {
+    transform: translateX(-120%);
+    opacity: 0;
+  }
+  18% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(340%);
+    opacity: 0;
+  }
+}
+
+/* 激活节点呼吸光环 */
+@keyframes home-node-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-primary) 28%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent-primary) 0%, transparent);
+  }
+}
+
+/* 自动巡检进度条 */
+@keyframes home-autoplay-progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+/* 极简终端光标闪烁 */
+@keyframes home-cursor-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+/* 纸面斜向微光扫过（金句徽章悬停或低频点缀） */
+@keyframes home-sheen {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+  }
+  100% {
+    transform: translateX(260%) skewX(-22deg);
+  }
+}
+
+/* 迷你图谱节点柔缓浮动 */
+@keyframes home-float-gentle {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2.5px);
+  }
+}
+
+.animate-home-packet {
+  animation: home-packet-x 2.2s linear infinite;
+}
+
+.animate-home-packet-delayed {
+  animation: home-packet-x 2.2s linear 1.1s infinite;
+}
+
+.animate-home-pulse {
+  animation: home-node-pulse 2.4s ease-in-out infinite;
+}
+
+.animate-home-progress {
+  transform-origin: left center;
+  animation: home-autoplay-progress 5.5s linear forwards;
+}
+
+.animate-home-cursor {
+  animation: home-cursor-blink 1.15s steps(1, end) infinite;
+}
+
+.animate-home-float {
+  animation: home-float-gentle 3.8s ease-in-out infinite;
+}
+
+.home-sheen-bar {
+  animation: home-sheen 6.5s var(--ease-editorial) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-home-packet,
+  .animate-home-packet-delayed,
+  .animate-home-pulse,
+  .animate-home-progress,
+  .animate-home-cursor,
+  .animate-home-float,
+  .home-sheen-bar {
+    animation: none !important;
+  }
 }

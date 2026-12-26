@@ -1,10 +1,12 @@
 import { useState, useEffect, type ComponentType } from 'react'
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
+  FiArrowUpRight,
   FiChevronDown,
   FiChevronsLeft,
   FiChevronsRight,
   FiCode,
+  FiCompass,
   FiDatabase,
   FiGitBranch,
   FiHome,
@@ -35,7 +37,7 @@ const NAV_GROUPS: NavGroup[] = [
   {
     label: '工作台',
     items: [
-      { to: '/', label: '首页', icon: FiHome, end: true },
+      { to: '/workspace', label: '工作台首页', icon: FiHome, end: true },
       { to: '/demos', label: 'Demo 生成', icon: FiCode },
       { to: '/skills', label: 'Skills 构建', icon: FiLayers },
     ],
@@ -146,6 +148,7 @@ export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
           {!isNarrow && (
             <Link
               to="/"
+              title="返回技术展示页"
               onClick={onCloseMobile}
               className="flex items-center gap-2.5 min-w-0 group"
             >
@@ -343,8 +346,28 @@ export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
           </div>
         </nav>
 
-        {/* 底部主题切换与用户区 */}
+        {/* 底部技术展示页入口、主题切换与用户区 */}
         <div className="shrink-0 border-t border-[var(--border-subtle)] p-2.5 space-y-1.5">
+          <Link
+            to="/"
+            onClick={onCloseMobile}
+            title={isNarrow ? '技术展示页' : '回到独立前沿技术展示页'}
+            className={`group flex items-center rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)] hover:bg-[var(--surface-subtle)] transition-colors duration-150 ${
+              isNarrow ? 'justify-center p-2' : 'justify-between gap-2 px-2.5 py-1.5'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <FiCompass
+                className="w-[16px] h-[16px] shrink-0 text-[var(--text-muted)] group-hover:text-[var(--accent-primary)] transition-colors"
+                strokeWidth={1.75}
+              />
+              {!isNarrow && <span className="truncate">技术展示页</span>}
+            </span>
+            {!isNarrow && (
+              <FiArrowUpRight className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)] group-hover:text-[var(--accent-primary)] transition-colors" />
+            )}
+          </Link>
+
           <div className={isNarrow ? 'flex justify-center' : ''}>
             <ThemeToggle showLabel={!isNarrow} />
           </div>
