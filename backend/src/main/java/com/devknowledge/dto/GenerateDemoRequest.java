@@ -29,19 +29,23 @@ public class GenerateDemoRequest {
     /** RAG / Wiki 预检索数量（默认 5） */
     private Integer topK;
 
-    /** 知识检索来源：none | rag | wiki（缺省时按原有 kbId 是否非空兼容推断） */
+    /** 知识检索来源：none | rag | wiki | auto（缺省时按原有 kbId 是否非空兼容推断） */
     private String retrievalSource;
 
     /** 挂载的 Skill ID（可选，验权后将该 Skill 方法论步骤注入 System Prompt） */
     private UUID skillId;
 
     /**
-     * 解析有效的检索来源模式，保持对未传 retrievalSource 旧请求的向后兼容。
+     * 解析有效的检索来源模式（支持 none / rag / wiki / auto），
+     * 保持对未传 retrievalSource 旧客户端请求的向后兼容（有 kbId 时默认 rag，否则 none）。
      */
     public String resolveRetrievalSource() {
         if (retrievalSource != null && !retrievalSource.isBlank()) {
             String normalized = retrievalSource.trim().toLowerCase(Locale.ROOT);
-            if ("none".equals(normalized) || "rag".equals(normalized) || "wiki".equals(normalized)) {
+            if ("none".equals(normalized)
+                    || "rag".equals(normalized)
+                    || "wiki".equals(normalized)
+                    || "auto".equals(normalized)) {
                 return normalized;
             }
         }

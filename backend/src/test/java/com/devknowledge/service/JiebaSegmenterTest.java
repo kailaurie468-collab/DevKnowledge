@@ -145,13 +145,13 @@ class JiebaSegmenterTest {
         }
 
         @Test
-        @DisplayName("保留编程专有名词中的特殊字符")
+        @DisplayName("编程语言特殊符号对称转写（C++ -> cpp, C# -> csharp）")
         void preserveProgrammingTerms() {
             String result = segmenter.segment("C++ 和 C# 是常用编程语言");
-            // C++ 和 C# 中的 + 和 # 应被保留（Jieba 可能转为小写）
+            // 统一预处理器将 C++ / C# 对称转写为 cpp / csharp，根治 PG simple 解析器剥离 +/# 符号导致的入库查询失配
             String lower = result.toLowerCase();
-            assertThat(lower).contains("c++");
-            assertThat(lower).contains("c#");
+            assertThat(lower).contains("cpp");
+            assertThat(lower).contains("csharp");
         }
     }
 

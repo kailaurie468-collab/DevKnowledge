@@ -12,6 +12,7 @@ import com.devknowledge.model.KnowledgeBase;
 import com.devknowledge.model.UserEmbeddingConfig;
 import com.devknowledge.model.UserRerankerConfig;
 import com.devknowledge.security.EncryptionService;
+import com.devknowledge.service.search.UnifiedTextPreprocessor;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
@@ -69,6 +70,7 @@ public class KbService {
     private final EncryptionService encryptionService;
 
     private TransactionTemplate transactionTemplate;
+    private UnifiedTextPreprocessor unifiedTextPreprocessor;
 
     private final AtomicInteger workerSeq = new AtomicInteger(1);
     private final ExecutorService parseExecutor = new ThreadPoolExecutor(
@@ -89,6 +91,21 @@ public class KbService {
         this.transactionTemplate = transactionManager != null
                 ? new TransactionTemplate(transactionManager)
                 : null;
+    }
+
+    @Autowired(required = false)
+    public void setUnifiedTextPreprocessor(UnifiedTextPreprocessor unifiedTextPreprocessor) {
+        this.unifiedTextPreprocessor = unifiedTextPreprocessor;
+    }
+
+    private UnifiedTextPreprocessor resolvePreprocessor() {
+        if (unifiedTextPreprocessor != null) {
+            return unifiedTextPreprocessor;
+        }
+        if (jiebaSegmenter != null && jiebaSegmenter.getPreprocessor() != null) {
+            return jiebaSegmenter.getPreprocessor();
+        }
+        return UnifiedTextPreprocessor.getSharedInstance();
     }
 
     /**
@@ -451,27 +468,35 @@ public class KbService {
         List<String> chunks = splitIntoChunks(content, minChunkSize, maxChunkSize);
         log.info("文档切分完成: {} 个 chunk", chunks.size());
 
+        KbDocument docMeta = docMapper.selectById(docId);
+        String docTitle = (docMeta != null && docMeta.getFilename() != null) ? docMeta.getFilename() : "";
+        UnifiedTextPreprocessor preprocessor = resolvePreprocessor();
+
         // 先完成全部远程 Embedding 调用，避免在 HTTP 等待期间持有数据库事务连接
         int totalTokens = 0;
         int chunkIndex = 0;
-        List<KbChunk> allChunks = new ArrayList<>(chunks.size());
+        List<KbChunkMapper.WeightedChunkInsert> allChunks = new ArrayList<>(chunks.size());
         for (List<String> batch : partition(chunks, 5)) {
             EmbeddingService.EmbeddingResult result = embeddingService.embedBatch(
                     batch, embedConfig.getBaseUrl(), apiKey, model, EmbeddingService.VECTOR_DIMENSION);
             totalTokens += result.promptTokens();
 
             for (int i = 0; i < batch.size(); i++) {
-                KbChunk chunk = new KbChunk();
-                chunk.setId(UUID.randomUUID());
-                chunk.setKbId(kbId);
-                chunk.setDocId(docId);
-                chunk.setChunkIndex(chunkIndex++);
-                chunk.setContent(batch.get(i));
-                chunk.setEmbedding(EmbeddingService.vectorToString(result.vectors().get(i)));
-                chunk.setCreatedAt(Instant.now());
-                // Jieba 分词后存入 tsvector 列，用于 BM25 关键词检索
-                chunk.setTsv(jiebaSegmenter.segment(batch.get(i)));
-                allChunks.add(chunk);
+                String chunkText = batch.get(i);
+                UnifiedTextPreprocessor.WeightedIndexTokens weighted =
+                        preprocessor.buildWeightedIndexTokens(docTitle, chunkText);
+                allChunks.add(new KbChunkMapper.WeightedChunkInsert(
+                        UUID.randomUUID(),
+                        kbId,
+                        docId,
+                        chunkIndex++,
+                        chunkText,
+                        EmbeddingService.vectorToString(result.vectors().get(i)),
+                        Instant.now(),
+                        weighted.weightATokens(),
+                        weighted.weightBTokens(),
+                        weighted.weightCTokens()
+                ));
             }
             // 批间延迟，避免 API 限流
             try {
@@ -482,11 +507,11 @@ public class KbService {
             }
         }
 
-        // 整文档原子替换：先按 docId 清理旧分片，再批量写入新分片并更新 chunkCount
+        // 整文档原子替换：先按 docId 清理旧分片，再按 setweight A/B/C 批量写入新分片并更新 chunkCount
         executeInTransaction(() -> {
             chunkMapper.delete(new LambdaQueryWrapper<KbChunk>().eq(KbChunk::getDocId, docId));
-            for (List<KbChunk> insertBatch : partition(allChunks, DB_INSERT_BATCH_SIZE)) {
-                chunkMapper.insertBatchWithTsv(insertBatch);
+            for (List<KbChunkMapper.WeightedChunkInsert> insertBatch : partition(allChunks, DB_INSERT_BATCH_SIZE)) {
+                chunkMapper.insertBatchWithWeightedTsv(insertBatch);
             }
             KbDocument doc = docMapper.selectById(docId);
             if (doc != null) {
@@ -638,13 +663,14 @@ public class KbService {
                 // 强制校验知识库归属权，防止通过 Demo RAG / search_kb 横向越权
                 KnowledgeBase kb = requireKbAndGet(kbId, userId);
 
-                // 通道一：BM25 关键词检索（top-20）
-                // 查询侧必须走与入库同一套 Jieba 分词，否则中文整串无法命中 tsv 中的词项
+                // 通道一：双通道核心词锚定词法检索（anchor_bm25 Top-25 + general_bm25 Top-25 宽候选池）
+                // 查询侧走与入库同一套 UnifiedTextPreprocessor 分词、符号转写与双轨拆分
                 String bm25TsQuery = jiebaSegmenter.buildOrTsQuery(query);
+                java.util.function.Supplier<List<KbChunkSearchResult>> lexicalSearch = () ->
+                        executeLexicalSearch(kbId, query, bm25TsQuery, 25, 40);
                 List<KbChunkSearchResult> bm25Results = timing == null
-                        ? (bm25TsQuery.isEmpty() ? List.of() : chunkMapper.searchByBm25(kbId, bm25TsQuery, 20))
-                        : timing.measureStage("bm25", () ->
-                        bm25TsQuery.isEmpty() ? List.of() : chunkMapper.searchByBm25(kbId, bm25TsQuery, 20));
+                        ? lexicalSearch.get()
+                        : timing.measureStage("bm25", lexicalSearch);
                 // 查询词可能包含用户 Prompt，不写入日志；链路通过 requestId 关联
                 log.info("BM25 召回 {} 条", bm25Results.size());
 
@@ -764,38 +790,77 @@ public class KbService {
                 : "ON_ERROR".equals(signalName) ? "ERROR" : "SUCCESS");
     }
     /**
+     * 词法检索统一执行入口：当查询包含高区分度锚定词时优先走 PG 原生双通道锚定 UNION SQL，否则走单通道 simple tsquery
+     */
+    private List<KbChunkSearchResult> executeLexicalSearch(
+            UUID kbId, String rawQuery, String orTsQuery, int laneLimit, int topK) {
+        if (orTsQuery == null || orTsQuery.isBlank()) {
+            return List.of();
+        }
+        UnifiedTextPreprocessor activePreprocessor = unifiedTextPreprocessor != null
+                ? unifiedTextPreprocessor
+                : (jiebaSegmenter != null ? jiebaSegmenter.getPreprocessor() : null);
+        if (activePreprocessor != null) {
+            UnifiedTextPreprocessor.TsQueryPair pair = activePreprocessor.buildAnchorAndOrTsQueries(rawQuery);
+            if (!pair.isEmpty() && pair.hasAnchor() && !pair.anchorTsQuery().equals(pair.orTsQuery())) {
+                return chunkMapper.searchByAnchoredBm25(
+                        kbId, pair.anchorTsQuery(), pair.orTsQuery(), laneLimit, topK);
+            }
+        }
+        return chunkMapper.searchByBm25(kbId, orTsQuery, topK);
+    }
+
+    /**
      * BM25 关键词检索
-     * 查询侧走 Jieba 分词 + OR 语义 tsquery，与入库分词保持一致
+     * 查询侧走 UnifiedTextPreprocessor 双通道锚定/OR 语义 tsquery，与入库分词保持一致
      */
     public Mono<List<KbChunkSearchResult>> searchByBm25(UUID userId, UUID kbId, String query, int topK) {
         return Mono.fromCallable(() -> {
             requireKbOwnership(kbId, userId);
             String tsQuery = jiebaSegmenter.buildOrTsQuery(query);
-            if (tsQuery.isEmpty()) return List.<KbChunkSearchResult>of();
-            return chunkMapper.searchByBm25(kbId, tsQuery, topK);
+            return executeLexicalSearch(kbId, query, tsQuery, Math.max(topK, 25), topK);
         }).subscribeOn(Schedulers.boundedElastic());
     }
 
     /**
-     * 重建知识库全部 chunk 的 BM25 tsv 索引
+     * 重建知识库全部 chunk 的 BM25 setweight A/B/C tsv 索引
      * <p>
-     * 存量数据由 V19 迁移用原始 content 生成 tsv（中文未分词），与新入库的 Jieba 词项不是同一套
-     * tokenization，导致同一知识库里两种方案并存、检索只能命中一半。此方法用 Jieba 统一重建。
+     * 使用 UnifiedTextPreprocessor 统一重建存量 chunk 的标题/代码符号（A）、技术专词（B）与正文（C）多级权重索引。
      *
      * @return 重建的 chunk 数量
      */
     public Mono<Integer> reindexBm25(UUID userId, UUID kbId) {
         return Mono.fromCallable(() -> {
             requireKbOwnership(kbId, userId);
-            // 只取 id + content，避免把 embedding 一起加载进内存
+            List<KbDocument> docs = docMapper.selectList(
+                    new LambdaQueryWrapper<KbDocument>()
+                            .select(KbDocument::getId, KbDocument::getFilename)
+                            .eq(KbDocument::getKbId, kbId));
+            java.util.Map<UUID, String> docTitleMap = new java.util.HashMap<>();
+            if (docs != null) {
+                for (KbDocument d : docs) {
+                    if (d != null && d.getId() != null) {
+                        docTitleMap.put(d.getId(), d.getFilename() != null ? d.getFilename() : "");
+                    }
+                }
+            }
+            // 只取 id + docId + content，避免把 embedding 一起加载进内存
             List<KbChunk> chunks = chunkMapper.selectList(
                     new LambdaQueryWrapper<KbChunk>()
-                            .select(KbChunk::getId, KbChunk::getContent)
+                            .select(KbChunk::getId, KbChunk::getDocId, KbChunk::getContent)
                             .eq(KbChunk::getKbId, kbId));
+            UnifiedTextPreprocessor preprocessor = resolvePreprocessor();
             for (KbChunk chunk : chunks) {
-                chunkMapper.updateTsvById(chunk.getId(), jiebaSegmenter.segment(chunk.getContent()));
+                String docTitle = docTitleMap.getOrDefault(chunk.getDocId(), "");
+                UnifiedTextPreprocessor.WeightedIndexTokens weighted =
+                        preprocessor.buildWeightedIndexTokens(docTitle, chunk.getContent());
+                chunkMapper.updateWeightedTsvById(
+                        chunk.getId(),
+                        weighted.weightATokens(),
+                        weighted.weightBTokens(),
+                        weighted.weightCTokens());
             }
-            log.info("BM25 索引重建完成: kbId={}, {} 个 chunk", kbId, chunks.size());
+            log.info("BM25 setweight 索引重建完成: kbId={}, {} 个 chunk", kbId, chunks.size());
             return chunks.size();
         }).subscribeOn(Schedulers.boundedElastic());
     }

@@ -16,10 +16,14 @@ import com.devknowledge.model.Skill;
 import com.devknowledge.model.SkillStep;
 import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.service.ai.*;
+import com.devknowledge.service.router.IntentRouterService;
+import com.devknowledge.service.router.IntentTarget;
+import com.devknowledge.service.router.RoutePlan;
+import com.devknowledge.service.search.UnifiedRetrievalService;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.security.access.AccessDeniedException;
@@ -43,7 +47,6 @@ import java.util.stream.Collectors;
  * 溯源 SOURCES 事件推送与非阻塞完成态持久化（取消不保存半成品）。
  */
 @Service
-@RequiredArgsConstructor
 public class DemoService {
 
     private static final Logger log = LoggerFactory.getLogger(DemoService.class);
@@ -62,6 +65,90 @@ public class DemoService {
     private final SkillService skillService;
     private final JiebaSegmenter jiebaSegmenter;
     private final ObjectMapper objectMapper;
+    private final LlmUsageService llmUsageService;
+    private final TokenCounterService tokenCounterService;
+    private final IntentRouterService intentRouterService;
+    private final UnifiedRetrievalService unifiedRetrievalService;
+    private volatile EvalBadcaseService evalBadcaseService;
+
+    public DemoService(ReActAgent reactAgent,
+                       UserAiConfigMapper aiConfigMapper,
+                       AiConfigService aiConfigService,
+                       DemoMapper demoMapper,
+                       FrameworkMapper frameworkMapper,
+                       DemoToolProvider toolProvider,
+                       KbService kbService,
+                       RagMetricMapper ragMetricMapper,
+                       WikiRetrievalService wikiRetrievalService,
+                       SkillService skillService,
+                       JiebaSegmenter jiebaSegmenter,
+                       ObjectMapper objectMapper) {
+        this(reactAgent, aiConfigMapper, aiConfigService, demoMapper, frameworkMapper,
+                toolProvider, kbService, ragMetricMapper, wikiRetrievalService, skillService,
+                jiebaSegmenter, objectMapper, null, new TokenCounterService(), null, null);
+    }
+
+    public DemoService(ReActAgent reactAgent,
+                       UserAiConfigMapper aiConfigMapper,
+                       AiConfigService aiConfigService,
+                       DemoMapper demoMapper,
+                       FrameworkMapper frameworkMapper,
+                       DemoToolProvider toolProvider,
+                       KbService kbService,
+                       RagMetricMapper ragMetricMapper,
+                       WikiRetrievalService wikiRetrievalService,
+                       SkillService skillService,
+                       JiebaSegmenter jiebaSegmenter,
+                       ObjectMapper objectMapper,
+                       LlmUsageService llmUsageService,
+                       TokenCounterService tokenCounterService) {
+        this(reactAgent, aiConfigMapper, aiConfigService, demoMapper, frameworkMapper,
+                toolProvider, kbService, ragMetricMapper, wikiRetrievalService, skillService,
+                jiebaSegmenter, objectMapper, llmUsageService, tokenCounterService, null, null);
+    }
+
+    @Autowired
+    public DemoService(ReActAgent reactAgent,
+                       UserAiConfigMapper aiConfigMapper,
+                       AiConfigService aiConfigService,
+                       DemoMapper demoMapper,
+                       FrameworkMapper frameworkMapper,
+                       DemoToolProvider toolProvider,
+                       KbService kbService,
+                       RagMetricMapper ragMetricMapper,
+                       WikiRetrievalService wikiRetrievalService,
+                       SkillService skillService,
+                       JiebaSegmenter jiebaSegmenter,
+                       ObjectMapper objectMapper,
+                       LlmUsageService llmUsageService,
+                       TokenCounterService tokenCounterService,
+                       IntentRouterService intentRouterService,
+                       UnifiedRetrievalService unifiedRetrievalService) {
+        this.reactAgent = reactAgent;
+        this.aiConfigMapper = aiConfigMapper;
+        this.aiConfigService = aiConfigService;
+        this.demoMapper = demoMapper;
+        this.frameworkMapper = frameworkMapper;
+        this.toolProvider = toolProvider;
+        this.kbService = kbService;
+        this.ragMetricMapper = ragMetricMapper;
+        this.wikiRetrievalService = wikiRetrievalService;
+        this.skillService = skillService;
+        this.jiebaSegmenter = jiebaSegmenter;
+        this.objectMapper = objectMapper;
+        this.llmUsageService = llmUsageService;
+        this.tokenCounterService = tokenCounterService != null ? tokenCounterService : new TokenCounterService();
+        this.intentRouterService = intentRouterService;
+        this.unifiedRetrievalService = unifiedRetrievalService;
+    }
+
+    /**
+     * 可选注入线上弱信号评测入箱服务（保留全部既有构造器兼容，不破坏现有单测）。
+     */
+    @Autowired(required = false)
+    public void setEvalBadcaseService(EvalBadcaseService evalBadcaseService) {
+        this.evalBadcaseService = evalBadcaseService;
+    }
 
     // ==================== 核心方法 ====================
 
@@ -137,11 +224,32 @@ public class DemoService {
                             tuple.getT2().warning()));
         });
 
+        AtomicBoolean errorWeakSignalReported = new AtomicBoolean(false);
+
         return preloadMono.flatMapMany(preloaded -> {
             String retrievalMode = req.resolveRetrievalSource();
+            int topK = (req.getTopK() != null && req.getTopK() > 0) ? Math.min(req.getTopK(), 20) : 5;
+
+            List<String> warnings = new ArrayList<>();
+            if (preloaded.skillWarning() != null) {
+                warnings.add(preloaded.skillWarning());
+            }
+
+            UUID demoId = UUID.randomUUID();
+
+            // 分支 AUTO：多级意图路由漏斗（L0 -> L1 -> L3 -> Fallback）动态调度
+            if ("auto".equals(retrievalMode) && intentRouterService != null) {
+                return executeAutoRoutedDemo(
+                        userId, req, preloaded, topK, warnings, demoId, timing, errorWeakSignalReported);
+            }
+
+            // 未装配路由器时对 auto 做向后兼容降级
+            if ("auto".equals(retrievalMode)) {
+                retrievalMode = req.getKbId() != null ? "rag" : "none";
+            }
+
             boolean useRag = "rag".equals(retrievalMode) && req.getKbId() != null;
             boolean useWiki = "wiki".equals(retrievalMode);
-            int topK = (req.getTopK() != null && req.getTopK() > 0) ? Math.min(req.getTopK(), 20) : 5;
 
             List<AiFunction> tools = new ArrayList<>(toolProvider.getBaseTools());
             Map<String, ToolHandler> handlers = new HashMap<>(toolProvider.getBaseHandlers());
@@ -158,13 +266,6 @@ public class DemoService {
                     useRag,
                     useRag || useWiki,
                     preloaded.mountedSkill());
-
-            List<String> warnings = new ArrayList<>();
-            if (preloaded.skillWarning() != null) {
-                warnings.add(preloaded.skillWarning());
-            }
-
-            UUID demoId = UUID.randomUUID();
 
             // 分支 A：RAG 知识库混合检索（严格放行 AccessDeniedException -> 403）
             if (useRag) {
@@ -242,7 +343,7 @@ public class DemoService {
                                     .flatMapMany(prep -> runAgent(
                                             userId, req, preloaded.config(), prep.systemPrompt(),
                                             tools, handlers, toolCallCounts, prep.ragMetric(),
-                                            warnings, prep.sourcesJson(), demoId, timing));
+                                            warnings, prep.sourcesJson(), demoId, timing, errorWeakSignalReported));
                         });
             }
 
@@ -267,14 +368,23 @@ public class DemoService {
                         .flatMapMany(prep -> runAgent(
                                 userId, req, preloaded.config(), prep.systemPrompt(),
                                 tools, handlers, toolCallCounts, null,
-                                warnings, prep.sourcesJson(), demoId, timing));
+                                warnings, prep.sourcesJson(), demoId, timing, errorWeakSignalReported));
             }
 
             // 分支 C：无外部检索（none）
             return runAgent(
                     userId, req, preloaded.config(), systemPromptBase,
                     tools, handlers, toolCallCounts, null,
-                    warnings, null, demoId, timing);
+                    warnings, null, demoId, timing, errorWeakSignalReported);
+        }).doOnError(e -> {
+            // 流异常终止时异步上报 errorTerminated=true 弱信号（不阻塞 Netty，异常静默忽略；鉴权越权错误不污染评测箱）
+            if (!(e instanceof AccessDeniedException) && !(e instanceof ResponseStatusException)) {
+                if (errorWeakSignalReported.compareAndSet(false, true)) {
+                    captureWeakSignalSafely(buildWeakSignalCommand(
+                            userId, req, null, extractRequestId(timing),
+                            null, null, null, null, true));
+                }
+            }
         }).onErrorResume(e -> {
             // 鉴权/越权异常直接透传给 GlobalExceptionHandler 返回精确 401/403
             if (e instanceof AccessDeniedException || e instanceof ResponseStatusException) {
@@ -302,6 +412,383 @@ public class DemoService {
     private record PreloadedContext(UserAiConfig config, Framework framework, Skill mountedSkill, String skillWarning) {}
     private record RetrievalPreparation(String systemPrompt, RagMetric ragMetric, String sourcesJson) {}
 
+    // ==================== Auto 模式多级意图路由动态调度 ====================
+
+    /**
+     * 当 {@code retrievalSource = "auto"} 时执行 L0 → L1 → L3 多级路由漏斗，
+     * 推送 {@code route} 元数据 SSE 事件，并按 {@link RoutePlan#getTarget()} 精准调度下游链路。
+     */
+    private Flux<ServerSentEvent<String>> executeAutoRoutedDemo(UUID userId,
+                                                                GenerateDemoRequest req,
+                                                                PreloadedContext preloaded,
+                                                                int topK,
+                                                                List<String> warnings,
+                                                                UUID demoId,
+                                                                RequestTiming timing,
+                                                                AtomicBoolean errorWeakSignalReported) {
+        String fwSlug = preloaded.framework() != null ? preloaded.framework().getSlug() : null;
+        IntentRouterService.RouteRequest routeRequest = new IntentRouterService.RouteRequest(
+                userId,
+                req.getPrompt(),
+                "auto",
+                req.getKbId(),
+                req.getFrameworkId(),
+                fwSlug,
+                req.getLanguage(),
+                req.getSkillId(),
+                preloaded.config(),
+                List.of()
+        );
+
+        RequestTiming.Stage routeStage = timing == null ? null : timing.startStage("intent_routing");
+        return intentRouterService.route(routeRequest)
+                .doFinally(signal -> finishStage(routeStage, signal.name()))
+                .flatMapMany(routePlan -> dispatchByRoutePlan(
+                        userId, req, preloaded, routePlan, topK, warnings, demoId, timing, errorWeakSignalReported));
+    }
+
+    private Flux<ServerSentEvent<String>> dispatchByRoutePlan(UUID userId,
+                                                              GenerateDemoRequest req,
+                                                              PreloadedContext preloaded,
+                                                              RoutePlan routePlan,
+                                                              int topK,
+                                                              List<String> warnings,
+                                                              UUID demoId,
+                                                              RequestTiming timing,
+                                                              AtomicBoolean errorWeakSignalReported) {
+        IntentTarget target = routePlan != null && routePlan.getTarget() != null
+                ? routePlan.getTarget()
+                : IntentTarget.AGENT_DEMO_TOOL;
+        String effectiveQuery = routePlan != null
+                ? routePlan.effectiveQuery(req.getPrompt())
+                : req.getPrompt().trim();
+        String effectiveFrameworkSlug = resolveFrameworkSlugFromRoute(routePlan, preloaded.framework());
+        ServerSentEvent<String> routeEvent = buildRouteSseEvent(routePlan);
+        int requestedMaxIter = req.getMaxIterations() != null ? req.getMaxIterations() : 5;
+
+        // 1. clarify_or_refuse：直接返回澄清引导或安全拒答，不调用检索与主生成模型
+        if (target == IntentTarget.CLARIFY_OR_REFUSE) {
+            List<ServerSentEvent<String>> events = new ArrayList<>();
+            if (warnings != null) {
+                for (String w : warnings) {
+                    if (w != null && !w.isBlank()) {
+                        events.add(ServerSentEvent.<String>builder().event("warning").data(w).build());
+                    }
+                }
+            }
+            if (routeEvent != null) {
+                events.add(routeEvent);
+            }
+            events.add(ServerSentEvent.<String>builder()
+                    .event("text")
+                    .data(buildClarifyOrRefuseMessage(routePlan))
+                    .build());
+            events.add(ServerSentEvent.<String>builder()
+                    .event("done")
+                    .data("[DONE]")
+                    .build());
+            return Flux.fromIterable(events).doOnNext(evt -> {
+                if (timing != null) {
+                    timing.markFirstEvent();
+                    if ("text".equals(evt.event())) {
+                        timing.markFirstText();
+                    }
+                }
+            });
+        }
+
+        // 2. direct_llm：跳过全部外部检索与工具，轻量单轮直出回答
+        if (target == IntentTarget.DIRECT_LLM) {
+            String directPrompt = buildDirectSystemPrompt(req, preloaded.framework(), preloaded.mountedSkill());
+            return runAgent(
+                    userId, req, preloaded.config(), directPrompt,
+                    effectiveQuery, List.of(), Map.of(), new ConcurrentHashMap<>(),
+                    null, warnings, null, routeEvent, routePlan, 1, demoId, timing, errorWeakSignalReported);
+        }
+
+        // 3. agent_demo_tool：完整 Agentic Demo 工具链；若绑定 kbId 或存在次级检索意图则并行预检索
+        if (target == IntentTarget.AGENT_DEMO_TOOL) {
+            List<AiFunction> tools = new ArrayList<>(toolProvider.getBaseTools());
+            Map<String, ToolHandler> handlers = new HashMap<>(toolProvider.getBaseHandlers());
+            Map<String, AtomicInteger> toolCallCounts = new ConcurrentHashMap<>();
+            boolean hasKb = req.getKbId() != null;
+            if (hasKb) {
+                tools.add(toolProvider.getKbTool());
+                handlers.put("search_kb", toolProvider.getKbHandler(userId, req.getKbId()));
+            }
+            boolean needsPreRetrieval = unifiedRetrievalService != null
+                    && (hasKb || !routePlan.safeSecondaryTargets().isEmpty());
+            if (!needsPreRetrieval) {
+                String systemPrompt = buildSystemPrompt(
+                        req, preloaded.framework(), hasKb, false, preloaded.mountedSkill());
+                return runAgent(
+                        userId, req, preloaded.config(), systemPrompt,
+                        effectiveQuery, tools, handlers, toolCallCounts,
+                        null, warnings, null, routeEvent, routePlan, requestedMaxIter, demoId, timing, errorWeakSignalReported);
+            }
+            return executeUnifiedRetrievalAndRun(
+                    UnifiedRetrievalService.RetrievalMode.HYBRID_AUTO,
+                    userId, req, preloaded, routePlan, effectiveQuery, effectiveFrameworkSlug,
+                    topK, warnings, routeEvent, tools, handlers, toolCallCounts,
+                    requestedMaxIter, hasKb, demoId, timing, errorWeakSignalReported);
+        }
+
+        // 4. kb_rag / wiki_graph / exact_search：通过 UnifiedRetrievalService 统一检索网关调度
+        UnifiedRetrievalService.RetrievalMode retrievalMode = resolveUnifiedRetrievalMode(target, routePlan, req, warnings);
+        List<AiFunction> tools = new ArrayList<>(toolProvider.getBaseTools());
+        Map<String, ToolHandler> handlers = new HashMap<>(toolProvider.getBaseHandlers());
+        Map<String, AtomicInteger> toolCallCounts = new ConcurrentHashMap<>();
+        boolean hasKb = req.getKbId() != null;
+        if (hasKb && (target == IntentTarget.KB_RAG
+                || target == IntentTarget.EXACT_SEARCH
+                || retrievalMode == UnifiedRetrievalService.RetrievalMode.HYBRID_AUTO)) {
+            tools.add(toolProvider.getKbTool());
+            handlers.put("search_kb", toolProvider.getKbHandler(userId, req.getKbId()));
+        }
+
+        boolean trackRagMetric = hasKb && (target == IntentTarget.KB_RAG
+                || retrievalMode == UnifiedRetrievalService.RetrievalMode.HYBRID_AUTO);
+
+        return executeUnifiedRetrievalAndRun(
+                retrievalMode,
+                userId, req, preloaded, routePlan, effectiveQuery, effectiveFrameworkSlug,
+                topK, warnings, routeEvent, tools, handlers, toolCallCounts,
+                requestedMaxIter, trackRagMetric, demoId, timing, errorWeakSignalReported);
+    }
+
+    private Flux<ServerSentEvent<String>> executeUnifiedRetrievalAndRun(
+            UnifiedRetrievalService.RetrievalMode retrievalMode,
+            UUID userId,
+            GenerateDemoRequest req,
+            PreloadedContext preloaded,
+            RoutePlan routePlan,
+            String effectiveQuery,
+            String frameworkSlug,
+            int topK,
+            List<String> baseWarnings,
+            ServerSentEvent<String> routeEvent,
+            List<AiFunction> tools,
+            Map<String, ToolHandler> handlers,
+            Map<String, AtomicInteger> toolCallCounts,
+            int requestedMaxIter,
+            boolean trackRagMetric,
+            UUID demoId,
+            RequestTiming timing,
+            AtomicBoolean errorWeakSignalReported) {
+
+        boolean hasKbTool = handlers.containsKey("search_kb");
+        String systemPromptBase = buildSystemPrompt(
+                req, preloaded.framework(), hasKbTool, true, preloaded.mountedSkill());
+
+        if (unifiedRetrievalService == null) {
+            return runAgent(
+                    userId, req, preloaded.config(), systemPromptBase,
+                    effectiveQuery, tools, handlers, toolCallCounts,
+                    null, baseWarnings, null, routeEvent, routePlan, requestedMaxIter, demoId, timing, errorWeakSignalReported);
+        }
+
+        RequestTiming.Stage retrievalStage = timing == null ? null : timing.startStage("unified_retrieval");
+        return unifiedRetrievalService
+                .retrieve(retrievalMode, userId, req.getKbId(), frameworkSlug, effectiveQuery, topK)
+                .doFinally(signal -> finishStage(retrievalStage, signal.name()))
+                .onErrorResume(e -> {
+                    // 归属权越权或鉴权异常必须严格透传 401/403，绝不静默降级
+                    if (e instanceof AccessDeniedException || e instanceof ResponseStatusException) {
+                        return Mono.error(e);
+                    }
+                    String sanitized = SensitiveDataSanitizer.sanitize(e.getMessage());
+                    log.warn("auto 模式统一检索网关降级: mode={}, msg={}", retrievalMode, sanitized);
+                    return Mono.just(UnifiedRetrievalService.UnifiedRetrievalOutcome.emptyWithWarning(
+                            retrievalMode, "统一检索通道降级: " + sanitized));
+                })
+                .flatMapMany(outcome -> {
+                    List<String> mergedWarnings = new ArrayList<>(baseWarnings != null ? baseWarnings : List.of());
+                    if (outcome.warnings() != null && !outcome.warnings().isEmpty()) {
+                        mergedWarnings.addAll(outcome.warnings());
+                    }
+
+                    String promptWithContext = systemPromptBase;
+                    if (outcome.formattedContext() != null && !outcome.formattedContext().isBlank()) {
+                        promptWithContext += outcome.formattedContext();
+                    }
+                    if (outcome.isLowConfidence()) {
+                        promptWithContext += "\n- 检索置信度提示：首轮预检索未命中高置信度资料；如需确认细节可按需调用已挂载工具补查，若最终仍无依据请诚实说明知识库未覆盖，切勿编造内部 API 或数据。\n";
+                    }
+
+                    String sourcesJson = buildUnifiedSourcesJson(outcome.items());
+                    RagMetric ragMetric = trackRagMetric ? buildRagMetricFromOutcome(userId, req.getKbId(), topK, demoId, outcome) : null;
+
+                    // 高置信预检索限制不必要的多轮钻取，灰区/低置信允许有界工具补查
+                    int effectiveMaxIter = requestedMaxIter;
+                    if (routePlan != null && routePlan.getTarget() != IntentTarget.AGENT_DEMO_TOOL) {
+                        effectiveMaxIter = outcome.confidenceLevel() == UnifiedRetrievalService.ConfidenceLevel.HIGH
+                                ? Math.min(requestedMaxIter, 2)
+                                : Math.min(requestedMaxIter, Math.max(2, outcome.recommendedToolRounds() + 1));
+                    }
+
+                    return runAgent(
+                            userId, req, preloaded.config(), promptWithContext,
+                            effectiveQuery, tools, handlers, toolCallCounts,
+                            ragMetric, mergedWarnings, sourcesJson, routeEvent, routePlan,
+                            effectiveMaxIter, demoId, timing, errorWeakSignalReported);
+                });
+    }
+
+    private UnifiedRetrievalService.RetrievalMode resolveUnifiedRetrievalMode(
+            IntentTarget target, RoutePlan routePlan, GenerateDemoRequest req, List<String> warnings) {
+        if (target == IntentTarget.KB_RAG) {
+            if (req.getKbId() == null) {
+                warnings.add("路由判定需查询知识库，但当前未选择知识库，已自动切换多源融合检索。");
+                return UnifiedRetrievalService.RetrievalMode.HYBRID_AUTO;
+            }
+            if (routePlan != null && routePlan.safeSecondaryTargets().contains(IntentTarget.WIKI_GRAPH)) {
+                return UnifiedRetrievalService.RetrievalMode.HYBRID_AUTO;
+            }
+            return UnifiedRetrievalService.RetrievalMode.KB_RAG;
+        }
+        if (target == IntentTarget.WIKI_GRAPH) {
+            if (routePlan != null && routePlan.safeSecondaryTargets().contains(IntentTarget.KB_RAG) && req.getKbId() != null) {
+                return UnifiedRetrievalService.RetrievalMode.HYBRID_AUTO;
+            }
+            return UnifiedRetrievalService.RetrievalMode.WIKI_GRAPH;
+        }
+        if (target == IntentTarget.EXACT_SEARCH) {
+            return UnifiedRetrievalService.RetrievalMode.EXACT_SEARCH;
+        }
+        return UnifiedRetrievalService.RetrievalMode.HYBRID_AUTO;
+    }
+
+    private String resolveFrameworkSlugFromRoute(RoutePlan routePlan, Framework framework) {
+        if (framework != null && framework.getSlug() != null && !framework.getSlug().isBlank()) {
+            return framework.getSlug();
+        }
+        if (routePlan == null) {
+            return null;
+        }
+        Object fw = routePlan.safeMetadataFilters().get("framework");
+        if (fw instanceof String s && !s.isBlank()) {
+            return s.trim();
+        }
+        return null;
+    }
+
+    private ServerSentEvent<String> buildRouteSseEvent(RoutePlan routePlan) {
+        if (routePlan == null) {
+            return null;
+        }
+        try {
+            String json = objectMapper.writeValueAsString(routePlan.toSsePayload());
+            return ServerSentEvent.<String>builder()
+                    .event("route")
+                    .data(json)
+                    .build();
+        } catch (Exception e) {
+            log.warn("序列化 route 元数据事件失败: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private String buildClarifyOrRefuseMessage(RoutePlan routePlan) {
+        StringBuilder sb = new StringBuilder();
+        String reason = routePlan != null && routePlan.getReason() != null && !routePlan.getReason().isBlank()
+                ? routePlan.getReason()
+                : "当前请求需要更多上下文信息才能准确执行。";
+        sb.append(reason);
+        List<String> options = routePlan != null ? routePlan.safeClarifyOptions() : List.of();
+        if (!options.isEmpty()) {
+            sb.append("\n\n您可以补充或选择以下方向：\n");
+            for (int i = 0; i < options.size(); i++) {
+                sb.append(i + 1).append(". ").append(options.get(i)).append("\n");
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private String buildDirectSystemPrompt(GenerateDemoRequest req, Framework framework, Skill mountedSkill) {
+        StringBuilder prompt = new StringBuilder();
+        prompt.append("你是一个专业的开发知识助手。当前请求已由智能路由分发至轻量直接回答通道（未检索私有知识库）：\n");
+        prompt.append("- 请直接、准确、简洁地使用中文解答用户的通用技术概念、语法对比或文本处理需求\n");
+        prompt.append("- 若用户后续涉及私有项目文档或内部规范，请温和提示其切换或指定知识库检索\n");
+        prompt.append("- 安全输出规则：严禁生成 javascript:、data:、vbscript: 等危险伪协议链接\n");
+        if (framework != null) {
+            prompt.append("- 参考框架上下文: ").append(framework.getName()).append("\n");
+        }
+        if (mountedSkill != null) {
+            prompt.append(buildSkillMethodologySection(mountedSkill));
+        }
+        return prompt.toString();
+    }
+
+    private RagMetric buildRagMetricFromOutcome(
+            UUID userId, UUID kbId, int topK, UUID demoId,
+            UnifiedRetrievalService.UnifiedRetrievalOutcome outcome) {
+        RagMetric metric = new RagMetric();
+        metric.setId(UUID.randomUUID());
+        metric.setUserId(userId);
+        metric.setKbId(kbId);
+        metric.setDemoId(demoId);
+        metric.setTopK(topK);
+        metric.setToolCallCount(0);
+        metric.setCreatedAt(Instant.now());
+        metric.setRetrievalMs((int) Math.min(Integer.MAX_VALUE, Math.max(0L, outcome.retrievalMs())));
+        metric.setBm25Count(outcome.bm25Count());
+        metric.setVectorCount(outcome.vectorCount());
+        metric.setMergedCount(outcome.mergedCount());
+        metric.setRerankUsed(outcome.rerankUsed());
+
+        List<UnifiedRetrievalService.RetrievalItem> items = outcome.items();
+        if (items != null && !items.isEmpty()) {
+            double minSim = items.stream().mapToDouble(UnifiedRetrievalService.RetrievalItem::score).min().orElse(0.0);
+            metric.setRagUsed(true);
+            metric.setChunkCount(items.size());
+            metric.setAvgSimilarity(outcome.avgScore());
+            metric.setMaxSimilarity(outcome.maxScore());
+            metric.setMinSimilarity(minSim);
+        } else {
+            metric.setRagUsed(false);
+        }
+        return metric;
+    }
+
+    private String buildUnifiedSourcesJson(List<UnifiedRetrievalService.RetrievalItem> items) {
+        if (items == null || items.isEmpty()) {
+            return null;
+        }
+        try {
+            List<Map<String, Object>> payload = new ArrayList<>(items.size());
+            for (UnifiedRetrievalService.RetrievalItem src : items) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                String normalizedType = switch (src.sourceType()) {
+                    case "kb_rag", "exact_kb_lexical" -> "rag";
+                    case "wiki_graph" -> "wiki";
+                    default -> src.sourceType();
+                };
+                item.put("sourceType", normalizedType);
+                item.put("type", normalizedType);
+                item.put("title", src.title());
+                if ("rag".equals(normalizedType)) {
+                    item.put("filename", src.title());
+                }
+                if ("wiki".equals(normalizedType) && src.location() != null) {
+                    item.put("pagePath", src.location());
+                }
+                if (src.url() != null && !src.url().isBlank()) {
+                    item.put("url", src.url());
+                }
+                if (src.category() != null && !src.category().isBlank()) {
+                    item.put("category", src.category());
+                }
+                item.put("snippet", src.snippet());
+                item.put("score", src.score());
+                payload.add(item);
+            }
+            return objectMapper.writeValueAsString(payload);
+        } catch (Exception e) {
+            log.warn("序列化统一检索引用来源失败: {}", e.getMessage());
+            return null;
+        }
+    }
+
     private Flux<ServerSentEvent<String>> runAgent(UUID userId,
                                                    GenerateDemoRequest req,
                                                    UserAiConfig config,
@@ -313,10 +800,40 @@ public class DemoService {
                                                    List<String> warnings,
                                                    String sourcesJson,
                                                    UUID demoId,
-                                                   RequestTiming timing) {
+                                                   RequestTiming timing,
+                                                   AtomicBoolean errorWeakSignalReported) {
+        return runAgent(userId, req, config, systemPrompt, req.getPrompt(), tools, handlers, toolCallCounts,
+                finalRagMetric, warnings, sourcesJson, null, null, null, demoId, timing, errorWeakSignalReported);
+    }
+
+    private Flux<ServerSentEvent<String>> runAgent(UUID userId,
+                                                   GenerateDemoRequest req,
+                                                   UserAiConfig config,
+                                                   String systemPrompt,
+                                                   String userPromptForAgent,
+                                                   List<AiFunction> tools,
+                                                   Map<String, ToolHandler> handlers,
+                                                   Map<String, AtomicInteger> toolCallCounts,
+                                                   RagMetric finalRagMetric,
+                                                   List<String> warnings,
+                                                   String sourcesJson,
+                                                   ServerSentEvent<String> routeEvent,
+                                                   RoutePlan routePlan,
+                                                   Integer maxIterationsOverride,
+                                                   UUID demoId,
+                                                   RequestTiming timing,
+                                                   AtomicBoolean errorWeakSignalReported) {
         StringBuilder outputCollector = new StringBuilder();
         AtomicBoolean hasError = new AtomicBoolean(false);
-        int maxIter = req.getMaxIterations() != null ? req.getMaxIterations() : 5;
+        AtomicBoolean usageRecorded = new AtomicBoolean(false);
+        LlmUsageCapture usageCapture = new LlmUsageCapture();
+        String requestId = extractRequestId(timing);
+        int maxIter = maxIterationsOverride != null
+                ? maxIterationsOverride
+                : (req.getMaxIterations() != null ? req.getMaxIterations() : 5);
+        String effectiveUserPrompt = (userPromptForAgent != null && !userPromptForAgent.isBlank())
+                ? userPromptForAgent
+                : req.getPrompt();
 
         Flux<AiChunk> preambleChunks = sourcesJson != null
                 ? Flux.just(AiChunk.sources(sourcesJson))
@@ -324,7 +841,8 @@ public class DemoService {
 
         Flux<AiChunk> aiFlux = preambleChunks.concatWith(Flux.defer(() -> {
             RequestTiming.Stage llmStage = timing == null ? null : timing.startStage("llm_generation");
-            return reactAgent.run(systemPrompt, req.getPrompt(), tools, handlers, config, maxIter, toolCallCounts)
+            return reactAgent.run(systemPrompt, effectiveUserPrompt, tools, handlers, config, maxIter, toolCallCounts)
+                    .contextWrite(LlmUsageCapture.attach(usageCapture))
                     .doFinally(signal -> finishStage(llmStage, signal.name()));
         }));
 
@@ -345,26 +863,109 @@ public class DemoService {
                         String fullOutput = outputCollector.toString();
                         boolean shouldPersist = !hasError.get() && !fullOutput.isEmpty() && userId != null;
                         if (!shouldPersist) {
+                            // 逻辑错误终止（ReActAgent 发出 ERROR + DONE）时异步上报 errorTerminated=true 弱信号
+                            if (hasError.get() && errorWeakSignalReported.compareAndSet(false, true)) {
+                                captureWeakSignalSafely(buildWeakSignalCommand(
+                                        userId, req, demoId, requestId, fullOutput,
+                                        finalRagMetric, toolCallCounts, routePlan, true));
+                            }
+                            // 若中途出错但上游已消耗真实 Token，仅补记 llm_usage，绝不保存残缺 Demo
+                            if (userId != null && llmUsageService != null
+                                    && (usageCapture.hasActualUsage() || !fullOutput.isEmpty())
+                                    && usageRecorded.compareAndSet(false, true)) {
+                                LlmUsageCapture.UsageSnapshot partialUsage = usageCapture.resolve(
+                                        tokenCounterService, config.getModel(), systemPrompt, effectiveUserPrompt, fullOutput);
+                                return llmUsageService.recordUsage(
+                                                userId, LlmUsageService.MODULE_DEMO,
+                                                config.getProvider(), config.getModel(), partialUsage, requestId)
+                                        .thenReturn(toSseEvent(chunk))
+                                        .flux();
+                            }
                             return Flux.just(toSseEvent(chunk));
                         }
+                        LlmUsageCapture.UsageSnapshot resolvedUsage = usageCapture.resolve(
+                                tokenCounterService, config.getModel(), systemPrompt, effectiveUserPrompt, fullOutput);
+                        boolean recordUsageInPersist = usageRecorded.compareAndSet(false, true);
+                        ServerSentEvent<String> metadataEvent = ServerSentEvent.<String>builder()
+                                .event("metadata")
+                                .data("{\"demoId\":\"" + demoId + "\"}")
+                                .build();
                         return Mono.fromRunnable(() -> persistCompletedDemo(
-                                        userId, req, fullOutput, demoId, finalRagMetric, toolCallCounts))
+                                        userId, req, config, fullOutput, demoId, finalRagMetric,
+                                        toolCallCounts, routePlan, resolvedUsage, recordUsageInPersist, requestId))
                                 .subscribeOn(Schedulers.boundedElastic())
-                                .thenReturn(toSseEvent(chunk))
-                                .flux();
+                                .thenMany(Flux.just(metadataEvent, toSseEvent(chunk)));
                     }
 
                     return Flux.just(toSseEvent(chunk));
+                })
+                .doOnCancel(() -> {
+                    // 客户端取消/断连时绝不保存半成品 Demo，但已消耗的真实或估算 Token 仍异步补记进 llm_usage
+                    String partialOutput = outputCollector.toString();
+                    if (userId != null && llmUsageService != null
+                            && (!partialOutput.isEmpty() || usageCapture.hasActualUsage())
+                            && usageRecorded.compareAndSet(false, true)) {
+                        LlmUsageCapture.UsageSnapshot cancelUsage = usageCapture.resolve(
+                                tokenCounterService, config.getModel(), systemPrompt, effectiveUserPrompt, partialOutput);
+                        if (cancelUsage != null && !cancelUsage.isEmpty()) {
+                            llmUsageService.recordUsage(
+                                            userId,
+                                            LlmUsageService.MODULE_DEMO,
+                                            config != null ? config.getProvider() : null,
+                                            config != null ? config.getModel() : null,
+                                            cancelUsage,
+                                            requestId)
+                                    .subscribe(
+                                            saved -> {},
+                                            err -> log.warn("取消时补记 llm_usage 失败: {}",
+                                                    SensitiveDataSanitizer.sanitize(err.getMessage())));
+                        }
+                    }
+                })
+                .doOnError(e -> {
+                    // 响应式流异常终止时补记已消耗 Token 并异步上报 errorTerminated=true 弱信号（严禁阻塞 Netty）
+                    String partialOutput = outputCollector.toString();
+                    if (userId != null && llmUsageService != null
+                            && (!partialOutput.isEmpty() || usageCapture.hasActualUsage())
+                            && usageRecorded.compareAndSet(false, true)) {
+                        LlmUsageCapture.UsageSnapshot errUsage = usageCapture.resolve(
+                                tokenCounterService, config.getModel(), systemPrompt, effectiveUserPrompt, partialOutput);
+                        if (errUsage != null && !errUsage.isEmpty()) {
+                            llmUsageService.recordUsage(
+                                            userId,
+                                            LlmUsageService.MODULE_DEMO,
+                                            config != null ? config.getProvider() : null,
+                                            config != null ? config.getModel() : null,
+                                            errUsage,
+                                            requestId)
+                                    .subscribe(
+                                            saved -> {},
+                                            err -> log.warn("异常终止补记 llm_usage 失败: {}",
+                                                    SensitiveDataSanitizer.sanitize(err.getMessage())));
+                        }
+                    }
+                    if (!(e instanceof AccessDeniedException) && !(e instanceof ResponseStatusException)) {
+                        if (errorWeakSignalReported.compareAndSet(false, true)) {
+                            captureWeakSignalSafely(buildWeakSignalCommand(
+                                    userId, req, demoId, requestId, partialOutput,
+                                    finalRagMetric, toolCallCounts, routePlan, true));
+                        }
+                    }
                 });
 
+        List<ServerSentEvent<String>> leadingEvents = new ArrayList<>();
         if (warnings != null && !warnings.isEmpty()) {
-            List<ServerSentEvent<String>> warnEvents = warnings.stream()
-                    .filter(w -> w != null && !w.isBlank())
-                    .map(w -> ServerSentEvent.<String>builder().event("warning").data(w).build())
-                    .toList();
-            if (!warnEvents.isEmpty()) {
-                agentFlux = Flux.fromIterable(warnEvents).concatWith(agentFlux);
+            for (String w : warnings) {
+                if (w != null && !w.isBlank()) {
+                    leadingEvents.add(ServerSentEvent.<String>builder().event("warning").data(w).build());
+                }
             }
+        }
+        if (routeEvent != null) {
+            leadingEvents.add(routeEvent);
+        }
+        if (!leadingEvents.isEmpty()) {
+            agentFlux = Flux.fromIterable(leadingEvents).concatWith(agentFlux);
         }
 
         return agentFlux.doOnNext(event -> {
@@ -382,13 +983,14 @@ public class DemoService {
             case TOOL_CALL -> "tool_call";
             case TOOL_RESULT -> "tool_result";
             case SOURCES -> "sources";
+            case WARNING -> "warning";
             case TEXT -> "text";
             case DONE -> "done";
             case ERROR -> "error";
         };
         String data = switch (chunk.getType()) {
             case TOOL_CALL -> chunk.getFunctionName() + ":" + chunk.getArguments();
-            case ERROR, TEXT, THOUGHT, TOOL_RESULT, SOURCES -> chunk.getContent();
+            case ERROR, WARNING, TEXT, THOUGHT, TOOL_RESULT, SOURCES -> chunk.getContent();
             case DONE -> "[DONE]";
         };
         return ServerSentEvent.<String>builder()
@@ -398,16 +1000,34 @@ public class DemoService {
     }
 
     /**
-     * 正常完成时在 boundedElastic 线程持久化 Demo 与可选 RAG 指标（绝不在取消时调用）
+     * 正常完成时在 boundedElastic 线程持久化 Demo、真实 Token 用量、可选 RAG 指标，
+     * 并异步触发线上弱信号评测入箱钩子（绝不在取消时调用）。
      */
     private void persistCompletedDemo(UUID userId,
                                       GenerateDemoRequest req,
+                                      UserAiConfig config,
                                       String fullOutput,
                                       UUID demoId,
                                       RagMetric finalRagMetric,
-                                      Map<String, AtomicInteger> toolCallCounts) {
-        saveDemoSync(userId, req, fullOutput, demoId);
-        log.info("Demo 已保存（正常完成）: demoId={}", demoId);
+                                      Map<String, AtomicInteger> toolCallCounts,
+                                      RoutePlan routePlan,
+                                      LlmUsageCapture.UsageSnapshot resolvedUsage,
+                                      boolean shouldRecordUsage,
+                                      String requestId) {
+        int totalTokens = resolvedUsage != null ? resolvedUsage.totalTokens() : 0;
+        saveDemoSync(userId, req, fullOutput, demoId, totalTokens);
+        log.info("Demo 已保存（正常完成）: demoId={}, totalTokens={}, estimated={}",
+                demoId, totalTokens, resolvedUsage != null && resolvedUsage.estimated());
+
+        if (shouldRecordUsage && llmUsageService != null && resolvedUsage != null && !resolvedUsage.isEmpty()) {
+            llmUsageService.recordUsageSync(
+                    userId,
+                    LlmUsageService.MODULE_DEMO,
+                    config != null ? config.getProvider() : null,
+                    config != null ? config.getModel() : null,
+                    resolvedUsage,
+                    requestId);
+        }
 
         if (finalRagMetric != null) {
             try {
@@ -420,6 +1040,81 @@ public class DemoService {
                 log.warn("保存 RAG 指标失败: {}", e.getMessage());
             }
         }
+
+        captureWeakSignalSafely(buildWeakSignalCommand(
+                userId, req, demoId, requestId, fullOutput,
+                finalRagMetric, toolCallCounts, routePlan, false));
+    }
+
+    private EvalBadcaseService.WeakSignalCommand buildWeakSignalCommand(
+            UUID userId,
+            GenerateDemoRequest req,
+            UUID demoId,
+            String requestId,
+            String answer,
+            RagMetric ragMetric,
+            Map<String, AtomicInteger> toolCallCounts,
+            RoutePlan routePlan,
+            boolean errorTerminated) {
+        Boolean rerankUsed = ragMetric != null ? ragMetric.getRerankUsed() : null;
+        Double maxRerankScore = (ragMetric != null && Boolean.TRUE.equals(ragMetric.getRerankUsed()))
+                ? ragMetric.getMaxSimilarity()
+                : null;
+        Integer bm25Count = ragMetric != null ? ragMetric.getBm25Count() : null;
+        Double avgSimilarity = ragMetric != null ? ragMetric.getAvgSimilarity() : null;
+        int totalToolCalls = sumToolCalls(toolCallCounts);
+        boolean routerGrayZone = routePlan != null
+                && (routePlan.isGrayZone() || routePlan.getTier() == RoutePlan.RouteTier.FALLBACK);
+
+        Map<String, Object> kbScope = new LinkedHashMap<>();
+        kbScope.put("language", (req != null && req.getLanguage() != null && !req.getLanguage().isBlank())
+                ? req.getLanguage() : "typescript");
+
+        return EvalBadcaseService.WeakSignalCommand.builder()
+                .userId(userId)
+                .kbId(req != null ? req.getKbId() : null)
+                .demoId(demoId)
+                .requestId(requestId)
+                .query(req != null ? req.getPrompt() : null)
+                .answer(answer)
+                .kbScope(kbScope)
+                .rerankUsed(rerankUsed)
+                .maxRerankScore(maxRerankScore)
+                .bm25Count(bm25Count)
+                .avgSimilarity(avgSimilarity)
+                .toolCallCount(totalToolCalls)
+                .routerGrayZone(routerGrayZone)
+                .errorTerminated(errorTerminated)
+                .build();
+    }
+
+    private void captureWeakSignalSafely(EvalBadcaseService.WeakSignalCommand cmd) {
+        EvalBadcaseService service = this.evalBadcaseService;
+        if (service == null || cmd == null || cmd.getUserId() == null) {
+            return;
+        }
+        try {
+            service.captureWeakSignalAsync(cmd);
+        } catch (Exception e) {
+            log.warn("触发弱信号评测入箱失败（已静默忽略）: {}", SensitiveDataSanitizer.sanitize(e.getMessage()));
+        }
+    }
+
+    private static int sumToolCalls(Map<String, AtomicInteger> toolCallCounts) {
+        if (toolCallCounts == null || toolCallCounts.isEmpty()) {
+            return 0;
+        }
+        int total = 0;
+        for (AtomicInteger count : toolCallCounts.values()) {
+            if (count != null) {
+                total += Math.max(0, count.get());
+            }
+        }
+        return total;
+    }
+
+    private static String extractRequestId(RequestTiming timing) {
+        return timing != null ? timing.snapshot("SUCCESS", null, null, null).requestId() : null;
     }
 
     private ServerSentEvent<String> errorEvent(String message) {
@@ -440,7 +1135,7 @@ public class DemoService {
                 : "ON_ERROR".equals(signalName) ? "ERROR" : "SUCCESS");
     }
 
-    private void saveDemoSync(UUID userId, GenerateDemoRequest req, String output, UUID demoId) {
+    private void saveDemoSync(UUID userId, GenerateDemoRequest req, String output, UUID demoId, int totalTokens) {
         try {
             String title = generateTitle(req.getPrompt());
 
@@ -457,7 +1152,7 @@ public class DemoService {
 
             String[] tags = extractKeywords(req.getPrompt(), title);
             demo.setTags(tags);
-            demo.setTokensUsed(estimateTokens(output));
+            demo.setTokensUsed(Math.max(0, totalTokens));
             demo.setCreatedAt(Instant.now());
 
             demoMapper.insert(demo);
@@ -768,37 +1463,63 @@ public class DemoService {
         return prompt.length() <= 30 ? prompt : prompt.substring(0, 30) + "...";
     }
 
-    private int estimateTokens(String text) {
-        if (text == null || text.isEmpty()) return 0;
-        return (int) (text.length() * 1.5);
-    }
-
     // ==================== 统计指标 ====================
 
     /**
-     * 获取用户近 7 天的 Token 消耗统计
+     * 获取用户近 7 天的 LLM Token 消耗统计：
+     * 优先基于统一 llm_usage 表；同时对 llm_usage 启用前（earliestUsageAt 之前）的存量 demos.tokens_used
+     * 做无重复平滑兼容，避免升级 V24 后历史消耗在设置页清零。
      */
     public List<AiConfigResponse.TokenUsage> getTokenUsage(UUID userId) {
-        Instant sevenDaysAgo = Instant.now().minus(Duration.ofDays(7));
-        List<Demo> demos = demoMapper.selectList(
-                new LambdaQueryWrapper<Demo>()
-                        .eq(Demo::getUserId, userId)
-                        .ge(Demo::getCreatedAt, sevenDaysAgo)
-                        .orderByAsc(Demo::getCreatedAt));
+        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+        Instant now = Instant.now();
+        Instant sevenDaysAgo = now.minus(Duration.ofDays(7));
 
         Map<String, Long> dailyUsage = new LinkedHashMap<>();
-        for (int i = 6; i >= 0; i--) {
-            String date = Instant.now().minus(Duration.ofDays(i))
-                    .atZone(java.time.ZoneId.systemDefault())
-                    .toLocalDate().toString();
-            dailyUsage.put(date, 0L);
+        if (llmUsageService != null) {
+            List<AiConfigResponse.TokenUsage> fromLlmUsage = llmUsageService.getUserDailyUsageSync(userId, 7);
+            if (fromLlmUsage != null) {
+                for (AiConfigResponse.TokenUsage item : fromLlmUsage) {
+                    if (item != null && item.getDate() != null) {
+                        dailyUsage.put(item.getDate(), item.getTokens());
+                    }
+                }
+            }
+        }
+        if (dailyUsage.isEmpty()) {
+            for (int i = 6; i >= 0; i--) {
+                String date = now.minus(Duration.ofDays(i)).atZone(zone).toLocalDate().toString();
+                dailyUsage.put(date, 0L);
+            }
         }
 
-        for (Demo demo : demos) {
-            String date = demo.getCreatedAt()
-                    .atZone(java.time.ZoneId.systemDefault())
-                    .toLocalDate().toString();
-            dailyUsage.merge(date, demo.getTokensUsed() != null ? demo.getTokensUsed().longValue() : 0L, Long::sum);
+        if (userId != null) {
+            // 仅合入早于用户首条 llm_usage 记录之前的存量 demos（无 llm_usage 记录时合入全部近 7 天 demos）
+            Instant earliestLlmUsageAt = llmUsageService != null
+                    ? llmUsageService.getEarliestUsageTimeSync(userId)
+                    : null;
+            if (earliestLlmUsageAt == null || earliestLlmUsageAt.isAfter(sevenDaysAgo)) {
+                LambdaQueryWrapper<Demo> legacyQuery = new LambdaQueryWrapper<Demo>()
+                        .eq(Demo::getUserId, userId)
+                        .ge(Demo::getCreatedAt, sevenDaysAgo)
+                        .orderByAsc(Demo::getCreatedAt);
+                if (earliestLlmUsageAt != null) {
+                    legacyQuery.lt(Demo::getCreatedAt, earliestLlmUsageAt);
+                }
+                List<Demo> legacyDemos = demoMapper.selectList(legacyQuery);
+                if (legacyDemos != null) {
+                    for (Demo demo : legacyDemos) {
+                        if (demo == null || demo.getCreatedAt() == null) {
+                            continue;
+                        }
+                        String date = demo.getCreatedAt().atZone(zone).toLocalDate().toString();
+                        long tokens = demo.getTokensUsed() != null ? demo.getTokensUsed().longValue() : 0L;
+                        if (tokens > 0 && dailyUsage.containsKey(date)) {
+                            dailyUsage.merge(date, tokens, Long::sum);
+                        }
+                    }
+                }
+            }
         }
 
         return dailyUsage.entrySet().stream()

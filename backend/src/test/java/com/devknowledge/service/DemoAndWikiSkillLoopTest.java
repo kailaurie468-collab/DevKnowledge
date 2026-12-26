@@ -265,7 +265,7 @@ class DemoAndWikiSkillLoopTest {
                     .block(Duration.ofSeconds(3));
 
             assertThat(events).extracting(ServerSentEvent::event)
-                    .containsExactly("sources", "text", "done");
+                    .containsExactly("sources", "text", "metadata", "done");
             assertThat(events.get(0).data()).contains("\"sourceType\":\"wiki\"");
             assertThat(events.get(0).data()).contains("concepts/reactive-state.md");
 
@@ -280,9 +280,34 @@ class DemoAndWikiSkillLoopTest {
             assertThat(sysPrompt).contains("React 状态组件规范");
             assertThat(sysPrompt).contains("定义 Store 类型与初始状态");
 
-            // 验证完成态正常保存 Demo，且绝不写入 rag_metrics
-            verify(demoMapper).insert(any(Demo.class));
+            // 验证完成态正常保存 Demo、通过 metadata 直传一致 demoId，且绝不写入 rag_metrics
+            ArgumentCaptor<Demo> demoCaptor = ArgumentCaptor.forClass(Demo.class);
+            verify(demoMapper).insert(demoCaptor.capture());
+            assertThat(events.get(2).data()).isEqualTo("{\"demoId\":\"" + demoCaptor.getValue().getId() + "\"}");
             verify(ragMetricMapper, never()).insert(any(RagMetric.class));
+        }
+
+        @Test
+        @DisplayName("ReActAgent 发出 AiChunk.warning（长度截断告警）时正确透传为 SSE warning 事件")
+        void forwardsWarningChunkToSseEvent() {
+            when(aiConfigService.getActiveDecryptedConfig(userId)).thenReturn(Mono.just(decryptedConfig));
+            when(reactAgent.run(anyString(), anyString(), anyList(), anyMap(), any(), anyInt(), any()))
+                    .thenReturn(Flux.just(
+                            AiChunk.text("const part = 1;"),
+                            AiChunk.warning("模型单次输出已达到长度上限（finish_reason=length）"),
+                            AiChunk.done()));
+
+            GenerateDemoRequest req = new GenerateDemoRequest();
+            req.setPrompt("生成超长组件");
+            req.setRetrievalSource("none");
+
+            List<ServerSentEvent<String>> events = demoService.generateDemo(userId, req)
+                    .collectList()
+                    .block(Duration.ofSeconds(3));
+
+            assertThat(events).extracting(ServerSentEvent::event)
+                    .containsExactly("text", "warning", "metadata", "done");
+            assertThat(events.get(1).data()).contains("finish_reason=length");
         }
     }
 

@@ -1,6 +1,7 @@
 package com.devknowledge.service.ai;
 
 import com.devknowledge.dto.KbChunkSearchResult;
+import com.devknowledge.dto.LinkSearchResult;
 import com.devknowledge.service.KbService;
 import com.devknowledge.service.KnowledgeService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -10,19 +11,28 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 
-import java.util.*;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * Demo 生成工具提供者
- * 将工具定义（AiFunction）和响应式执行逻辑（ToolHandler）封装在一起，
- * 全程非阻塞返回 Mono，严禁在 Reactor / Netty 线程调用 block()。
+ * <p>
+ * 将工具定义（{@link AiFunction}）和响应式执行逻辑（{@link ToolHandler}）封装在一起，
+ * 全程非阻塞返回 {@link Mono}，严禁在 Reactor / Netty 线程调用 {@code block()}。
+ * <ul>
+ *     <li>{@code search_knowledge_links}：基础常驻非阻塞工具，基于 UnifiedTextPreprocessor + simple tsvector + pg_trgm 检索框架知识库链接；</li>
+ *     <li>{@code search_kb}：用户选择私有知识库时按需挂载的非阻塞混合检索工具。</li>
+ * </ul>
  */
 @Component
 public class DemoToolProvider {
 
     private static final Logger log = LoggerFactory.getLogger(DemoToolProvider.class);
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private static final int MAX_LINK_RESULTS = 8;
 
+    private final ObjectMapper objectMapper = new ObjectMapper();
     private final KnowledgeService knowledgeService;
     private final KbService kbService;
 
@@ -33,37 +43,29 @@ public class DemoToolProvider {
 
     // ==================== 工具定义 ====================
 
-    /** 搜索公共知识链接 */
-    private static final AiFunction SEARCH_LINKS = new AiFunction(
-            "search_links",
-            "搜索框架文档链接，获取官方文档和最佳实践",
+    /** 搜索知识库链接（已切入 UnifiedTextPreprocessor 中文+代码双轨分词 + pg_trgm 模糊兜底） */
+    private static final AiFunction SEARCH_KNOWLEDGE_LINKS = new AiFunction(
+            "search_knowledge_links",
+            "搜索官方框架文档与最佳实践知识链接（支持中文技术术语、代码标识符及可选框架筛选）",
             """
             {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "搜索关键词，如 'useEffect' 或 '表单验证'" }
+                    "query": {
+                        "type": "string",
+                        "description": "搜索关键词，支持中英文技术词或 API 名称，如 'useEffect'、'表单管理'、'Jetpack Compose'"
+                    },
+                    "framework": {
+                        "type": "string",
+                        "description": "可选框架 slug 过滤，如 'react'、'vue'、'spring-boot'、'android'、'nextjs'"
+                    }
                 },
                 "required": ["query"]
             }
             """
     );
 
-    /** 获取框架信息 */
-    private static final AiFunction GET_FRAMEWORK_INFO = new AiFunction(
-            "get_framework_info",
-            "获取指定框架的基本信息和官方文档地址",
-            """
-            {
-                "type": "object",
-                "properties": {
-                    "slug": { "type": "string", "description": "框架标识，如 'react'、'vue'、'spring-boot'" }
-                },
-                "required": ["slug"]
-            }
-            """
-    );
-
-    /** 搜索用户知识库 */
+    /** 搜索用户私有知识库 */
     private static final AiFunction SEARCH_KB = new AiFunction(
             "search_kb",
             "搜索用户知识库中的文档内容，获取私有知识和参考资料",
@@ -81,87 +83,110 @@ public class DemoToolProvider {
     // ==================== 工具组装 ====================
 
     /**
-     * 构建基础工具列表（默认不开启外部公共链接工具）
+     * 构建基础工具列表（重新注册 search_knowledge_links 非阻塞工具）
      */
     public List<AiFunction> getBaseTools() {
-        return List.of();
+        return List.of(SEARCH_KNOWLEDGE_LINKS);
     }
 
     /**
-     * 构建基础工具处理器
+     * 构建基础工具响应式处理器映射
      */
     public Map<String, ToolHandler> getBaseHandlers() {
-        return new HashMap<>();
+        Map<String, ToolHandler> handlers = new HashMap<>();
+        handlers.put(SEARCH_KNOWLEDGE_LINKS.name(), buildSearchKnowledgeLinksHandler());
+        return handlers;
     }
 
     /**
-     * 构建知识库工具（可选，用户选择知识库时才注入）
+     * 获取知识库链接工具定义
+     */
+    public AiFunction getKnowledgeLinksTool() {
+        return SEARCH_KNOWLEDGE_LINKS;
+    }
+
+    /**
+     * 获取知识库链接响应式工具处理器
+     */
+    public ToolHandler getKnowledgeLinksHandler() {
+        return buildSearchKnowledgeLinksHandler();
+    }
+
+    /**
+     * 构建用户私有知识库工具（可选，用户选择知识库时才注入）
      */
     public AiFunction getKbTool() {
         return SEARCH_KB;
     }
 
     /**
-     * 构建知识库响应式工具处理器
+     * 构建用户私有知识库响应式工具处理器
      */
     public ToolHandler getKbHandler(UUID userId, UUID kbId) {
         return buildSearchKbHandler(userId, kbId);
     }
 
-    // ==================== Handler 实现（纯响应式，无 block） ====================
+    // ==================== Handler 实现（纯响应式，零 block()） ====================
 
-    private ToolHandler buildSearchLinksHandler() {
+    private ToolHandler buildSearchKnowledgeLinksHandler() {
         return argumentsJson -> Mono.defer(() -> {
-            String query = extractJsonString(argumentsJson, "query");
-            if (query.isBlank()) {
-                return Mono.just("未找到相关文档");
+            String query = extractJsonString(argumentsJson, "query").trim();
+            String framework = extractJsonString(argumentsJson, "framework").trim();
+            if (query.isEmpty()) {
+                return Mono.just("未找到相关知识链接");
             }
-            log.info("工具 search_links 执行，queryLength={}", query.length());
-            return knowledgeService.searchLinks(query)
+            log.info("工具 search_knowledge_links 执行，queryLength={}, hasFramework={}",
+                    query.length(), !framework.isEmpty());
+
+            Mono<List<LinkSearchResult>> searchMono = framework.isEmpty()
+                    ? knowledgeService.searchLinks(query)
+                    : knowledgeService.searchLinks(query, framework);
+
+            if (searchMono == null) {
+                return Mono.just("未找到相关知识链接");
+            }
+
+            return searchMono
                     .map(results -> {
                         if (results == null || results.isEmpty()) {
-                            return "未找到相关文档";
+                            return "未找到相关知识链接";
                         }
                         StringBuilder sb = new StringBuilder();
-                        for (var r : results) {
-                            sb.append("- ").append(r.getLink().getTitle())
-                                    .append(": ").append(r.getLink().getUrl());
-                            if (r.getLink().getDescription() != null) {
-                                sb.append(" (").append(r.getLink().getDescription()).append(")");
+                        int count = 0;
+                        for (LinkSearchResult r : results) {
+                            if (r == null || r.getLink() == null) {
+                                continue;
+                            }
+                            if (count >= MAX_LINK_RESULTS) {
+                                break;
+                            }
+                            LinkSearchResult.LinkInfo link = r.getLink();
+                            String fwName = (r.getFrameworkName() != null && !r.getFrameworkName().isBlank())
+                                    ? r.getFrameworkName()
+                                    : "文档";
+                            String fullUrl = link.getUrl() != null ? link.getUrl() : "";
+                            if (link.getAnchor() != null && !link.getAnchor().isBlank() && !fullUrl.contains("#")) {
+                                fullUrl = fullUrl + "#" + link.getAnchor().trim();
+                            }
+                            sb.append("- [").append(fwName).append("] ")
+                                    .append(link.getTitle() != null ? link.getTitle() : "未命名链接")
+                                    .append(": ").append(fullUrl);
+                            if (link.getDescription() != null && !link.getDescription().isBlank()) {
+                                sb.append(" — ").append(link.getDescription().trim());
+                            }
+                            if (link.getTags() != null && link.getTags().length > 0) {
+                                sb.append(" (标签: ").append(String.join(", ", link.getTags())).append(")");
                             }
                             sb.append("\n");
+                            count++;
                         }
-                        return sb.toString();
+                        return count == 0 ? "未找到相关知识链接" : sb.toString();
                     })
-                    .defaultIfEmpty("未找到相关文档");
-        }).onErrorResume(e -> Mono.just("搜索失败: " + e.getMessage()));
-    }
-
-    private ToolHandler buildGetFrameworkInfoHandler() {
-        return argumentsJson -> Mono.defer(() -> {
-            String slug = extractJsonString(argumentsJson, "slug");
-            if (slug.isBlank()) {
-                return Mono.just("未找到框架");
-            }
-            log.info("工具 get_framework_info 执行，slug={}", slug);
-            return knowledgeService.searchLinks(slug)
-                    .map(results -> {
-                        if (results == null || results.isEmpty()) {
-                            return "未找到框架: " + slug;
-                        }
-                        StringBuilder sb = new StringBuilder();
-                        for (var r : results) {
-                            sb.append("- ").append(r.getLink().getTitle())
-                                    .append(": ").append(r.getLink().getUrl());
-                            if (r.getLink().getDescription() != null) {
-                                sb.append(" (").append(r.getLink().getDescription()).append(")");
-                            }
-                            sb.append("\n");
-                        }
-                        return sb.toString();
-                    })
-                    .defaultIfEmpty("未找到框架: " + slug);
-        }).onErrorResume(e -> Mono.just("获取框架信息失败: " + e.getMessage()));
+                    .defaultIfEmpty("未找到相关知识链接");
+        }).onErrorResume(e -> {
+            log.warn("工具 search_knowledge_links 执行失败: {}", e.getMessage());
+            return Mono.just("知识链接搜索失败: " + e.getMessage());
+        });
     }
 
     private ToolHandler buildSearchKbHandler(UUID userId, UUID kbId) {
