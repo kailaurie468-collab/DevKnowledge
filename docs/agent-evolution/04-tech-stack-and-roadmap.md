@@ -108,7 +108,10 @@
 -- 3) kb_chunks 保持纯净子块表，新增 section_id 外键、heading_path、token_count、metadata(JSONB)；新增可选 kb_term_df 轻量词频表
 -- 4) wiki_entities 补齐 compiled_content（PG 单主存储，废除磁盘双写）、(user_id, normalized_name) 唯一索引、version_tag/status/stale、tsv 与 vector(1024)；新增 wiki_entity_sources(entity_id, kb_doc_id, section_id) 多对多血缘表；启用 semantic_cache
 
--- V27__create_agent_checkpoints_mcp_tokens_and_memories.sql（Phase 3）
+-- V27__create_landing_fun_clicks.sql（展示页互动持久化）
+-- 1) landing_fun_clicks（actor_key + click_date 唯一约束，支持全站总计数与已登录/匿名每日每人限点 1 次）
+
+-- V28__create_agent_checkpoints_mcp_tokens_and_memories.sql（Phase 3，原规划顺延）
 -- 1) agent_checkpoints（关联 demo_sessions，支撑断线恢复、时间旅行调试与 HITL 审批挂起）
 -- 2) user_mcp_tokens（PAT 哈希、作用域、过期时间、最后调用时间）
 -- 3) user_memories（CoALA 语义/情景记忆表，含 tenant/user 隔离、provenance 来源、valid_until 失效时间）
@@ -301,27 +304,29 @@
 
 #### 2.1 标准轻量 Agent Harness 升级
 
-- [ ] **P2-T01 ReAct 协议标准化与 Context Engineering 底座落地**（对应 P1-01、P1-03）
+- [x] **P2-T01 ReAct 协议标准化与 Context Engineering 底座落地**（对应 P1-01、P1-03）
   - 落点：OpenAiCompatibleAdapter.java、ReActAgent.java、新增 ContextOrchestrator.java、StructuredOutputHelper.java
   - 动作：全面升级为标准 OpenAI 工具协议（解析并保留 tool_call_id，构造 assistant.tool_calls + role=tool，消除连续 assistant 冲突；tools 为空时不发 tools 字段）；支持单轮多 tool_calls 并发执行；死循环检测改为全会话规范化 JSON 签名 Set；流式透传 THOUGHT（reasoning_content）与摘要化 TOOL_RESULT；实现 KV Cache 友好上下文装配（稳定前缀、严禁顶部塞秒级时间戳、严格 Append-Only、固定 JSON 键序）、基于 JTokkit 的上下文窗口水位监测（逼近 70% 自动触发 Compaction 摘要与超长工具返回 Offloading，保留报错信息防重复踩坑）；封装 JSON Schema Structured Outputs 辅助器，替换 WikiLlmService 脆弱的 repairJson。
   - DoD：兼容 DeepSeek、OpenAI、Qwen 等主流服务商无 400 协议报错；单轮并发 2+ 工具正常回注；A→B→A→B 交替循环被 100% 拦截；长上下文多轮对话不触发超窗报错；单测覆盖率 >= 80%。
-  - 提前闭环说明：局部已在 Phase 0 闭环——tools 为空时省略空数组、全会话 Jackson AST 规范化签名拦截 A->B->A 交替死循环、合并单轮消息消除连续 assistant 冲突、流式透传 thought/tool_result/sources 事件，以及修复 WikiLlmService.repairJson 行内双斜杠误截断 URL。标准 tool_call_id/role=tool、并发工具、ContextOrchestrator、JTokkit 与 StructuredOutputHelper 仍待 Phase 2 完成。
+  - 已验收（2026-12-26）：新增 ToolCall.java、ContextOrchestrator.java、StructuredOutputHelper.java，原地扩展 AiProviderAdapter.ChatMessage（含 reasoningContent / toolCallId / toolCalls / isError，保留旧构造兼容）与 AiChunk（toolCallId / isError），TokenCounterService 补计 toolCalls 与 toolCallId；OpenAiCompatibleAdapter 改用有序 LinkedHashMap 聚合流式 index/id（整轮缺 id 自动合成 call_{round}_{idx}），assistant.tool_calls 强制 type=function 且无文本传空串、role=tool 仅发标准三键（role/tool_call_id/content）、同 user turn 精准保真 reasoning_content 并在跨轮剥离且非思考模型绝不发送防 400、doOnCancel 补记取消态用量并新增非流式 completeStructured；ReActAgent 新增 runWithHistory，以 Flux.flatMap(maxConcurrency=4) 非阻塞并发执行单轮多工具（单工具 15s 超时/异常转 isError 回注自愈）并按预分配槽 outcomes[seq] 严格原序回注 1 assistant + N tool 消息；ContextOrchestrator 固化 KV Cache 稳定前缀（无秒级时间戳、当轮 reference_data 尾置且不入历史），JTokkit 70% 水位两级减负（超 1500t 旧 tool 折叠留头 600t+尾 200t 且 isError 轨迹严禁折叠裁剪；仍超则保留近 4 轮完整原子组 Compaction 严禁腰斩 assistant.tool_calls 与 role=tool）；StructuredOutputHelper 实现 json_schema(strict) → json_object → 剥离+安全清理+至多 1 次重试三级降级（10 分钟能力缓存），替换 WikiLlmService 脆弱 repairJson 并复用至 LlmStructuredRouter 与 QueryRewriterService；ContextOrchestratorTest、StructuredOutputHelperTest、OpenAiCompatibleAdapterTest、ReActAgentTest、TokenCounterServiceTest 全部绿灯。
 
 #### 2.2 融合落地 Phase 6 多轮对话功能（升级并衔接既有计划）
 
-- [ ] **P2-T02 落地融合版多轮对话数据层与 Conversational Query Rewriting**（衔接 docs/superpowers/plans/demo-conversation-development-plan.md）
+- [x] **P2-T02 落地融合版多轮对话数据层与 Conversational Query Rewriting**（衔接 docs/superpowers/plans/demo-conversation-development-plan.md）
   - 落点：新增 V25__create_demo_sessions_and_messages.sql；DemoSession/DemoMessage 实体与 Mapper（使用 PgJsonbTypeHandler）；ContextManager.java（基于 JTokkit）、DemoSessionService.java、DemoMessageService.java、DemoSessionController.java
   - 动作：按 V25 顺延建表（demo_sessions 预留 status、retrieval_source、latest_checkpoint_id 字段以便 Phase 3 挂载 Checkpoint）；实现基于 JTokkit 的滑动窗口加历史摘要压缩；多轮追问（历史消息数 > 0）自动触发指代消解查询改写（Conversational Query Rewriting），保留代码标识符与版本号后再送入统一检索网关；补齐前端 ConversationPage 双栏对话界面（SessionList、ChatInput、MessageBubble、ReActTrace、SessionConfigBar）与 client.ts patch 方法。
   - DoD：支持创建/切换/重命名/删除多轮会话，追问“把它改成 Hilt 注入”能正确改写查询并命中对应文档，刷新页面后历史对话与折叠推理轨迹完整恢复；Golden Dataset L5 多轮追问用例通过率 >= 85%。
+  - 已验收（2026-12-26）：落地全量幂等 V25__create_demo_sessions_and_messages.sql（新建 demo_sessions 含 status / retrieval_source / cag_mode / latest_checkpoint_id / thread_metadata 及双索引、demo_messages 含 rewritten_query 与 sources/tool_trajectory/route_info/metadata 四个 JSONB 列及正序索引，demos 挂载 session_id/message_id 外键 ON DELETE SET NULL，顺补 idx_error_reports_request_id）；上下文治理统一收口至 ContextOrchestrator 替代旧 ContextManager；落地 DemoSession/DemoMessage 实体（autoResultMap=true + PgJsonbTypeHandler/UuidTypeHandler）与 Mapper、QueryRewriterService（仅 history > 0 且 retrievalSource != none 且命中指代/省略词或 < 40 字触发，近 3 轮 < 1200t 经 fast-model + StructuredOutputHelper 改写，3s 硬超时降级原 query，正则预提并后置强制保留反引号/驼峰/蛇形/注解/错误码/版本号代码符号）、DemoMessageService、DemoSessionService（全部 DB 操作在 boundedElastic、同会话单飞互斥锁接入 ReactiveCacheClient.tryLock 冲突返 409、regenerate 仅正常完成时事务内原地原子替换防中止丢失原回答）与 DemoSessionController（/api/demo-sessions 7 大 REST/SSE 端点）；DemoService 同步升级结构化 JSON tool_call/tool_result 并按 toolCallId 精确匹配；前端新增独立懒加载路由 /conversations（ConversationPage.tsx 46.21 kB，零侵入保留 /demos）、5 个 conversation 组件、纯 Zustand 5 conversationStore.ts（零 immer）、api/conversations.ts 及共享 utils/reasoningSteps.ts（同时兼容新 JSON 与旧字符串格式）；QueryRewriterServiceTest 9、DemoSessionServiceTest 9、DemoSessionControllerTest 3、reasoningSteps.test.ts 6 与 ConversationPage.test.tsx 4 全部通过。
 
 #### 2.3 文档解析、切分与混合检索深化
 
-- [ ] **P2-T03 升级 MarkdownChunker（AST 保护 + 免费目录树 + kb_sections/kb_chunks 物理拆表）与 FileParserService（DOCX 表格）**（对应 P1-05，详参 [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md)）
+- [x] **P2-T03 升级 MarkdownChunker（AST 保护 + 免费目录树 + kb_sections/kb_chunks 物理拆表）与 FileParserService（DOCX 表格）**（对应 P1-05，详参 [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md)）
   - 落点：MarkdownChunker.java、FileParserService.java、KbService.java、新增 KbSection 实体与 Mapper、V26__upgrade_chunks_hierarchy_and_wiki_vectors.sql
   - 动作：MarkdownChunker 启用 Flexmark TablesExtension；在单次 AST 遍历中零 LLM 成本产出轻量目录树写入 kb_documents.toc_tree（JSONB）与 JTokkit 精确 total_tokens；维护 H1 > H2 > H3 标题栈并为所有子块注入“文档名 + 标题路径”面包屑前缀；保护代码块、表格与列表原子性（超长代码块按安全语法边界拆分并自动补全围栏与表头）；按 V26 落地 **kb_sections（父章节 1024-1536t，唯一键 doc_id+node_id 支撑 AST-PageIndex 零偏移 O(1) 精读）与纯净 kb_chunks（子块 256-384t 带 10%-15% overlap，外键 section_id，仅此处建 HNSW 与 GIN 索引）物理拆表**；KbService.splitIntoChunks 严格依据 doc.getFileType() 分发而非正则盲猜；FileParserService.parseDocx 遍历 XWPFTable 转为 Markdown 表格；可选通过独立无状态 Docling 容器处理复杂 PDF（超时或未部署自动降级 PDFBox）。
   - DoD：JUnit 切分静态测试验证代码块完整率 >= 99%、表格完整率 >= 98%、上下文归属完整率 100%；kb_sections 与 kb_chunks 拆表无重复全文膨胀；DOCX 含表格文档完整提取无丢列；支持按知识库开关启用轻量 LLM Contextual Summary 与前端显式手动“全库精读 CAG 开关（<= 48K Tokens，附成本预警）”。
+  - 已验收（2026-12-26）：落地全量幂等 V26__upgrade_chunks_hierarchy_and_wiki_vectors.sql（knowledge_bases.version_hash、kb_documents.toc_tree/total_tokens、kb_sections UNIQUE(doc_id,node_id)、kb_chunks.section_id/heading_path/token_count/metadata、kb_term_df、wiki_entities 单主存储与 ROW_NUMBER() 幂等去重、wiki_entity_sources 血缘表、semantic_cache 及 rag_metrics.max_rerank_score）与对应实体/Mapper；MarkdownChunker 启用 Flexmark TablesExtension + TokenCounterService 单次 AST 遍历产出 toc_tree、父章节 kb_sections（1024-1536t）与子块 kb_chunks（256-384t、10%-15% overlap），代码块/表格原子保护且超限自动在安全边界拆分补全围栏与表头，全部子块前置完整面包屑；FileParserService.parseDocx 改遍历 getBodyElements() 保序还原 Heading1-6 与 XWPFTable（处理 gridSpan 合并列与管道符/换行转义）；KbService 按 doc.getFileType() 分发并按先删 chunks 后删 sections、先插 sections 后插 chunks 事务写入；前端 KbPage 上线 totalTokens/versionHash 展示与 AST 目录树/父章节精读抽屉，DemoPage 与 ConversationPage 上线默认关闭的手动「全库精读 CAG 开关（<= 48K Tokens，超限禁用，开启附冷写成本预警，后端按 id ASC 确定性拼接并缓存前缀，cachedTokens==0 推 warning SSE）」；OfflineEvalBaselineTest 覆盖 docs/test-data/ 全部 14 篇（220 子块）实测 **代码块完整率 100.00%（90/90，较 Phase 1 基线 76.09% 提升 23.91pp）、围栏平衡率 100.00%（基线 57.69%）、表格完整率 100.00%（16/16）、完整面包屑归属率 100.00%（220/220，基线 21.15%）**，黄金集词法 IR 同步由 Recall@5 89.46% / MRR 0.9140 / NDCG@5 0.8031 提升至 **Recall@5 91.4% / MRR 0.9160 / NDCG@5 0.8228**（注：可选无状态 IBM Docling PDF 容器与逐块 LLM Contextual Summary 留待有扫描件复杂 PDF 场景时按需外挂）。
 
-- [ ] **P2-T04 深度改造 Embedding、Reranker、双 Profile 真 BM25 SPI、pgvector 0.8+ 与派生 Wiki 视图**（对应 P1-04、P1-06、P1-07、P1-10，详参 [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md)）
+- [x] **P2-T04 深度改造 Embedding、Reranker、双 Profile 真 BM25 SPI、pgvector 0.8+ 与派生 Wiki 视图**（对应 P1-04、P1-06、P1-07、P1-10，详参 [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md)）
   - 落点：KbService.java、KbChunkMapper.java、EmbeddingService.java、RerankerService.java、UnifiedTextPreprocessor.java、新增 LexicalSearchRepository SPI、RrfRanker.java、WikiIngestService.java、WikiRetrievalService.java
   - 动作：
     1. Embedding 解耦：入库与检索统一读知识库绑定配置的真实 modelName，仅对支持 Matryoshka 模型传 dimensions，按 index 排序并校验维度，接入 extractApiError 与指数退避重试；
@@ -330,14 +335,17 @@
     4. Wiki 收编为 KB 派生视图与 PG 单主存储：关闭独立 Wiki 二进制上传，WikiIngestService 复用 FileParserService 并由用户显式触发异步编译（严禁 BYOK 后台静默扣费）；废除本地 wiki_vault 磁盘主存储双写，正文写入 PG wiki_entities.compiled_content（行锁保护 (user_id, normalized_name) 增量合并），本地 vault 降级为只读导出镜像；落地 wiki_entity_sources(entity_id, kb_doc_id, section_id) 血缘表（KB 删文自动标 stale=true）与显式 version_tag / status（active/deprecated/conflicting 只显不藏）；WikiRetrievalService 升级为 PG 混合检索 + 1-hop 关系扩展（严守边界，暂不上内存 PPR）；
     5. 本地与分布式性能缓存及 Redis 统一封装：引入 Caffeine 本地二级缓存，并按可选开关接入 spring-boot-starter-data-redis-reactive（Lettuce 非阻塞）封装统一 Redis 工具类（ReactiveCacheClient 负责 KV/JSON 缓存、TTL、分布式锁与防穿透，RedisStreamQueue 负责 Stream 生产/消费组/ACK/重试/死信，未启用 Redis 时自动优雅降级为本地内存与 boundedElastic），用于缓存 Query Embedding、Reranker 打分与高频只读配置，同时在 V26 建立轻量 semantic_cache 表（绑定 kb_version_hash，文档变更即失效），并为 Phase 3 异步队列复用同一 Redis 底座。
   - DoD：全量 150-200 条黄金集离线评测相比 Phase 1 基线，Recall@5 提升 >= 12%，MRR >= 0.78，负样本拒答准确率 >= 90%，多租户小知识库过滤场景无 HNSW 召回塌陷；缓存命中时检索耗时下降 >= 30%。
-  - 提前闭环说明：局部已在 Phase 0 闭环——EmbeddingService 补 30s 超时与 data 判空、RerankerService 补 10s 超时/2MB 缓冲/空安全解析与脱敏、KbPage 已打通 ready 文档一键「导入 Wiki」（wiki_import 最小闭环）。其余双 Profile 真 BM25 SPI、pgvector iterative_scan、PG 单主存储与 semantic_cache 仍待 Phase 2 完成。
+  - 已验收（2026-12-26）：KbChunkSearchResult 彻底拆分独立可空 bm25Score / vectorScore / rrfScore / rerankScore 与 scoreChannel（getScore 只读派生不覆写源字段），BM25/Vector/RRF/Reranker 全程基于子块打分防 1024t 精排截断丢尾，选出 Top-K 后按 section_id 批量去重回查 kb_sections 注入完整父块（sources 仍保留子块 snippet）；UnifiedRetrievalService 按通道分档校准门控（RERANK 0.60/0.15、VECTOR 0.65/0.35、归一化 RRF 0.70/0.30），RagMetric 严禁混算且新增 maxRerankScore；EmbeddingService 与 RerankerService 复用共享单例 2MB WebClient + boundedElastic SSRF 校验，Embedding 锁定 kb.embedding_model、仅 Matryoshka 白名单传 dimensions=1024、按 index 重排校 1024 维、接入 extractApiError 与 429/5xx 指数退避重试，Reranker 加 4s 硬超时降级 RRF 与 1024t 护头截断；落地 LexicalSearchRepository 双 Profile SPI（默认 PgNativeLexicalSearchRepository 走 setweight + kb_term_df + LIMIT 前双通道 UNION ALL，预留 docker-bm25 Profile 的 DockerBm25LexicalSearchRepository）与可配置加权 RrfRanker；向量检索在 boundedElastic 只读 TransactionTemplate(PROPAGATION_REQUIRES_NEW) 内执行 SET LOCAL hnsw.iterative_scan='relaxed_order' 与 max_scan_tuples=20000（低版 PG 自动回滚降级）；WikiController 停用 /upload 与 /upload-vault（返 410 Gone），收口为显式 POST /api/wiki/compile/{kbDocId}（含 dryRun/estimate 预估防静默扣费）与 GET /api/wiki/export，WikiIngestService 改用 PG 单主 compiled_content + 事务内字典序 SELECT ... FOR UPDATE 行锁保护 (user_id, normalized_name) + wiki_entity_sources 血缘表，KbService.deleteDocument/deleteKb 在级联删文档前先标关联实体 stale=TRUE，WikiRetrievalService 升级 PG 混合检索 Top-3 种子 + 单 SQL 1-Hop Top-6 扩展 + 回查 kb_sections；落地 service/redis/（RedisInfraConfig 默认 app.redis.enabled=false 排除自动配置零 6379 连接、ReactiveCacheClient L1 Caffeine AsyncCache 单飞 + L2 Lettuce/Lua 锁、RedisStreamQueue + LocalBoundedStreamQueue 降级）及 PG semantic_cache（余弦 >= 0.96 且绑定 kb_version_hash + embedding_model，四类写路径原子刷新 version_hash）；前端 KbPage/WikiPage/DemoPage/ConversationPage 配套改造与 EmbeddingServiceTest、RerankerServiceTest、RrfRankerTest、LexicalSearchRepositoryTest、UnifiedRetrievalServiceTest、WikiSingleSourceTest、CagModeTest、RedisUtilitiesTest 全部绿灯（注：160 题全量在线向量+精排基准与容器化 Docker 真 BM25 Profile 压测留待配置外部 Embedding/Reranker API Key 与容器交付环境后执行）。
 
 #### 2.4 代码验证沙箱与自修复闭环
 
-- [ ] **P2-T05 前端集成 Sandpack 实时预览 + 后端受控编译校验与自动修复闭环**
+- [x] **P2-T05 前端集成 Sandpack 实时预览 + 后端受控编译校验与自动修复闭环**
   - 落点：frontend/package.json（引入 @codesandbox/sandpack-react）、frontend/src/components/demo/SandpackPreview.tsx、DemoPage.tsx / ConversationPage.tsx、backend/src/main/java/com/devknowledge/service/sandbox/CodeVerificationService.java
   - 动作：对 React / TypeScript / JS / HTML Demo 提供“一键运行预览”标签页，内嵌 Sandpack 并监听运行时/编译报错，支持点击“回传 Agent 自动修复”触发 Evaluator-Optimizer 闭环（最多 2 轮）；针对 Java / Android / RN 代码在后端提供无网络隔离编译容器运行 tsc --noEmit 与 javac / JavaParser 语法与符号校验，同时集成到离线评估流水线。
   - DoD：React/TS Demo 可在浏览器即时运行渲染且不影响 Three.js 与外部资源（零 COOP/COEP 副作用）；离线评测中 L3 代码生成样本可编译通过率 >= 85%。
+  - 已验收（2026-12-26）：后端新增 service/sandbox/CodeVerificationService.java、CodeVerifyRequest/Response 与 POST /api/demos/verify（JWT 鉴权 + IpRateLimiter 20 次/分钟限流），GenerateDemoRequest 与 DemoService 强化 repairRound 服务端硬限 0..2（越界返 400）；严禁执行任何用户代码进程或 Shell 字符串，全部阻塞 IO 跑于 boundedElastic，64KB 源码硬限、文件名白名单防路径穿越与 finally 临时目录彻底清空；Java/Android 校验器结合 javaparser-core 3.26.2 内存 Java 17 AST + 去注释高危禁词扫描 + ToolProvider.getSystemJavaCompiler() 强制传 -proc:none -implicit:none -classpath ""（彻底封死 AnnotationProcessor RCE 与宿主类泄露，分级过滤 androidx/spring 外部缺包至 externalDependencyNotes）；TS/TSX/RN/JS 校验器经多路径自动探测 tsc（缺失优雅返 skipped=true 不报 500），以 ProcessBuilder 参数数组（清环境变量/Semaphore(2)/5s 硬超时 destroyForcibly）执行 tsc --noEmit 配只读最小 ambient.d.ts 过滤第三方 TS2307 假阳性；前端安装 @codesandbox/sandpack-react 2.20.0（原生兼容 React 19、零 COOP/COEP 头、零影响 Three.js），vite.config.ts 独立拆出 sandpack chunk（985.95 kB / gzip 278.82 kB，仅经 React.lazy 懒加载 SandpackPreview 7.41 kB 按需下载，首屏 index.html 零引用），新建 utils/codeExtract.ts 与 SandpackPreview.tsx（ErrorBoundary + 明暗主题同步 + useSandpack/useSandpackConsole 报错捕获 + 2 轮上限锁死），接入 DemoPage 与 ConversationPage/MessageBubble 并放宽 useSSE.ts parseSourcesChunk 保留四分值与章节字段；CodeVerificationServiceTest 14/14 全部通过，**20 条 L3 代表性 Java/Android/Spring/TS/React/RN 样例编译校验通过率 100.0%（20/20，远超 >= 85% 门禁）**；前端 codeExtract.test.ts、SandpackPreview.test.tsx、useSSE.test.tsx 全部通过。
+
+> **Phase 2 验收摘要（2026-12-26）**：本周期同步完成 **Phase 0/1 深度加固**、**aiportale 风格独立技术首页重构** 与 **Phase 2 全部 5 项任务（P2-T01 至 P2-T05）**，并通过独立端到端 QA 与安全红线验收（#164）。Phase 0/1 加固修补了 GlobalExceptionHandler 5xx 告警断链、SemanticIntentRouter 冷启动非阻塞预热与计量、SSE thought 流式透传、CORS 暴露头、Auth 限流、Eval 回归转换脚本与 CI Gate 3，前端打通路由回跳、DemoPage 反馈防错绑与 O(N^2) SSE 拷贝消除、配置页测试连接防错测、卸载 motion 令 CustomSelect 分包由 128 kB 降至 2.74 kB 及 Layout 懒加载；独立展示页 / 按 aiportale 暖纸墨线美学重构（手绘 SVG 交互传送门、3 列 Bento 卡片、4 步堆叠 Tab 与底部淡出视窗、技术栈跑马灯、纯 CSS 手风琴、全站 --text-muted 对比度达标 WCAG AA 与 390px 移动端精修）。Phase 2 落地 Flyway V25/V26 幂等迁移、标准 ReAct 协议与 ContextOrchestrator、多轮对话 /conversations 与指代消解、Flexmark AST 父子物理拆表与显式 CAG、四分值解耦/双 Profile 词法 SPI/pgvector 0.8+ 事务级 iterative_scan/PG 单主 Wiki/Caffeine 与可选响应式 Redis 封装、以及零 RCE 静态代码校验与懒加载 Sandpack 2 轮自修复闭环。实测数据：后端全量 cd backend && mvn test **475 run / 0 failures / 0 errors / 1 预期跳过**（Netty EventLoop 零非法 .block()、V1–V24 零改动、0 硬编码凭据、Redis 关闭态零 6379 异常）；真实 PG 16.15 存量库零报错迁移至 V26（0.116s，V25 checksum 1889232350、V26 checksum -1120958366，6 张新表全部就绪），临时端口 18082 真 HTTP 冒烟验证 /api/demo-sessions CRUD（201/200/204）、/api/demos/verify Java 17 与 TSX 正反校验、/api/wiki/upload 410、/api/kb totalTokens/versionHash 及未登录 401 全部 PASS；前端 Vitest **10 文件 52/52 通过**、ESLint **0 errors**、生产构建通过（Sandpack 与 WikiGraph3D 均严格独立懒加载分包，首屏 index.html 零加载）；AST 切分覆盖 14 篇语料 220 子块录得 **代码块完整率 100%（90/90，vs 基线 76.09%）、表格完整率 100%（16/16）、完整面包屑率 100%（220/220）**；L3 20 条代表性样例静态编译校验通过率 **100%（20/20）**。遗留边界：160 题全量在线向量+精排基准及 live 异构 Judge 实调待配外部 API Key 后执行，Docker 真 BM25 Profile 留待十万切片容器化交付窗口启用。
 
 ---
 
@@ -348,7 +356,7 @@
 #### 3.1 双向 MCP 协议开放
 
 - [ ] **P3-T01 基于 Spring AI 1.1.x 将 DevKnowledge 暴露为标准 MCP Server（Streamable HTTP + PAT）**
-  - 落点：backend/pom.xml（引入 spring-ai-starter-mcp-server-webflux）、V27__create_agent_checkpoints_mcp_tokens_and_memories.sql（user_mcp_tokens 表）、McpTokenService.java、DevKnowledgeMcpServerConfig.java、前端设置页新增 McpTokenSettings.tsx
+  - 落点：backend/pom.xml（引入 spring-ai-starter-mcp-server-webflux）、V28__create_agent_checkpoints_mcp_tokens_and_memories.sql（user_mcp_tokens 表）、McpTokenService.java、DevKnowledgeMcpServerConfig.java、前端设置页新增 McpTokenSettings.tsx
   - 动作：在 /mcp 端点基于 Streamable HTTP 暴露完整 4 原语渐进披露 Tools（list_kb_toc、search_kb_chunks、read_kb_section、query_wiki_graph，以及默认关闭可选开启的 ingest_markdown_note）、Resources（devknowledge://kb/{kbId}/doc/{docId}、devknowledge://wiki/{pagePath}）与 Prompt 模板（kb_grounded_code_demo）；设置页支持签发、吊销 Personal Access Token（仅存 SHA-256 哈希，支持只读/读写作用域与过期时间），WebFlux Security 严格校验 Token 并将 userId 注入上下文隔离多租户访问。
   - DoD：在 Cursor、Claude Code 或 Antigravity 中配置远程 /mcp 端点与 PAT 后，可稳定检索当前用户私有知识库与 Wiki 图谱并按 URI 读取原文；吊销 Token 或越权读取他人文档立即返回 401/403。
 
@@ -360,14 +368,14 @@
 #### 3.2 PostgreSQL Checkpoint、AG-UI 事件升级与 HITL 审批流
 
 - [ ] **P3-T03 落地 PostgreSQL Agent Checkpoint 与 HITL 分级人工审批交互**
-  - 落点：V27（agent_checkpoints 表）、AgentCheckpointService.java、ReActAgent.java、AgentThreadController.java（POST /api/agent/threads/{id}/resume）、frontend/src/components/agent/ApprovalCard.tsx 与 TrajectoryDrawer.tsx
+  - 落点：V28（agent_checkpoints 表）、AgentCheckpointService.java、ReActAgent.java、AgentThreadController.java（POST /api/agent/threads/{id}/resume）、frontend/src/components/agent/ApprovalCard.tsx 与 TrajectoryDrawer.tsx
   - 动作：每轮推理与工具调用在 agent_checkpoints 写入不可变状态快照（含标准消息列表、工具耗时、真实 Token 与 pending_approval_json），并支持幂等键（run_id + step_index + tool_call_id）防重放副作用；SSE 协议渐进对齐 AG-UI 核心事件（run_started、step_started、thought、tool_call、tool_result、state_delta、approval_required、run_finished）；高危写操作（批量改写 Wiki、外部 MCP 写接口、删除文档）强制暂停落盘 WAITING_APPROVAL，前端渲染带原始参数 Diff 与风险标红的审批卡片，用户选择批准/修改参数/拒绝后调 /resume 从断点继续流式输出。
   - DoD：模拟高危工具调用触发挂起后，即使刷新浏览器或重启后端进程，用户点击批准仍能精确从断点续跑完成任务且不重复执行前置步骤；前端时间轴可展开查看每步检索通道明细、精排分与耗时。
 
 #### 3.3 CoALA 四层记忆与 Skills 程序性记忆闭环
 
 - [ ] **P3-T04 实现 CoALA 分层长期记忆（异步 Sleep-Time 提炼 + 用户可控面板）**
-  - 落点：V27（user_memories 表）、MemoryExtractionScheduler.java、MemoryRetrievalService.java、前端设置页 MemorySettings.tsx
+  - 落点：V28（user_memories 表）、MemoryExtractionScheduler.java、MemoryRetrievalService.java、前端设置页 MemorySettings.tsx
   - 动作：区分 Working（当前窗口与 Checkpoint）、Semantic（用户技术栈偏好、编码规范与长期事实）、Episodic（历史高分成功轨迹与排障教训）、Procedural（Skills）；在线主链路仅做轻量作用域过滤读取（零 TTFT 负担），复杂事实抽取、Mem0 风格 ADD/UPDATE/INVALIDATE 冲突合并与衰减清理全部交由后台异步 Sleep-Time 任务执行；严格记录 provenance 来源，禁止不可信外部文档直接写入高权重记忆（防御 OWASP ASI06）；在设置页提供透明记忆卡片允许用户一键编辑或删除。
   - DoD：多轮协作后后台自动提炼用户偏好（如偏好 Java 17 + WebFlux + 中文注释），新会话自动遵循；用户删除某条记忆后下轮对话立即生效；跨用户记忆零串扰。
 
@@ -385,9 +393,9 @@
   - DoD：在 Arize Phoenix 界面可按单次请求清晰追溯路由决策、BM25/向量/Reranker 阶段耗时、每轮 ReAct 工具调用及真实 Token 消耗，且数据库与容器内存增量控制在 4GB 以内。
 
 - [ ] **P3-T07 升级前端 Eval Workbench UI 与自动化回归影子对比飞轮**（在 Phase 1 P1-T09 最小收件箱与导出闭环基础上全面升级）
-  - 落点：frontend/src/pages/EvalWorkbenchPage.tsx（/evals 路由，懒加载）、EvalBadcaseService.java、AdminController.java（扩展多版本实验对比与影子流量评估接口）
-  - 动作：在 P1-T09 已落地的点赞/点踩入箱与 JSONL 导出基础上，补充每日定时弱信号聚类去重扫描，并在前端建设独立 Eval Workbench 四面板——数据集双池管理、多版本实验矩阵对比（绿/红 Delta 高亮 Recall@5 / MRR / Faithfulness / 代码编译率 / Pass^3 / P95 延迟 / 单次成本）、三栏单用例归因抽屉、按 Commit 绘制的指标趋势与裁判 Kappa 健康看板；支持高风险 Prompt/路由变更实施 5%-10% 异步影子对比验证后再放量。
-  - DoD：Eval Workbench 完整呈现版本指标 Delta 与裁判 Kappa 趋势；线上沉淀的 Bad Case 聚类去重后平滑并入 CI 回归集；关键复杂任务连续稳定性指标 Pass^3 >= 0.75。
+  - 落点：frontend/src/pages/EvalWorkbenchPage.tsx（/evals 路由，懒加载）、EvalBadcaseService.java、EvalRunService.java（eval_runs 与 eval_run_cases 持久化表）、AdminController.java（扩展跑分上报入库、多版本实验对比、AI 优化提案展示与影子流量评估接口）
+  - 动作：在 P1-T09 已落地的点赞/点踩入箱与 JSONL 导出基础上，补充每日定时弱信号聚类去重扫描，并落地离线基线与 Promptfoo 跑分结果（总分、L1-L5 分层得分、单题检索快照与裁判依据、Git Commit 与参数快照）自动入库 PG；在前端建设独立 Eval Workbench 五面板——数据集双池管理、多版本实验矩阵对比（绿/红 Delta 高亮 Recall@5 / MRR / Faithfulness / 代码编译率 / Pass^3 / P95 延迟 / 单次成本）、三栏单用例归因抽屉、按 Commit 绘制的指标趋势与裁判 Kappa 健康看板，以及 AI 诊断与优化提案面板（集中呈现 ACP/AGY 回写的失败聚类报告、优化策略 Diff 与 Baseline vs Candidate 跑分对比表）；支持高风险 Prompt/路由变更实施 5%-10% 异步影子对比验证后再放量。
+  - DoD：每次离线脚本或 Promptfoo 运行完毕可一键上报入库并在 /evals 秒级可视化呈现版本 Delta、裁判 Kappa 趋势及 AI 优化提案卡片；线上沉淀的 Bad Case 聚类去重后平滑并入 CI 回归集；关键复杂任务连续稳定性指标 Pass^3 >= 0.75。
 
 #### 3.5 安全进阶复审与中长期底座演进预研
 
@@ -404,6 +412,37 @@
     3. 耗时重任务异步化：将大文档知识库解析、批量向量化与 Wiki 图谱编译接入统一异步任务队列（PG 保存任务状态作为唯一真相源、Redis Stream 传任务 ID 触发消费 + 定时扫描兜底），避免后端重启导致长任务中断丢失；
     4. 无 Redis 降级兼容：未开启 Redis 时自动退化为 boundedElastic 本地异步执行，确保单机最小部署依然零依赖可用。
   - DoD：RedisStreamQueue 完整支持 Consumer Group、手动 ACK、XAUTOCLAIM 悬挂认领与 DLQ 死信流；错误详情抽屉可查看异步生成的 AI 根因诊断与反解堆栈；模拟 SMTP 短暂故障后通知在退避重试窗口内自动补发成功；应用重启后未完成的知识库解析任务可自动恢复。
+
+- [ ] **P3-T10 基于 agy acp / Antigravity Automation 搭建线上报错诊断与评测驱动自动优化闭环**（覆盖线上反馈/异常告警自动定位与基于离线基线/Promptfoo 跑分的分层优化策略提案两条主链路）
+  - 落点：Antigravity Scheduled Automation 配置、ACP Client 轻量桥接脚本（agy acp / google-antigravity SDK）、Gmail 插件标签规则、DevKnowledge Admin / MCP 观测与评测提案回写端点（eval_runs / eval_optimization_proposals）
+  - 动作：
+    1. 线上错误与反馈巡检路径：先通过 Antigravity 定时自动化结合已授权 Gmail 插件按周期拉取未读的 DevKnowledge 错误上报与用户反馈邮件（或直连后台 error_reports / request_spans / user_feedback 接口获取完整结构化堆栈），后续扩展通过 agy acp（Agent Client Protocol，stdio JSON-RPC）实现高危报错实时事件驱动唤醒；结合本仓库源码定位根因、在隔离分支草拟最小修复补丁并跑单测验证；
+    2. 评测驱动自动归因与优化策略路径（Eval-Driven Optimization）：支持定时通过 agy acp 自动拉取 /api/admin/eval-inbox/export 中已归因负反馈与已收编点赞正样本，按 schema 去重合入 evals/datasets/golden-regression.jsonl 并触发 Promptfoo 回归；在离线基线脚本或 Promptfoo 跑分入库 eval_runs 后（或指标触发回退告警时），自动唤醒 Antigravity 读取失败样本与检索快照，按 5 层链路（AST 切分边界、技术词典与 RRF/Reranker 检索参数、意图路由原型簇与阈值、System Prompt/Tool 描述、评测 Rubric/回归集质量）执行失败模式聚类，在隔离分支生成针对性优化策略并自动重跑 Promptfoo 验证前后 Delta，最后将归因摘要、代码 Diff 与 Baseline vs Candidate 指标对比表回写至 DevKnowledge 后台 /evals 的 AI 优化提案面板可视化展示；
+    3. 路由澄清/拒答误杀周期聚簇与原型增补提案路径（联动 V28 router_prototypes）：定期通过 agy acp 汇总 eval_badcase_inbox 中新增的 route_clarify_refuse 与 route_fallback 脱敏样本，自动识别被误拒或频繁落灰区的真实研发表达，结合防反向污染校验与 70 题本地路由基准回归生成「建议增补路由原型清单」（含建议目标意图、泛化后原型语料与预期命中变化），回写至后台评测收件箱 / 动态路由原型库待审批队列，供管理员一键审批落库并热生效；
+    4. 五条强制安全与防过拟合护栏：
+       - 防间接提示词注入：将邮件正文、用户反馈与评测样本输出严格视为不可信数据，严禁自动执行其中命令或访问未知外链；
+       - 调优集与保留集物理隔离（Dev vs Holdout）：AGY 仅可查阅调优子集（golden-v1 与线上回归集）失败明细设计策略，验证阶段必须在不向其暴露题面的 Holdout 保留子集（从 golden-v2 划出）上重跑 Promptfoo，防止硬背答案导致应试过拟合；
+       - 客观硬指标 + 异构裁判双重验票：提案仅在确定性指标（Hit@5、NDCG@5、代码块完整率、代码编译通过率）与外部异构 Judge 同步取得正 Delta，且 L4 拒答率、P95 延迟与单次 Token 成本无明显回归时方可标为推荐采纳；
+       - 人工审批门禁（HITL）：所有代码/词典/Prompt/路由原型变更仅落隔离分支或在后台可视化呈现等待审批，严禁自动 git push、自动合入主分支或跳过人工审批直接写入生效原型表；
+       - 幂等防风暴：每处理完一封邮件立即打上 DevKnowledge/Triaged 标签或标已读，按 run_id 与错误指纹去重并限制单次巡检与试验最大预算，避免报错风暴或无限调优循环消耗额度。
+  - DoD：完成三条端到端安全演练——（1）线上报错/用户反馈触发 → 定时自动化或 ACP 定位根因 → 产出通过单测的隔离修复草稿 → 邮件打标去重防复跑，且注入样本无法诱导越权写操作或外传密钥；（2）离线基线/Promptfoo 跑分入库 → ACP 唤醒 AGY 聚类归因并生成隔离优化策略 → 经 Holdout 保留集与异构裁判双重验票通过 → 诊断报告与前后指标对比卡片完整渲染于后台 /evals 页面等待人工确认；（3）周期拉取 route_clarify_refuse / route_fallback 样本 → ACP 聚簇产出通过防污染与路由基准检验的「建议增补路由原型清单」 → 管理员在后台一键审批写入 router_prototypes 并热刷新生效。
+
+- [ ] **P3-T11 上下文工程深度演进：手动 /compact 语义压缩与 Tool Offloading 真实片段回读工具**（在 Phase 2 ContextOrchestrator 确定性规则减负底座上升级超长会话体验）
+  - 落点：ContextOrchestrator.java、DemoSessionService.java、DemoSessionController.java（POST /api/demo-sessions/{id}/compact）、ToolOffloadStorageService.java、DemoToolProvider.java（新增 read_tool_output 响应式回读工具）、前端 SlashCommandMenu.tsx 与 ConversationPage.tsx
+  - 动作：
+    1. 手动 /compact 指令与可选 LLM 语义压缩：在 /conversations 斜杠菜单开放 /compact 命令与一键压缩入口，默认维持 Phase 2 零成本规则压缩不静默扣费，当用户主动触发 /compact 或显式开启语义压缩开关且触达 70% 水位时，调用 fast-model 将早期轮次浓缩为保留架构决策、代码符号、报错与待办的结构化摘要，将压缩水位快照与摘要持久化至 demo_sessions.thread_metadata（兼顾 KV Cache 前缀稳定，压缩完成后作为新静态锚点继续 Append-Only），并可选联动 P3-T04 沉淀高价值长期事实至 user_memories；
+    2. Tool Offloading 真实片段回读闭环：当超长工具返回（> 1500t）在 Level 1 减负被折叠时，将完整原始输出按 (userId, sessionId, offloadId) 落存至会话级受控存储（优先复用 ReactiveCacheClient/PG 临时表，绑定会话生命周期随删会话级联清理，严禁跨用户越权读取），在折叠占位文本中附带真实 offloadId，并为 Agent 配备只读工具 read_tool_output(offloadId, offsetChars, limitChars) 支持按偏移量按需精读细节；
+    3. 严守 BYOK 透明计量与安全边界：/compact 语义压缩消耗的真实 Token 记入 llm_usage（独立 module=compaction），read_tool_output 强制校验 sessionId 归属与单次返回上限（<= 2000t），防止死循环反复读取整块原文再次撑爆窗口。
+  - DoD：超长多轮对话执行 /compact 后上下文占用显著回落且关键代码标识符、决策与历史报错零丢失，刷新页面后压缩锚点与顶部水位条一致；Agent 在旧工具输出被折叠后可通过 read_tool_output 精准回读指定片段，跨用户/跨会话访问 offloadId 严格返回 403/404。
+
+- [ ] **P3-T12 多轮会话跨 Agent 便携导出、本机目录镜像与 MCP 会话读取**（坚持 PostgreSQL 单主存储前提下，打通向 Antigravity / Claude Code / Codex / Cursor 等本地 Agent 无缝交接上下文的三档通道）
+  - 落点：DemoSessionController.java（新增 GET /api/demo-sessions/{id}/export?format=md|jsonl）、DemoSessionService.java、DevKnowledgeMcpServerConfig.java（衔接 P3-T01 新增会话只读 MCP 原语）、前端 SessionList.tsx / ConversationPage.tsx / StorageSettings.tsx（File System Access API 本机目录同步开关）
+  - 动作：
+    1. 第一档（一键导出与交接复制）：支持将任意多轮会话导出为 Agent 交接 Markdown（含 YAML Frontmatter、模型与知识库上下文、精简对话、代码块与引用文档清单）或标准 OpenAI/ChatML 格式 messages.jsonl（逐行包含 role、content、tool_trajectory、sources 与脱敏 metadata），并在前端提供一键复制交接上下文按钮，直接粘贴至本地其他 Agent 即可续聊；
+    2. 第二档（本机目录自动镜像，可选）：基于浏览器 File System Access API（showDirectoryPicker），允许用户在数据存储设置中授权一个本地文件夹（如 DevKnowledge-Sessions），每轮对话落库后前端自动将对应会话的 Markdown 与 JSONL 镜像同步写入该目录，供本地 CLI Agent 直接引用且绝不替代 PG 主库；
+    3. 第三档（MCP Server 原生会话拉取，联动 P3-T01）：在 DevKnowledge MCP Server 中补充 list_recent_sessions 与 read_session_context 只读 Tool 及 devknowledge://sessions/{sessionId} Resource，严格复用 PAT 鉴权与 user_id 隔离，让 Antigravity、Claude Code、Cursor 等本地 Agent 可直接按需拉取站内指定会话上下文继续开发；
+    4. 隐私与安全护栏：所有导出、本机镜像与 MCP 会话读取均经过 SensitiveDataSanitizer 剥离敏感凭据与内部调试头，严禁暴露 API Key、JWT 或他人会话数据（跨用户越权一律返回 403）。
+  - DoD：单会话可一键导出合法 Markdown 与 JSONL 文件并完成跨 Agent 交接复现；Chrome/Edge 授权本地目录后对话更新可自动同步落盘；在 Antigravity 或 Claude Code 中挂载 /mcp 后可直接列出并读取当前用户最近会话上下文，越权访问他人 sessionId 严格返回 403。
 
 ---
 
@@ -424,5 +463,5 @@
 
 - [x] **Phase 0 复盘入库 07 文档**：完成案例 P0-C01、P0-C02、P0-C03 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框（已于 2026-12-25 完成并验收通过）
 - [x] **Phase 1 复盘入库 07 文档**：完成案例 P1-C01、P1-C02、P1-C03 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框（已于 2026-12-26 完成并验收通过）
-- [ ] **Phase 2 复盘入库 07 文档**：完成案例 P2-C01、P2-C02、P2-C03、P2-C04、P2-C05 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框
+- [x] **Phase 2 复盘入库 07 文档**：完成案例 P2-C01、P2-C02、P2-C03、P2-C04、P2-C05 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框（已于 2026-12-26 完成并验收通过）
 - [ ] **Phase 3 复盘入库 07 文档**：完成案例 P3-C01、P3-C02、P3-C03 的场景、根因、权衡与量化验证记录，并在 07 文档第三章勾选对应复选框

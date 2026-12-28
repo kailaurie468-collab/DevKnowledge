@@ -1,15 +1,17 @@
 # DevKnowledge 接口文档
 
-本接口文档与当前仓库 16 个后端控制器源码逐一对齐，为前后端联调提供标准契约。
+本接口文档与当前仓库 17 个后端控制器源码逐一对齐，为前后端联调提供标准契约。
 
 **Base URL:** http://localhost:8080
 **认证方式:** 默认需要携带 HTTP Header Authorization: Bearer <accessToken>；公开接口见各节标注。JWT 强制区分 type=access 与 type=refresh，refreshToken 不能直接访问业务接口。
-**链路追踪 Header:** X-Request-Id（客户端传合法 UUID 则复用，否则服务端生成并在响应头回传）、X-Client-Version（默认 dev）。
-**统一错误响应:** GlobalExceptionHandler 按异常类型精准映射 400（参数/业务错误）/ 401（未登录或 Token 失效）/ 403（越权或非管理员）/ 404（资源不存在）/ 429（公开接口限流）/ 500（脱敏内部错误）。
+**链路追踪与跨域暴露头:** X-Request-Id（客户端传合法 UUID 则复用，否则服务端生成并在响应头回传）、X-Client-Version（默认 dev）；CORS 暴露响应头为 X-Request-Id、X-Exported-Count、Content-Disposition。
+**统一错误响应:** GlobalExceptionHandler 按异常类型精准映射 400（参数/业务错误）/ 401（未登录或 Token 失效）/ 403（越权或非管理员）/ 404（资源不存在）/ 409（同会话并发生成冲突）/ 410（已停用接口）/ 429（限流）/ 500（脱敏内部错误并自动记录 error_reports 触发告警）。
 
 ---
 
 ## 1. 认证与用户接口 (Auth)
+
+注：/api/auth/register、/api/auth/login、/api/auth/refresh 均已接入 IpRateLimiter 防暴力破解（超限返回 429）。
 
 ### 1.1 注册
 - URL: /api/auth/register
@@ -77,10 +79,10 @@
 |---|---|---|---|
 | GET | /api/user/ai-config | Yes | 获取当前激活 AI 配置 |
 | GET | /api/user/ai-configs | Yes | 获取用户全部 AI 配置列表 |
-| PUT | /api/user/ai-config | Yes | 创建或更新 AI 配置（apiKey 为空或脱敏时保留原密钥） |
-| POST | /api/user/ai-configs/{id}/activate | Yes | 切换激活配置 |
+| PUT | /api/user/ai-config | Yes | 创建或更新 AI 配置（支持 models 多模型 ID 数组，apiKey 留空保留原密钥） |
+| POST | /api/user/ai-configs/{id}/activate | Yes | 切换激活配置（可选 body: { "model": "model-id" } 同步切到该配置下指定模型） |
 | DELETE | /api/user/ai-configs/{id} | Yes | 删除指定配置（204 No Content） |
-| POST | /api/user/ai-config/test | Yes | 测试当前激活配置连通性（30s 超时） |
+| POST | /api/user/ai-config/test | Yes | 测试指定或当前激活配置连通性（30s 超时，可选 body: { "configId": "uuid", "model": "model-id" }；同步探测上游是否返回 KV Cache 统计字段） |
 | GET | /api/user/token-usage | Yes | 近 7 天 LLM Token 消耗数组（{ date, tokens }[]） |
 | GET | /api/user/rag-metrics | Yes | 近 7 天 RAG 检索指标数组（RagMetricResponse[]） |
 | GET | /api/providers | No | 获取支持的服务商列表 |
@@ -94,6 +96,7 @@ AI 配置响应示例（AiConfigResponse）:
   "apiKeyMasked": "sk-****abcd",
   "baseUrl": "https://api.deepseek.com/v1",
   "model": "deepseek-chat",
+  "models": ["deepseek-chat", "deepseek-reasoner"],
   "maxTokens": 4096,
   "isActive": true
 }
@@ -114,12 +117,16 @@ AI 配置响应示例（AiConfigResponse）:
 ```json
 {
   "success": true,
-  "message": "连接成功"
+  "message": "连接成功！模型 deepseek-chat 响应正常",
+  "usageReported": true,
+  "kvCacheFieldSupported": true,
+  "kvCacheFieldName": "prompt_cache_hit_tokens",
+  "kvCacheHint": "上游已返回 KV Cache 统计字段（prompt_cache_hit_tokens），多轮会话可正常统计前缀缓存命中率。"
 }
 ```
 
 RAG 指标响应字段（GET /api/user/rag-metrics，注意真实路径是 /api/user/rag-metrics）:
-- demoId、demoTitle、kbId、ragUsed、topK、chunkCount、avgSimilarity、maxSimilarity、minSimilarity（V22 起向量余弦口径，旧记录为 RRF 分数）、bm25Count、vectorCount、mergedCount、rerankUsed、retrievalMs、toolCallCount、createdAt。
+- demoId、demoTitle、kbId、ragUsed、topK、chunkCount、avgSimilarity、maxSimilarity、minSimilarity（严格仅统计真实 vectorScore，绝不与 BM25/Rerank 混算）、maxRerankScore（V26 新增，交叉编码器精排最高分）、bm25Count、vectorCount、mergedCount、rerankUsed、retrievalMs、toolCallCount、createdAt。
 
 ### 2.2 Embedding 配置管理
 响应体 EmbeddingConfigResponse 字段：id、name、apiKeyMasked、baseUrl、modelName、isActive。
@@ -161,12 +168,12 @@ RAG 指标响应字段（GET /api/user/rag-metrics，注意真实路径是 /api/
 
 ---
 
-## 4. Demo 生成接口 (Demos)
+## 4. Demo 生成与静态校验接口 (Demos)
 
 ### 4.1 流式生成 Demo
 - URL: /api/demos/generate
 - Method: POST
-- Auth Required: Yes（未登录返回 401，未配置活跃 AI 服务返回 400；传入他人 kbId/skillId 返回 403）
+- Auth Required: Yes（未登录返回 401，未配置活跃 AI 服务返回 400；传入他人 kbId/skillId 返回 403；repairRound 超出 0..2 或 cagMode 知识库超 48000 Tokens 返回 400）
 - Request Body（GenerateDemoRequest）:
 ```json
 {
@@ -177,19 +184,25 @@ RAG 指标响应字段（GET /api/user/rag-metrics，注意真实路径是 /api/
   "kbId": "uuid-optional",
   "topK": 5,
   "retrievalSource": "auto",
-  "skillId": "uuid-optional"
+  "skillId": "uuid-optional",
+  "cagMode": false,
+  "repairRound": 0
 }
 ```
-注：retrievalSource 支持 none / rag / wiki / auto；省略时若传了 kbId 则兼容推断为 rag，否则为 none。
+注：
+- retrievalSource 支持 none / rag / wiki / auto；省略时若传了 kbId 则兼容推断为 rag，否则为 none。
+- cagMode：可选布尔值（默认 false），显式手动全库精读开关；仅当选中知识库 0 < totalTokens <= 48000 时可用，后端按 id ASC 确定性拼接并缓存前缀，跳过常规切片检索。
+- repairRound：可选整数（默认 0），前端 Sandpack 或静态编译报错回传自动修复轮次，服务端硬限 0..2（越界直接 400 不调模型）。
 
 - Response: text/event-stream (SSE)，真实事件集合如下：
   - route: JSON 字符串，auto 模式下发意图路由决策（含 target、targetLabel、tier [L0_RULE/L1_SEMANTIC/L3_LLM/FALLBACK]、confidence、margin、latencyMs、grayZone、rewrittenQuery、metadataFilters、clarifyOptions、secondaryTargets、reason）
-  - warning: 降级/检索告警文本
-  - sources: JSON 数组，RAG 或 Wiki 参考来源卡片数据
-  - thought: 模型思考过程文本片段
-  - tool_call: 格式为 functionName:argumentsJson
-  - tool_result: 工具执行摘要结果
+  - warning: 非阻断性降级、检索或输出截断告警文本（含未配置 Embedding 降级、挂载 Skill 不存在、统一检索通道降级、CAG 模式 cachedTokens == 0 冷写计费提示、以及上游返回 finish_reason=length 截断提示）
+  - sources: JSON 数组，参考来源卡片数据（sourceType 支持 rag / wiki / knowledge_link，含 title、filename/pagePath、可选 url 外链、snippet、score，以及 Phase 2 新增 headingPath、sectionId、nodeId、bm25Score、vectorScore、rrfScore、rerankScore、scoreChannel）
+  - thought: 模型思考过程流式文本片段（OpenAI 兼容接口返回非空 delta.reasoning_content 时实时逐片下发）
+  - tool_call: 结构化 JSON 字符串 {"toolCallId":"call_0_0","name":"search_kb","arguments":"{\"query\":\"...\"}"}（前端公共解析器同时向后兼容旧 functionName:argumentsJson 格式）
+  - tool_result: 结构化 JSON 字符串 {"toolCallId":"call_0_0","name":"search_kb","result":"...","isError":false}（前端按 toolCallId 精确匹配并发乱序返回）
   - text: 生成正文/代码流式文本片段
+  - metadata: JSON 字符串 {"demoId":"<uuid>"}，仅在正常生成并成功落库 demos 后、于 done 事件之前下发；clarify_or_refuse 短路或异常终止不落库且不发此事件
   - error: 异常提示文本
   - done: 固定数据 [DONE]
 
@@ -198,19 +211,25 @@ RAG 指标响应字段（GET /api/user/rag-metrics，注意真实路径是 /api/
 event: route
 data: {"target":"kb_rag","targetLabel":"知识库 RAG 检索","tier":"L1_SEMANTIC","confidence":0.86,"latencyMs":12,"grayZone":false}
 
+event: thought
+data: 先核对知识库中 useEffect 清理函数规范...
+
 event: tool_call
-data: search_kb:{"query":"useEffect cleanup"}
+data: {"toolCallId":"call_0_0","name":"search_kb","arguments":"{\"query\":\"useEffect cleanup\"}"}
 
 event: tool_result
-data: 【react-native-basics.md】 相关度: 84% ...
+data: {"toolCallId":"call_0_0","name":"search_kb","result":"【react-native-basics.md】 ...","isError":false}
 
 event: text
 data: ```tsx\n...
 
+event: metadata
+data: {"demoId":"11111111-2222-3333-4444-555555555555"}
+
 event: done
 data: [DONE]
 ```
-取消行为：客户端断开 SSE 会实时取消上游 LLM HTTP 请求与在途工具 Mono；doOnCancel 绝不将半成品保存到 demos 表。
+取消行为：客户端断开 SSE 会实时取消上游 LLM HTTP 请求与在途工具 Mono，并在取消态补记已生成 LLM Token；doOnCancel 绝不将半成品保存到 demos 表。
 
 ### 4.2 获取历史 Demo 分页列表
 - URL: /api/demos?page=1&size=6&keyword=
@@ -222,13 +241,75 @@ data: [DONE]
 - GET /api/demos/{id}（Auth: Yes，校验归属，他人返回 403）
 - DELETE /api/demos/{id}（Auth: Yes，校验归属，返回 204 No Content）
 
+### 4.4 零 RCE 静态代码校验
+- URL: /api/demos/verify
+- Method: POST
+- Auth Required: Yes（未登录 401，接入 IpRateLimiter 每分钟 20 次限流，超限 429）
+- 说明：严禁执行任何用户代码进程或 Shell 字符串。支持传入纯代码或 Markdown（自动提取首个匹配语言围栏块），源码硬限 64 KB（超限 400），文件名强制白名单防路径穿越。Java/Android 走 JavaParser 3.26.2 + javac（-proc:none -implicit:none -classpath ""）；TS/TSX/RN/JS 走只读 tsc --noEmit + 最小 ambient.d.ts（缺 tsc 时优雅返回 skipped=true 不报 500）。
+- Request Body（CodeVerifyRequest）:
+```json
+{
+  "code": "public class Main { public int add(int a, int b) { return a + b; } }",
+  "language": "java",
+  "filename": "Main.java"
+}
+```
+- Response (200 OK，CodeVerifyResponse):
+```json
+{
+  "verified": true,
+  "skipped": false,
+  "skipReason": null,
+  "language": "java",
+  "checker": "javac",
+  "diagnostics": [],
+  "warnings": [],
+  "externalDependencyNotes": [],
+  "durationMs": 86
+}
+```
+注：diagnostics 单项字段为 file（脱敏基名）、line、column、severity、code、message；外部缺包（如 androidx.* / org.springframework.* / 未声明第三方 TS2307）记入 externalDependencyNotes 而不产生假阳性失败。
+
 ---
 
-## 5. Skills 接口 (Skills)
+## 5. 多轮对话会话接口 (Demo Sessions)
+
+所有 /api/demo-sessions/** 接口均需登录（401）并校验归属（跨用户会话/知识库/Skill 返回 403，资源不存在 404）；同一 sessionId 并发发送或重生成受分布式单飞互斥锁保护（冲突返回 409）。
+
+| Method | URL | 说明 |
+|---|---|---|
+| POST | /api/demo-sessions | 创建新会话（返回 201 Created；支持 title/language/frameworkId/kbId/topK/retrievalSource/skillId/cagMode/aiConfigId/aiModel，未指定 aiConfigId 时默认跟随设置页全局激活配置） |
+| GET | /api/demo-sessions?page=1&size=20&keyword= | 分页查询当前用户的多轮会话列表（Page<DemoSession>） |
+| GET | /api/demo-sessions/{id} | 获取会话元数据、按时间升序排列的完整历史消息及实时上下文占用/缓存效率快照（{ session, messages, contextUsage, cacheEfficiency }，优先按会话绑定的 aiConfigId+aiModel 估算上下文窗口） |
+| PATCH | /api/demo-sessions/{id} | 增量更新会话标题、状态、检索配置或会话独立模型绑定（支持显式传 null 清空 kbId/frameworkId/skillId/language/aiConfigId/aiModel；不影响设置页全局默认与 /demos 生成模型） |
+| DELETE | /api/demo-sessions/{id} | 删除会话及其历史消息（204 No Content） |
+| POST | /api/demo-sessions/{id}/messages | SSE 流式发送新消息（按 sessionId 单飞锁 409，不同会话支持并发生成；body 支持 prompt/language/frameworkId/kbId/topK/retrievalSource/skillId/cagMode/aiConfigId/aiModel/repairRound） |
+| POST | /api/demo-sessions/{id}/messages/{msgId}/regenerate | SSE 流式重新生成指定助手回答（单飞锁 409；仅正常完成且无 error 帧时事务内原子替换旧消息，中途取消保留原回答） |
+
+多轮 SSE 事件与 4.1 完全对齐，metadata 帧额外包含会话级元数据：
+```json
+{
+  "sessionId": "uuid",
+  "messageId": "uuid",
+  "userMessageId": "uuid",
+  "demoId": "uuid",
+  "rewrittenQuery": "将 ViewModel 改为 @HiltViewModel 注入",
+  "model": "deepseek-chat",
+  "tokensUsed": 1240,
+  "reactRounds": 2,
+  "repairRound": 0,
+  "durationMs": 3180
+}
+```
+注：demo_messages.content 仅保存用户原始提问，不含当轮临时尾置的 reference_data。
+
+---
+
+## 6. Skills 接口 (Skills)
 
 所有接口均需登录（401）并校验归属（403）。
 
-### 5.1 流式提取 Skill
+### 6.1 流式提取 Skill
 - URL: /api/skills/extract
 - Method: POST
 - Auth Required: Yes
@@ -237,7 +318,7 @@ data: [DONE]
   - 若未能解析出结构化 Skill 或自动保存异常，输出 event: warning → event: done；
   - 若上游调用失败，输出 event: error → event: done。
 
-### 5.2 Skills CRUD 与导出
+### 6.2 Skills CRUD 与导出
 注意：历史文档提及的 GET /api/skills/{id}/export/download 端点后端已不存在；导出统一通过 POST /api/skills/{id}/export 返回 JSON，再由前端 Blob 下载。
 
 | Method | URL | 说明 |
@@ -249,7 +330,7 @@ data: [DONE]
 | DELETE | /api/skills/{id} | 删除 Skill（204 No Content） |
 | POST | /api/skills/{id}/export | 导出 Markdown，返回 { "content": "..." } |
 
-### 5.3 Skill 智能推荐
+### 6.3 Skill 智能推荐
 | Method | URL | 说明 |
 |---|---|---|
 | GET | /api/skills/suggestions | 获取待处理推荐列表 |
@@ -260,48 +341,53 @@ data: [DONE]
 
 ---
 
-## 6. 知识库接口 (Knowledge Base / RAG)
+## 7. 知识库接口 (Knowledge Base / RAG)
 
 所有接口均需登录，并由 KbService.requireKbOwnership 统一校验归属（越权返回 403）。
 
 | Method | URL | 说明 |
 |---|---|---|
 | POST | /api/kb | 创建知识库 |
-| GET | /api/kb | 获取当前用户知识库列表 |
-| GET | /api/kb/{id} | 获取单个知识库详情 |
-| DELETE | /api/kb/{id} | 删除知识库并级联清理 raw_files/{kbId}（204） |
+| GET | /api/kb | 获取当前用户知识库列表（含聚合 totalTokens 与 versionHash） |
+| GET | /api/kb/{id} | 获取单个知识库详情（含 totalTokens 与 versionHash） |
+| PATCH | /api/kb/{id}/embedding-model | 更新知识库锁定的 Embedding 模型，body: { "embeddingModel": "..." }，事务内原子刷新 versionHash |
+| DELETE | /api/kb/{id} | 删除知识库（前置将关联 Wiki 实体标 stale=TRUE，并级联清理 raw_files/{kbId}，204） |
 | PATCH | /api/kb/reorder | 批量拖拽排序，body: { "orderedIds": ["uuid", ...] }（204） |
-| POST | /api/kb/{id}/documents | 单文件上传（multipart file，可选 minChunkSize / maxChunkSize） |
+| POST | /api/kb/{id}/documents | 单文件上传（multipart file，入库前预检文件名防穿越，可选 minChunkSize / maxChunkSize） |
 | POST | /api/kb/{id}/documents/batch | 批量上传（multipart files，上限 10 个） |
-| GET | /api/kb/{id}/documents | 获取知识库文档列表 |
-| DELETE | /api/kb/documents/{docId} | 删除文档（204） |
-| POST | /api/kb/documents/{docId}/retry | 重试解析/向量化（先清理旧分片再重写） |
+| GET | /api/kb/{id}/documents | 获取知识库文档列表（含 tocTree 与 totalTokens） |
+| GET | /api/kb/{kbId}/docs/{docId}/toc | 获取文档 AST 目录树（验权 kbId + 校验 docId 归属，不存在 404） |
+| GET | /api/kb/{kbId}/sections/{docId}/{nodeId} | 按 AST 节点获取完整父章节内容 KbSection（验权 kbId + docId 归属） |
+| DELETE | /api/kb/documents/{docId} | 删除文档（前置将关联 Wiki 实体标 stale=TRUE 并刷新 versionHash，204） |
+| POST | /api/kb/documents/{docId}/retry | 重试解析/向量化（先清理旧 chunks 与 sections 再事务重写，显式清空 errorMessage） |
 | GET | /api/kb/{id}/search?q= | **文档级 LIKE 子串搜索**（status=ready，LIMIT 20，返回 List<KbDocument>） |
-| GET | /api/kb/{id}/search/bm25?q=&topK=10 | **切片级 BM25 检索**（UnifiedTextPreprocessor + simple tsvector，返回 List<KbChunkSearchResult>） |
-| POST | /api/kb/{id}/reindex-bm25 | 用统一分词重建知识库全部切片 tsv，返回 { "reindexed": count } |
+| GET | /api/kb/{id}/search/bm25?q=&topK=10 | **切片级 BM25 检索**（LexicalSearchRepository SPI，返回含四分值解耦与 headingPath/sectionId/nodeId 的 List<KbChunkSearchResult>） |
+| POST | /api/kb/{id}/reindex-bm25 | 用统一分词重建知识库全部切片 tsv、维护 kb_term_df 并刷新 versionHash，返回 { "reindexed": count } |
 
 ---
 
-## 7. Wiki 知识图谱接口 (Wiki)
+## 8. Wiki 知识图谱接口 (Wiki — PG 单主知识库派生视图)
 
-所有接口均需登录（401），路径与实体名均做清洗校验防路径穿越。
+所有接口均需登录（401）。Wiki 已升级为知识库的显式派生视图，正文单主存储在 PostgreSQL wiki_entities.compiled_content 中，独立文件直传接口已正式停用（HTTP 410）。
 
 | Method | URL | 说明 |
 |---|---|---|
-| POST | /api/wiki/upload | 上传单个文档（multipart file） |
-| POST | /api/wiki/upload-vault | 上传 Obsidian Vault 目录（multipart files） |
-| POST | /api/wiki/import/{kbDocId} | 校验归属后直接从 kb_documents 读取并导入 Wiki（不再接收 content 参数） |
-| GET | /api/wiki/pages?category= | 获取 Wiki 页面索引列表 |
-| GET | /api/wiki/documents?status= | 获取 Wiki 文档列表 |
-| GET | /api/wiki/page?path= | 读取单个 Wiki Markdown 页面纯文本 |
+| POST | /api/wiki/upload | **已停用（返回 410 Gone）**，引导先入知识库再调用 /api/wiki/compile/{kbDocId} 显式编译 |
+| POST | /api/wiki/upload-vault | **已停用（返回 410 Gone）** |
+| GET | /api/wiki/compile/{kbDocId}/estimate | 预估编译知识库就绪文档所需 Token 预算（零 LLM 调用，防 BYOK 静默扣费） |
+| POST | /api/wiki/compile/{kbDocId}?dryRun=false | 校验归属后显式触发 KB 就绪文档编译入 PG 单主 Wiki（dryRun=true 仅预估不扣费；保留 /import/{kbDocId} 与 /import-from-kb/{kbDocId} 兼容别名） |
+| GET | /api/wiki/pages?category= | 获取 Wiki 页面索引列表（融合返回 versionTag、status [active/deprecated/conflicting]、stale，只显不藏） |
+| GET | /api/wiki/documents?status= | 获取编译任务记录列表（默认返回 error，status=all 返回全部） |
+| GET | /api/wiki/page?path= | 从 PG 单主读取单个 Wiki Markdown 概念页正文（旧存量为空时懒回读一次旧 vault） |
+| GET | /api/wiki/export?path= | 只读导出单篇 Wiki 概念页为 Markdown 文件（text/markdown + Content-Disposition） |
 | GET | /api/wiki/graph | 获取知识图谱数据（实体与关系） |
 | POST | /api/wiki/analyze/{docId} | 手动触发文档深度分析 |
-| POST | /api/wiki/lint | 执行 Wiki 健康检查 |
-| DELETE | /api/wiki/doc/{docId} | 删除文档及关联内容（204） |
+| POST | /api/wiki/lint | 执行 Wiki 健康检查（含 status 与 stale 标注） |
+| DELETE | /api/wiki/doc/{docId} | 删除编译文档及关联内容（204） |
 
 ---
 
-## 8. 用户行为记录接口 (Activities)
+## 9. 用户行为记录接口 (Activities)
 
 | Method | URL | Auth | 说明 |
 |---|---|---|---|
@@ -311,9 +397,9 @@ data: [DONE]
 
 ---
 
-## 9. 评测反馈接口 (Eval Feedback)
+## 10. 评测反馈接口 (Eval Feedback)
 
-### 9.1 提交点赞 / 点踩反馈
+### 10.1 提交点赞 / 点踩反馈
 - URL: /api/eval-feedback
 - Method: POST
 - Auth Required: Yes（对非本人 Demo 提交返回 403）
@@ -334,7 +420,7 @@ data: [DONE]
 
 ---
 
-## 10. 错误上报与用户意见反馈 (Telemetry & Feedback)
+## 11. 错误上报与用户意见反馈 (Telemetry & Feedback)
 
 允许匿名访问，均经 IpRateLimiter 限流（超限 429）。
 
@@ -345,7 +431,7 @@ data: [DONE]
 
 ---
 
-## 11. 开发者后台接口 (Admin)
+## 12. 开发者后台接口 (Admin)
 
 所有 /api/admin/** 接口先校验登录（401），再校验邮箱在 DEVKNOWLEDGE_ADMIN_EMAILS 白名单内（403）。
 
@@ -361,17 +447,25 @@ data: [DONE]
 | GET | /api/admin/feedback?page=1&size=20&status= | 分页意见反馈列表（status: NEW / IN_PROGRESS / RESOLVED） |
 | PATCH | /api/admin/feedback/{id}/status | 反馈状态流转，body: { "status": "NEW|IN_PROGRESS|RESOLVED" } |
 
-### 11.1 管理员评测收件箱 (/api/admin/eval-inbox)
+### 12.1 管理员评测收件箱 (/api/admin/eval-inbox)
 | Method | URL | 说明 |
 |---|---|---|
-| GET | /api/admin/eval-inbox?status=&sourceType=&page=1&size=20 | 分页筛选收件箱（EvalInboxPageResponse） |
-| PATCH | /api/admin/eval-inbox/{id} | 归因打标与状态流转：attributionTag（chunking/tokenization/rerank/routing/prompt/missing_doc/other）、expectedSources、referenceAnswer、status（pending/triaged/dismissed） |
+| GET | /api/admin/eval-inbox?status=&sourceType=&excludePositive=false&page=1&size=20 | 分页筛选收件箱（EvalInboxPageResponse；sourceType 支持 user_thumbs_down / user_thumbs_up / route_clarify_refuse / route_fallback / low_rerank / zero_bm25 / tool_loop / error_terminated；传 excludePositive=true 时排除 user_thumbs_up 正向点赞记录，聚焦异常待归因队列） |
+| PATCH | /api/admin/eval-inbox/{id} | 归因打标或正样本收编与状态流转：attributionTag（负反馈使用，正向 user_thumbs_up 无需故障归因并自动清空）、expectedSources、referenceAnswer、status（pending/triaged/dismissed） |
 | POST | /api/admin/eval-inbox/export | 导出符合 eval-sample.schema.json 的 JSONL（application/x-ndjson，可选 body: { "ids": ["uuid"] }，响应头 X-Exported-Count） |
 | DELETE | /api/admin/eval-inbox/{id} | 删除记录（204 No Content / 404） |
 
+### 12.2 管理员动态路由原型库 (/api/admin/router-prototypes)
+| Method | URL | 说明 |
+|---|---|---|
+| GET | /api/admin/router-prototypes?target= | 查看 6 路意图内置与动态生效原型计数、已预热 Embedding 模型数及动态原型列表（RouterPrototypeOverviewResponse） |
+| POST | /api/admin/router-prototypes | 新增或从评测收件箱采纳动态路由原型并热生效（201 Created），body: { "target": "direct_llm", "utterance": "...", "sourceInboxId": "uuid(可选)", "note": "可选" }；内置防反向污染校验（禁止向 clarify_or_refuse 写入常规技术/安全词），传入 sourceInboxId 时自动归因为 routing 并更新收件箱记录 |
+| PATCH | /api/admin/router-prototypes/{id} | 启停指定动态原型并热刷新 L1 语义路由器，body: { "enabled": true\|false } |
+| DELETE | /api/admin/router-prototypes/{id} | 删除指定动态原型并热刷新 L1 语义路由器（204 No Content / 404） |
+
 ---
 
-## 12. 受保护内部评测接口 (Internal Eval)
+## 13. 受保护内部评测接口 (Internal Eval)
 
 - URL: /api/internal/eval/run
 - Method: POST
@@ -382,11 +476,24 @@ data: [DONE]
 
 ---
 
-## 13. 关键环境变量速查
+## 13.5 公开展示页互动接口 (Landing Public)
+
+允许匿名与已登录用户访问（均经 IpRateLimiter 限流）；已登录按 userId、匿名按客户端 IP 的 SHA-256 哈希按 Asia/Shanghai 自然日维限每用户每日 1 次（数据库唯一约束 UNIQUE(actor_key, click_date) 原子防刷）。
+
+| Method | URL | 说明 |
+|---|---|---|
+| GET | /api/public/landing/fun-clicks | 查询全站总点击数与今日是否已点，返回 { totalCount, clickedToday, alreadyClicked }（限流 60 次/分钟） |
+| POST | /api/public/landing/fun-clicks | 记录一次「确实好玩」点击，当日重复点击幂等忽略不涨计数，返回 { totalCount, clickedToday, alreadyClicked }（限流 15 次/分钟） |
+
+---
+
+## 14. 关键环境变量速查
 
 详见根目录 .env.example（禁止将真实密钥写入仓库或文档）：
 - 数据库：DB_URL、DB_USERNAME、DB_PASSWORD
 - 鉴权与加密：JWT_SECRET（>=32 字节）、AES_MASTER_KEY（>=16 字符，与 JWT_SECRET 独立）、AES_LEGACY_KEY（可选，兼容存量密文）
 - 安全与跨域：CORS_ALLOWED_ORIGINS、OUTBOUND_ALLOWED_HOSTS、OUTBOUND_ALLOW_FAKE_IP（代理 TUN/Fake-IP 198.18.0.0/15 场景设 true）、TRUST_FORWARDED_HEADERS
-- 管理后台与邮件：DEVKNOWLEDGE_ADMIN_EMAILS、DEVKNOWLEDGE_DEVELOPER_EMAIL、MAIL_HOST / MAIL_PORT / MAIL_USERNAME / MAIL_PASSWORD / MAIL_FROM
-- 内部评测（仅 eval profile）：EVAL_INTERNAL_TOKEN
+- 管理后台与邮件：DEVKNOWLEDGE_ADMIN_EMAILS、DEVKNOWLEDGE_DEVELOPER_EMAIL、MAIL_HOST / MAIL_PORT / MAIL_USERNAME / MAIL_PASSWORD / MAIL_FROM（内置 5000ms 超时）
+- 路由与评测：ROUTER_FAST_MODEL、ROUTER_LLM_TIMEOUT_MS、EVAL_INTERNAL_TOKEN（仅 eval profile）、EVAL_DEFAULT_USER_ID、EVAL_WEAK_SIGNAL_CAPTURE_ENABLED
+- 可选响应式 Redis（默认关闭零依赖）：REDIS_ENABLED（默认 false）、REDIS_HOST、REDIS_PORT、REDIS_PASSWORD、REDIS_DATABASE、REDIS_TIMEOUT_MS
+- 代码静态校验沙箱：SANDBOX_TSC_BIN（留空自动探测本地 tsc，缺失优雅跳过）
