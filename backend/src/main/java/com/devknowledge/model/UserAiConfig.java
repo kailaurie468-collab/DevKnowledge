@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -14,7 +15,7 @@ import java.util.UUID;
  * 对应表：user_ai_configs
  */
 @Data
-@TableName("user_ai_configs")
+@TableName(value = "user_ai_configs", autoResultMap = true)
 public class UserAiConfig {
 
     @TableId(type = IdType.INPUT)
@@ -40,8 +41,12 @@ public class UserAiConfig {
     /** API 基础地址 */
     private String baseUrl;
 
-    /** 模型名称 */
+    /** 当前默认/生效的模型名称 */
     private String model;
+
+    /** 该配置下绑定的全部模型 ID 列表（JSONB 数组，始终包含当前 model） */
+    @TableField(value = "models", typeHandler = PgJsonbTypeHandler.class)
+    private List<String> models;
 
     /** 单次最大输出 token 数 */
     private Integer maxTokens;

@@ -10,6 +10,8 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.bind.support.WebExchangeBindException;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.server.ServerWebExchange;
+import com.devknowledge.service.RequestTiming;
 import reactor.core.publisher.Mono;
 
 import java.util.LinkedHashMap;
@@ -72,11 +74,14 @@ public class GlobalExceptionHandler {
 
     /**
      * 显式 HTTP 状态异常（401 / 403 / 404 / 429 等）
+     * 仅 5xx 写入 RequestTiming 触发 error_reports 入库与邮件告警，4xx 维持不发邮件策略。
      */
     @ExceptionHandler(ResponseStatusException.class)
-    public Mono<ResponseEntity<Map<String, Object>>> handleResponseStatusException(ResponseStatusException e) {
+    public Mono<ResponseEntity<Map<String, Object>>> handleResponseStatusException(
+            ResponseStatusException e, ServerWebExchange exchange) {
         HttpStatusCode status = e.getStatusCode();
         if (status.is5xxServerError()) {
+            markTimingError(exchange, e);
             log.error("服务端状态异常: status={}", status.value(), e);
             return Mono.just(buildResponse(status, INTERNAL_ERROR_MESSAGE));
         }
@@ -87,12 +92,24 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 兜底未知异常 -> 500 脱敏通用提示，完整堆栈仅记录服务端日志
+     * 兜底未知异常 -> 500 脱敏通用提示，同时标记 RequestTiming 让观测链路落库并触发告警邮件
      */
     @ExceptionHandler(Exception.class)
-    public Mono<ResponseEntity<Map<String, Object>>> handleException(Exception e) {
+    public Mono<ResponseEntity<Map<String, Object>>> handleException(
+            Exception e, ServerWebExchange exchange) {
+        markTimingError(exchange, e);
         log.error("未捕获异常", e);
         return Mono.just(buildResponse(HttpStatus.INTERNAL_SERVER_ERROR, INTERNAL_ERROR_MESSAGE));
+    }
+
+    private void markTimingError(ServerWebExchange exchange, Throwable error) {
+        if (exchange == null || error == null) {
+            return;
+        }
+        Object attr = exchange.getAttribute(RequestTiming.CONTEXT_KEY);
+        if (attr instanceof RequestTiming timing) {
+            timing.markError(error);
+        }
     }
 
     private ResponseEntity<Map<String, Object>> buildResponse(HttpStatusCode status, String message) {

@@ -105,12 +105,12 @@ public class RawFileStorageService {
     }
 
     /**
-     * 清洗上传文件名：
+     * 校验并清洗上传文件名（供上传入库前预检与磁盘落盘共用）：
      * 1. 拒绝 null、空白、包含 NUL 字节或包含 ".." 的非法名；
      * 2. 剥离 Unix (/) 与 Windows (\) 路径段，仅保留最终文件名；
      * 3. 拒绝清洗后为空、"." 或 ".." 的名称。
      */
-    private String sanitizeFilename(String filename) {
+    public static String validateAndSanitizeFilename(String filename) {
         if (filename == null || filename.isBlank()) {
             throw new IllegalArgumentException("文件名不能为空");
         }
@@ -130,6 +130,10 @@ public class RawFileStorageService {
             throw new IllegalArgumentException("文件名无效");
         }
         return baseName;
+    }
+
+    private String sanitizeFilename(String filename) {
+        return validateAndSanitizeFilename(filename);
     }
 
     private Path resolveBaseDir() {

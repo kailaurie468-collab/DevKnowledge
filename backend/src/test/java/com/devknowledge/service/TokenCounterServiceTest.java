@@ -1,6 +1,8 @@
 package com.devknowledge.service;
 
+import com.devknowledge.service.ai.AiFunction;
 import com.devknowledge.service.ai.AiProviderAdapter;
+import com.devknowledge.service.ai.ToolCall;
 import com.knuddels.jtokkit.api.EncodingType;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -91,5 +93,42 @@ class TokenCounterServiceTest {
                 List.of(withToolName, new AiProviderAdapter.ChatMessage("assistant", "最终答案", null, null)),
                 "gpt-4o-mini");
         assertThat(richTotal).isGreaterThan(withoutReasoning);
+    }
+
+    @Test
+    @DisplayName("countMessagesTokens 正确计入标准 toolCalls 与 toolCallId，且 truncateHead/Tail 精确按 BPE 截取")
+    void countsToolCallsToolCallIdAndTruncatesByBpeTokens() {
+        ToolCall tc = new ToolCall("call_abc_123", "search_kb", "{\"query\":\"Spring WebFlux backpressure\"}");
+        AiProviderAdapter.ChatMessage asstWithTools =
+                AiProviderAdapter.ChatMessage.assistant("", null, List.of(tc));
+        AiProviderAdapter.ChatMessage asstWithoutTools =
+                AiProviderAdapter.ChatMessage.assistant("");
+
+        int withToolsTokens = counter.countMessagesTokens(List.of(asstWithTools), "gpt-4o-mini");
+        int withoutToolsTokens = counter.countMessagesTokens(List.of(asstWithoutTools), "gpt-4o-mini");
+        assertThat(withToolsTokens).isGreaterThan(withoutToolsTokens + 10);
+
+        AiProviderAdapter.ChatMessage toolWithId =
+                AiProviderAdapter.ChatMessage.tool("call_abc_123", "search_kb", "命中文档片段");
+        AiProviderAdapter.ChatMessage toolWithoutId =
+                new AiProviderAdapter.ChatMessage("tool", "命中文档片段", "search_kb", null);
+        assertThat(counter.countMessageTokens(toolWithId, "gpt-4o-mini"))
+                .isGreaterThan(counter.countMessageTokens(toolWithoutId, "gpt-4o-mini"));
+
+        int toolsSchemaTokens = counter.countToolsTokens(
+                List.of(new AiFunction("search_kb", "检索私有知识库", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}")),
+                "gpt-4o-mini");
+        assertThat(toolsSchemaTokens).isGreaterThan(15);
+
+        String longChineseAndCode = "Spring Boot WebFlux 响应式编程最佳实践 ".repeat(120);
+        int fullCount = counter.countTokens(longChineseAndCode, "gpt-4o-mini");
+        assertThat(fullCount).isGreaterThan(500);
+
+        String head = counter.truncateHeadTokens(longChineseAndCode, 50, "gpt-4o-mini");
+        String tail = counter.truncateTailTokens(longChineseAndCode, 30, "gpt-4o-mini");
+        assertThat(counter.countTokens(head, "gpt-4o-mini")).isLessThanOrEqualTo(50);
+        assertThat(counter.countTokens(tail, "gpt-4o-mini")).isLessThanOrEqualTo(30);
+        assertThat(head).doesNotContain("\uFFFD");
+        assertThat(tail).doesNotContain("\uFFFD");
     }
 }

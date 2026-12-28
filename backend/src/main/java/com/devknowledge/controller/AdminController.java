@@ -65,14 +65,15 @@ public class AdminController {
                 .map(ResponseEntity::ok);
     }
 
-    /** 单条错误详情（含完整堆栈） */
+    /** 单条错误详情（含完整堆栈；非法 UUID 由 WebFlux 映射 400，记录不存在返回 404） */
     @GetMapping("/errors/{id}")
     public Mono<ResponseEntity<AdminErrorResponse>> errorDetail(
             @RequestHeader(value = "Authorization", required = false) String authorization,
-            @PathVariable String id) {
+            @PathVariable UUID id) {
         return requireAdmin(authorization)
-                .flatMap(ignored -> adminService.getError(id))
-                .map(ResponseEntity::ok);
+                .flatMap(ignored -> adminService.getError(id.toString()))
+                .map(ResponseEntity::ok)
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.NOT_FOUND, "错误记录不存在")));
     }
 
     /** requestId 对应的请求链路（trace + spans） */
@@ -121,14 +122,14 @@ public class AdminController {
                 .map(ResponseEntity::ok);
     }
 
-    /** 反馈状态流转 */
+    /** 反馈状态流转（非法 UUID 由 WebFlux 映射 400，记录不存在返回 404） */
     @PatchMapping("/feedback/{id}/status")
     public Mono<ResponseEntity<Void>> updateFeedbackStatus(
             @RequestHeader(value = "Authorization", required = false) String authorization,
-            @PathVariable String id,
+            @PathVariable UUID id,
             @Valid @RequestBody FeedbackStatusRequest request) {
         return requireAdmin(authorization)
-                .flatMap(ignored -> adminService.updateFeedbackStatus(id, request.getStatus()))
+                .flatMap(ignored -> adminService.updateFeedbackStatus(id.toString(), request.getStatus()))
                 .map(updated -> updated > 0
                         ? ResponseEntity.ok().<Void>build()
                         : ResponseEntity.status(HttpStatus.NOT_FOUND).<Void>build());

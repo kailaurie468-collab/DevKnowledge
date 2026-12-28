@@ -134,6 +134,25 @@
             <version>1.1.0</version>
         </dependency>
 
+        <!-- L1 本地异步缓存（Caffeine） -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
+
+        <!-- 可选 L2 响应式 Redis（默认通过 app.redis.enabled=false 排除自动配置，零强依赖） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis-reactive</artifactId>
+        </dependency>
+
+        <!-- Java AST 静态语法校验（为 P2-T05 零 RCE 代码校验预引入） -->
+        <dependency>
+            <groupId>com.github.javaparser</groupId>
+            <artifactId>javaparser-core</artifactId>
+            <version>3.26.2</version>
+        </dependency>
+
         <!-- Test -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

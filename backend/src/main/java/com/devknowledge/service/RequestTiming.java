@@ -47,6 +47,13 @@ public final class RequestTiming {
     }
 
     /**
+     * 直接返回请求链路 ID，避免仅读取 requestId 时触发完整 snapshot() 与 spans 拷贝。
+     */
+    public String getRequestId() {
+        return requestId;
+    }
+
+    /**
      * 只记录首次 SSE 事件，后续事件不覆盖首事件时间。
      */
     public void markFirstEvent() {

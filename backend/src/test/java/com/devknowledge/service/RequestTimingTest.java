@@ -24,6 +24,7 @@ class RequestTimingTest {
         RequestTiming.Snapshot snapshot =
                 timing.snapshot("SUCCESS", 200, null, null);
 
+        assertThat(timing.getRequestId()).isEqualTo("request-1");
         assertThat(snapshot.requestId()).isEqualTo("request-1");
         assertThat(snapshot.firstEventMs()).isNotNull();
         assertThat(snapshot.firstTextMs()).isNotNull();

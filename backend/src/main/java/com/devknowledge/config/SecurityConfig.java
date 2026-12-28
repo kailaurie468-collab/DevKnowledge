@@ -35,7 +35,7 @@ public class SecurityConfig {
                                 "/api/providers", "/api/frameworks", "/api/frameworks/*/links",
                                 "/api/links/search", "/api/links/web-search",
                                 "/api/demos/generate", "/api/telemetry/errors",
-                                "/api/feedback").permitAll()
+                                "/api/feedback", "/api/public/landing/fun-clicks").permitAll()
                         .pathMatchers("/api/**").authenticated()
                         .anyExchange().permitAll()
                 )

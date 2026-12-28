@@ -46,7 +46,7 @@ public class NotificationService {
                         unused -> {
                         },
                         error -> log.warn("开发者邮件发送失败: subject={}, reason={}",
-                                subject, error.getMessage()));
+                                subject, SensitiveDataSanitizer.sanitize(error.getMessage())));
     }
 
     private void send(String subject, String body) {
@@ -64,5 +64,6 @@ public class NotificationService {
         message.setSubject(subject);
         message.setText(body);
         mailSender.send(message);
+        log.info("开发者邮件发送成功: subject={}", subject);
     }
 }

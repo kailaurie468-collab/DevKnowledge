@@ -3,6 +3,7 @@ package com.devknowledge.dto;
 import jakarta.validation.constraints.NotBlank;
 import lombok.Data;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -27,9 +28,11 @@ public class AiConfigRequest {
     @NotBlank
     private String baseUrl;
 
-    /** 模型名称 */
-    @NotBlank
+    /** 当前默认模型名称（可留空并由 models 首项自动填充） */
     private String model;
+
+    /** 该配置下绑定的多个模型 ID 列表（可选，兼容仅传单 model） */
+    private List<String> models;
 
     /** 最大输出 token 数 */
     private Integer maxTokens;

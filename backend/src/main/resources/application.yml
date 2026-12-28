@@ -2,6 +2,13 @@ server:
   port: 8080
 
 spring:
+  autoconfigure:
+    # 默认排除 Spring Data Redis 自动配置，避免 app.redis.enabled=false 时尝试连接本机 6379；
+    # 当 app.redis.enabled=true 时由 RedisInfraConfig 按需显式装配 LettuceConnectionFactory 与 ReactiveStringRedisTemplate
+    exclude:
+      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisReactiveAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration
   config:
     import: optional:file:.env[.properties],optional:file:../.env[.properties]
   codec:
@@ -29,6 +36,9 @@ spring:
     properties:
       mail.smtp.auth: ${MAIL_SMTP_AUTH:true}
       mail.smtp.starttls.enable: ${MAIL_SMTP_STARTTLS:true}
+      mail.smtp.connectiontimeout: ${MAIL_SMTP_CONNECTION_TIMEOUT:5000}
+      mail.smtp.timeout: ${MAIL_SMTP_TIMEOUT:5000}
+      mail.smtp.writetimeout: ${MAIL_SMTP_WRITE_TIMEOUT:5000}
 
 mybatis-plus:
   type-handlers-package: com.devknowledge.model
@@ -77,3 +87,19 @@ app:
     internal-token: ${EVAL_INTERNAL_TOKEN:}
     default-user-id: ${EVAL_DEFAULT_USER_ID:}
     weak-signal-capture-enabled: ${EVAL_WEAK_SIGNAL_CAPTURE_ENABLED:true}
+  # 多级意图路由 L1 启动预热与 L3 Fast 模型配置（fast-model 留空则复用用户当前活跃 AI 模型；llm-timeout-ms 超时自动降级 Fallback）
+  router:
+    l1-startup-warmup-enabled: ${ROUTER_L1_STARTUP_WARMUP_ENABLED:true}
+    fast-model: ${ROUTER_FAST_MODEL:}
+    llm-timeout-ms: ${ROUTER_LLM_TIMEOUT_MS:30000}
+  # 可选响应式 Redis L2 缓存与 Stream 队列配置（默认关闭，优雅降级为纯本地 Caffeine + 本地锁 + 有界内存队列）
+  redis:
+    enabled: ${REDIS_ENABLED:false}
+    host: ${REDIS_HOST:127.0.0.1}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+    database: ${REDIS_DATABASE:0}
+    timeout-ms: ${REDIS_TIMEOUT_MS:2000}
+  # 代码静态校验沙箱配置（为 P2-T05 预留：可显式指定本机 tsc 可执行文件路径，留空则自动探测）
+  sandbox:
+    tsc-bin: ${SANDBOX_TSC_BIN:}

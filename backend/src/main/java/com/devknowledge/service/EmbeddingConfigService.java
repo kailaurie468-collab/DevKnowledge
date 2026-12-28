@@ -33,6 +33,17 @@ public class EmbeddingConfigService {
                         .eq(UserEmbeddingConfig::getIsActive, true));
     }
 
+    /**
+     * 查询当前所有已激活的 Embedding 配置（按更新时间倒序，供 L1 原型缓存启动后台预热按模型去重使用）。
+     */
+    public List<UserEmbeddingConfig> listActiveConfigs() {
+        List<UserEmbeddingConfig> configs = configMapper.selectList(
+                new LambdaQueryWrapper<UserEmbeddingConfig>()
+                        .eq(UserEmbeddingConfig::getIsActive, true)
+                        .orderByDesc(UserEmbeddingConfig::getUpdatedAt));
+        return configs != null ? configs : List.of();
+    }
+
     public Mono<EmbeddingConfigResponse> getActiveConfigResponse(UUID userId) {
         return Mono.fromCallable(() -> {
             UserEmbeddingConfig config = getActiveConfig(userId);

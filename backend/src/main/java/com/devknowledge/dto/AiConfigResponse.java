@@ -1,9 +1,10 @@
 package com.devknowledge.dto;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.NoArgsConstructor;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -27,8 +28,11 @@ public class AiConfigResponse {
     /** API 基础地址 */
     private String baseUrl;
 
-    /** 模型名称 */
+    /** 当前激活/默认模型名称 */
     private String model;
+
+    /** 该配置下全部可用模型 ID 列表（始终包含当前 model） */
+    private List<String> models;
 
     /** 最大输出 token 数 */
     private Integer maxTokens;
@@ -37,13 +41,26 @@ public class AiConfigResponse {
     private Boolean isActive;
 
     /**
-     * 连通性测试结果
+     * 连通性测试结果（含上游 usage 与 KV Cache 缓存字段探测结果）
      */
     @Data
+    @NoArgsConstructor
     @AllArgsConstructor
     public static class TestResult {
         private boolean success;
         private String message;
+        /** 上游是否返回了 usage 统计对象 */
+        private Boolean usageReported;
+        /** 上游 usage 中是否检测到 KV Cache 缓存字段（如 prompt_tokens_details.cached_tokens / prompt_cache_hit_tokens） */
+        private Boolean kvCacheFieldSupported;
+        /** 命中的缓存统计字段名（未命中时为 null） */
+        private String kvCacheFieldName;
+        /** 面向用户的 KV Cache 观测提示语 */
+        private String kvCacheHint;
+
+        public TestResult(boolean success, String message) {
+            this(success, message, null, null, null, null);
+        }
     }
 
     /**

@@ -49,7 +49,7 @@ public class LlmUsageService {
         }
         Object raw = ctx.get(RequestTiming.CONTEXT_KEY);
         if (raw instanceof RequestTiming timing) {
-            return timing.snapshot("SUCCESS", null, null, null).requestId();
+            return timing.getRequestId();
         }
         return null;
     }

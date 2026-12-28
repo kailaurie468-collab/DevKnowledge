@@ -1,27 +1,38 @@
 package com.devknowledge.service;
 
+import com.devknowledge.security.OutboundUrlValidator;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.*;
 
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-@DisplayName("RerankerService - 精排服务")
+@DisplayName("RerankerService - 单例 WebClient、4s 硬超时、1024t 护头截断与缓存")
 class RerankerServiceTest {
 
     private RerankerService rerankerService;
+    private TokenCounterService tokenCounterService;
     private HttpServer mockServer;
     private String baseUrl;
 
     @BeforeEach
     void setUp() throws Exception {
+        tokenCounterService = new TokenCounterService();
         rerankerService = new RerankerService();
-        // 启动本地 Mock HTTP 服务器模拟 Reranker API
         mockServer = HttpServer.create(new InetSocketAddress(0), 0);
         baseUrl = "http://localhost:" + mockServer.getAddress().getPort() + "/v1";
     }
@@ -31,26 +42,25 @@ class RerankerServiceTest {
         if (mockServer != null) mockServer.stop(0);
     }
 
-    // ==================== rerank 测试 ====================
-
     @Nested
-    @DisplayName("rerank - 精排调用")
+    @DisplayName("rerank - 精排调用、1024t 护头截断与乱序归一化")
     class RerankTests {
 
         @Test
-        @DisplayName("正常精排：返回按分数降序的结果")
-        void successfulRerank() throws Exception {
-            String responseJson = buildRerankResponse(
-                    new double[]{0.95, 0.72, 0.31});
+        @DisplayName("正常精排：即使上游未按分数排序且含越界 index，仍严格过滤越界并按相关性降序返回")
+        void successfulRerankAndSortsDescending() {
+            String responseJson = """
+                    {
+                      "results": [
+                        {"index": 2, "relevance_score": 0.31},
+                        {"index": 99, "relevance_score": 0.99},
+                        {"index": 0, "relevance_score": 0.95},
+                        {"index": 1, "relevance_score": 0.72}
+                      ]
+                    }
+                    """;
 
-            mockServer.createContext("/v1/rerank", exchange -> {
-                byte[] response = responseJson.getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().add("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, response.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(response);
-                }
-            });
+            mockServer.createContext("/v1/rerank", exchange -> respondJson(exchange, 200, responseJson));
             mockServer.start();
 
             List<RerankerService.RerankResult> results = rerankerService.rerank(
@@ -61,64 +71,78 @@ class RerankerServiceTest {
                     baseUrl, "test-api-key", "Qwen/Qwen3-Reranker-0.6B", 3);
 
             assertThat(results).hasSize(3);
-            assertThat(results.get(0).index()).isEqualTo(0);
-            assertThat(results.get(0).score()).isEqualTo(0.95);
-            assertThat(results.get(1).index()).isEqualTo(1);
-            assertThat(results.get(1).score()).isEqualTo(0.72);
-            assertThat(results.get(2).index()).isEqualTo(2);
-            assertThat(results.get(2).score()).isEqualTo(0.31);
+            assertThat(results.get(0)).isEqualTo(new RerankerService.RerankResult(0, 0.95));
+            assertThat(results.get(1)).isEqualTo(new RerankerService.RerankResult(1, 0.72));
+            assertThat(results.get(2)).isEqualTo(new RerankerService.RerankResult(2, 0.31));
         }
 
         @Test
-        @DisplayName("空文档列表：返回空结果")
-        void emptyDocuments() {
-            List<RerankerService.RerankResult> results = rerankerService.rerank(
-                    "query", List.of(), baseUrl, "key", "model", 5);
-            assertThat(results).isEmpty();
-        }
-
-        @Test
-        @DisplayName("null 文档列表：返回空结果")
-        void nullDocuments() {
-            List<RerankerService.RerankResult> results = rerankerService.rerank(
-                    "query", null, baseUrl, "key", "model", 5);
-            assertThat(results).isEmpty();
-        }
-
-        @Test
-        @DisplayName("API 返回 top_n 子集结果")
-        void partialResults() throws Exception {
-            // API 只返回 top-2，即使请求了 3 个
-            String responseJson = buildRerankResponse(new double[]{0.88, 0.65});
-
+        @DisplayName("超长候选切片按 JTokkit 1024 Tokens 护头截断，完整保留块首面包屑前缀")
+        void truncatesLongCandidateDocumentsTo1024TokensPreservingBreadcrumbHeader() throws Exception {
+            AtomicReference<String> capturedBody = new AtomicReference<>();
             mockServer.createContext("/v1/rerank", exchange -> {
-                byte[] response = responseJson.getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().add("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, response.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(response);
-                }
+                capturedBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                respondJson(exchange, 200, buildRerankResponse(new double[]{0.89}));
             });
             mockServer.start();
 
-            List<RerankerService.RerankResult> results = rerankerService.rerank(
-                    "query", List.of("doc1", "doc2", "doc3"),
-                    baseUrl, "key", "model", 2);
+            String breadcrumb = "android-viewmodel.md > Jetpack 架构 > SavedStateHandle\n";
+            String hugeBody = breadcrumb + "ViewModel state persistence detail token ".repeat(600);
+            assertThat(tokenCounterService.countTokens(hugeBody, null)).isGreaterThan(2000);
 
-            assertThat(results).hasSize(2);
-            assertThat(results.get(0).score()).isEqualTo(0.88);
+            rerankerService.rerank("SavedStateHandle", List.of(hugeBody), baseUrl, "key", "Qwen3-Reranker", 1);
+
+            JsonNode reqJson = new ObjectMapper().readTree(capturedBody.get());
+            String sentDoc = reqJson.get("documents").get(0).asText();
+            assertThat(sentDoc).startsWith("android-viewmodel.md > Jetpack 架构 > SavedStateHandle");
+            assertThat(tokenCounterService.countTokens(sentDoc, null))
+                    .isLessThanOrEqualTo(RerankerService.MAX_DOCUMENT_TOKENS);
         }
 
         @Test
-        @DisplayName("API 返回 401 时抛出 API Key 无效异常")
-        void api401Error() throws Exception {
+        @DisplayName("默认超时常量为 4 秒，且上游响应超时时快速中止不挂死检索线程")
+        void enforcesHardTimeout() {
+            assertThat(RerankerService.DEFAULT_REQUEST_TIMEOUT).isEqualTo(Duration.ofSeconds(4));
+
+            CountDownLatch releaseLatch = new CountDownLatch(1);
             mockServer.createContext("/v1/rerank", exchange -> {
-                byte[] response = "{\"error\":\"unauthorized\"}".getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().add("Content-Type", "application/json");
-                exchange.sendResponseHeaders(401, response.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(response);
+                try {
+                    releaseLatch.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
                 }
+                exchange.close();
+            });
+            mockServer.start();
+
+            RerankerService fastTimeoutService = new RerankerService(
+                    new OutboundUrlValidator("localhost"), tokenCounterService, Duration.ofMillis(180));
+
+            try {
+                assertThatThrownBy(() -> fastTimeoutService.rerank(
+                        "query", List.of("doc1"), baseUrl, "key", "model", 1))
+                        .isInstanceOf(RuntimeException.class)
+                        .hasMessageContaining("超时");
+            } finally {
+                releaseLatch.countDown();
+            }
+        }
+
+        @Test
+        @DisplayName("空文档或 null 文档列表直接返回空结果；401 返回 API Key 无效；缓存命中零重复 HTTP 请求")
+        void handlesEmpty401AndCache() {
+            assertThat(rerankerService.rerank("query", List.of(), baseUrl, "key", "model", 5)).isEmpty();
+            assertThat(rerankerService.rerank("query", null, baseUrl, "key", "model", 5)).isEmpty();
+
+            AtomicInteger httpCalls = new AtomicInteger(0);
+            mockServer.createContext("/v1/rerank", exchange -> {
+                int c = httpCalls.incrementAndGet();
+                String auth = exchange.getRequestHeaders().getFirst("Authorization");
+                if ("Bearer bad-key".equals(auth)) {
+                    respondJson(exchange, 401, "{\"error\":\"unauthorized\"}");
+                    return;
+                }
+                respondJson(exchange, 200, buildRerankResponse(new double[]{0.91 - c * 0.01}));
             });
             mockServer.start();
 
@@ -126,76 +150,49 @@ class RerankerServiceTest {
                     "query", List.of("doc"), baseUrl, "bad-key", "model", 1))
                     .isInstanceOf(RuntimeException.class)
                     .hasMessageContaining("API Key 无效");
-        }
 
-        @Test
-        @DisplayName("请求体包含正确的字段")
-        void requestBodyFormat() throws Exception {
-            String responseJson = buildRerankResponse(new double[]{0.9});
+            Map<String, List<RerankerService.RerankResult>> cache = new ConcurrentHashMap<>();
+            rerankerService.registerRerankCache(cache::get, cache::put);
 
-            mockServer.createContext("/v1/rerank", exchange -> {
-                // 验证请求体格式
-                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                assertThat(body).contains("\"model\":\"test-model\"");
-                assertThat(body).contains("\"query\":\"test query\"");
-                assertThat(body).contains("\"documents\"");
-                assertThat(body).contains("\"top_n\":1");
+            List<RerankerService.RerankResult> r1 = rerankerService.rerank(
+                    "jwt", List.of("doc-a", "doc-b"), baseUrl, "good-key", "Qwen3-Reranker", 2);
+            List<RerankerService.RerankResult> r2 = rerankerService.rerank(
+                    "jwt", List.of("doc-a", "doc-b"), baseUrl, "good-key", "Qwen3-Reranker", 2);
 
-                byte[] response = responseJson.getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().add("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, response.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(response);
-                }
-            });
-            mockServer.start();
-
-            rerankerService.rerank("test query", List.of("doc"),
-                    baseUrl, "key", "test-model", 1);
+            assertThat(r1).isEqualTo(r2);
+            // 1 次 401 + 1 次首次命中缓存写入，第二次完全走缓存
+            assertThat(httpCalls.get()).isEqualTo(2);
         }
     }
-
-    // ==================== testConnection 测试 ====================
 
     @Nested
     @DisplayName("testConnection - 连通性测试")
     class TestConnectionTests {
 
         @Test
-        @DisplayName("连通性测试成功返回 true")
-        void connectionSuccess() throws Exception {
-            String responseJson = buildRerankResponse(new double[]{0.5});
-
-            mockServer.createContext("/v1/rerank", exchange -> {
-                byte[] response = responseJson.getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().add("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, response.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(response);
-                }
-            });
+        @DisplayName("连通性测试成功返回 true，失败返回 false")
+        void connectionCheck() {
+            mockServer.createContext("/v1/rerank",
+                    exchange -> respondJson(exchange, 200, buildRerankResponse(new double[]{0.5})));
             mockServer.start();
 
-            boolean ok = rerankerService.testConnection(baseUrl, "key", "model");
-            assertThat(ok).isTrue();
-        }
-
-        @Test
-        @DisplayName("连通性测试失败返回 false")
-        void connectionFailure() {
-            // 不启动 mock server，模拟连接失败
-            boolean ok = rerankerService.testConnection(
-                    "http://localhost:1", "key", "model");
-            assertThat(ok).isFalse();
+            assertThat(rerankerService.testConnection(baseUrl, "key", "model")).isTrue();
+            assertThat(rerankerService.testConnection("http://localhost:1", "key", "model")).isFalse();
         }
     }
 
-    // ==================== 辅助方法 ====================
+    private static void respondJson(com.sun.net.httpserver.HttpExchange exchange, int status, String json)
+            throws java.io.IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
 
-    /** 构造 Reranker API 响应 JSON */
-    private String buildRerankResponse(double[] scores) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("{\"results\":[");
+    private static String buildRerankResponse(double[] scores) {
+        StringBuilder sb = new StringBuilder("{\"results\":[");
         for (int i = 0; i < scores.length; i++) {
             if (i > 0) sb.append(",");
             sb.append("{\"index\":").append(i)

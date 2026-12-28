@@ -7,6 +7,7 @@ import com.devknowledge.dto.RagMetricResponse;
 import com.devknowledge.service.AiConfigService;
 import com.devknowledge.service.DemoService;
 import jakarta.validation.Valid;
+import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -68,12 +69,15 @@ public class SettingsController {
     }
 
     /**
-     * 切换激活配置
+     * 切换激活配置（可选指定切换至该配置下绑定的某个模型 ID）
      */
     @PostMapping("/user/ai-configs/{id}/activate")
-    public Mono<ResponseEntity<Void>> switchConfig(@PathVariable UUID id) {
+    public Mono<ResponseEntity<Void>> switchConfig(
+            @PathVariable UUID id,
+            @RequestBody(required = false) ActivateAiConfigRequest body) {
+        String targetModel = body != null ? body.getModel() : null;
         return resolveCurrentUserId()
-                .flatMap(userId -> aiConfigService.switchConfig(userId, id))
+                .flatMap(userId -> aiConfigService.switchConfig(userId, id, targetModel))
                 .then(Mono.just(ResponseEntity.ok().<Void>build()));
     }
 
@@ -88,12 +92,15 @@ public class SettingsController {
     }
 
     /**
-     * 测试当前激活配置的连通性
+     * 测试指定或当前激活 AI 配置的连通性，并探测上游是否返回 KV Cache 统计字段
      */
     @PostMapping("/user/ai-config/test")
-    public Mono<ResponseEntity<AiConfigResponse.TestResult>> testAiConfig() {
+    public Mono<ResponseEntity<AiConfigResponse.TestResult>> testAiConfig(
+            @RequestBody(required = false) TestAiConfigRequest body) {
+        UUID configId = body != null ? body.getConfigId() : null;
+        String model = body != null ? body.getModel() : null;
         return resolveCurrentUserId()
-                .flatMap(aiConfigService::testConfig)
+                .flatMap(userId -> aiConfigService.testConfig(userId, configId, model))
                 .map(ResponseEntity::ok);
     }
 
@@ -153,5 +160,16 @@ public class SettingsController {
             }
         }
         return null;
+    }
+
+    @Data
+    public static class ActivateAiConfigRequest {
+        private String model;
+    }
+
+    @Data
+    public static class TestAiConfigRequest {
+        private UUID configId;
+        private String model;
     }
 }

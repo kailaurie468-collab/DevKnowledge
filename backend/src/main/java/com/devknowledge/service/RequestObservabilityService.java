@@ -26,6 +26,8 @@ import java.util.UUID;
 public class RequestObservabilityService {
 
     private static final Logger log = LoggerFactory.getLogger(RequestObservabilityService.class);
+    /** 告警邮件正文附带的首屏脱敏堆栈上限字符数 */
+    private static final int ERROR_MAIL_DETAIL_MAX_CHARS = 1200;
 
     private final RequestTraceMapper requestTraceMapper;
     private final RequestSpanMapper requestSpanMapper;
@@ -149,6 +151,8 @@ public class RequestObservabilityService {
                 appVersion: %s
                 environment: %s
                 durationMs: %s
+                errorDetail:
+                %s
                 """.formatted(
                 safe(report.getRequestId()),
                 safe(report.getSource()),
@@ -160,7 +164,19 @@ public class RequestObservabilityService {
                 safe(report.getPage()),
                 safe(report.getAppVersion()),
                 safe(report.getEnvironment()),
-                report.getDurationMs());
+                report.getDurationMs(),
+                truncateForMail(report.getErrorDetail()));
+    }
+
+    private String truncateForMail(String detail) {
+        if (detail == null || detail.isBlank()) {
+            return "-";
+        }
+        String trimmed = detail.trim();
+        if (trimmed.length() <= ERROR_MAIL_DETAIL_MAX_CHARS) {
+            return trimmed;
+        }
+        return trimmed.substring(0, ERROR_MAIL_DETAIL_MAX_CHARS) + "\n... (堆栈已截断，完整内容请查看管理后台)";
     }
 
     private String buildFeedbackMail(UserFeedback feedback) {

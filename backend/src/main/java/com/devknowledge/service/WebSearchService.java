@@ -1,10 +1,13 @@
 package com.devknowledge.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.reactive.function.client.ExchangeStrategies;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -18,32 +21,61 @@ import java.util.regex.Pattern;
 @Service
 public class WebSearchService {
 
+    private static final Logger log = LoggerFactory.getLogger(WebSearchService.class);
+    private static final String DEFAULT_BASE_URL = "https://cn.bing.com";
+    private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(10);
+    /** 提升响应体缓冲上限至 2MB，避免 Bing 搜索 HTML 超过默认 256KB 触发 DataBufferLimitException */
+    private static final int MAX_IN_MEMORY_SIZE = 2 * 1024 * 1024;
+
     private final WebClient webClient;
+    private final Duration searchTimeout;
 
     public WebSearchService() {
+        this(DEFAULT_BASE_URL, DEFAULT_TIMEOUT);
+    }
+
+    /**
+     * 支持自定义目标地址与超时的包级构造器（供单元测试验证超时、大包与异常降级）。
+     */
+    WebSearchService(String baseUrl, Duration timeout) {
+        this.searchTimeout = (timeout != null && !timeout.isNegative() && !timeout.isZero())
+                ? timeout
+                : DEFAULT_TIMEOUT;
+        ExchangeStrategies strategies = ExchangeStrategies.builder()
+                .codecs(c -> c.defaultCodecs().maxInMemorySize(MAX_IN_MEMORY_SIZE))
+                .build();
         this.webClient = WebClient.builder()
-                .baseUrl("https://cn.bing.com")
+                .baseUrl(baseUrl != null && !baseUrl.isBlank() ? baseUrl : DEFAULT_BASE_URL)
                 .defaultHeader("User-Agent",
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
                 .defaultHeader("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .exchangeStrategies(strategies)
                 .build();
     }
 
     /**
      * 执行 Web 搜索
-     * 请求 Bing 搜索页面，解析搜索结果
+     * 请求 Bing 搜索页面，解析搜索结果（10s 超时、2MB 缓冲与异常自动降级空列表）
      *
      * @param query 搜索关键词
      * @param limit 最大返回条数
      * @return 搜索结果列表
      */
     public Mono<List<WebSearchResult>> search(String query, int limit) {
+        if (query == null || query.isBlank() || limit <= 0) {
+            return Mono.just(List.of());
+        }
         return webClient.get()
                 .uri(uriBuilder -> uriBuilder.path("/search").queryParam("q", query).build())
                 .retrieve()
                 .bodyToMono(String.class)
+                .timeout(searchTimeout)
                 .map(html -> parseResults(html, limit))
-                .subscribeOn(Schedulers.boundedElastic());
+                .onErrorResume(e -> {
+                    log.warn("Web 搜索失败或超时，降级返回空结果: type={}, reason={}",
+                            e.getClass().getSimpleName(), SensitiveDataSanitizer.sanitize(e.getMessage()));
+                    return Mono.just(List.of());
+                });
     }
 
     /**

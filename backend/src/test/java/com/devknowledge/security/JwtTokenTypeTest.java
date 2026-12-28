@@ -214,7 +214,7 @@ class JwtTokenTypeTest {
             mockProfile.setEmail("alice@example.com");
             when(authService.getProfile(userId)).thenReturn(Mono.just(mockProfile));
 
-            AuthController controller = new AuthController(authService);
+            AuthController controller = new AuthController(authService, new IpRateLimiter(false));
 
             // 未登录调用 -> 401
             assertThatThrownBy(() -> controller.getProfile().block())
@@ -233,6 +233,58 @@ class JwtTokenTypeTest {
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
             assertThat(response.getBody()).isNotNull();
             assertThat(response.getBody().getId()).isEqualTo(userId);
+        }
+
+        @Test
+        @DisplayName("AuthController 登录、注册、刷新端点接入 IpRateLimiter，超限返回 429")
+        void authEndpointsEnforceIpRateLimiter() {
+            AuthService authService = mock(AuthService.class);
+            when(authService.login(org.mockito.ArgumentMatchers.any())).thenReturn(Mono.just(new AuthResponse("a", "r", 1000L)));
+            when(authService.register(org.mockito.ArgumentMatchers.any())).thenReturn(Mono.just(new AuthResponse("a", "r", 1000L)));
+            when(authService.refresh(org.mockito.ArgumentMatchers.any())).thenReturn(Mono.just(new AuthResponse("a", "r", 1000L)));
+
+            AuthController controller = new AuthController(authService, new IpRateLimiter(false));
+            org.springframework.mock.web.server.MockServerWebExchange exchange =
+                    org.springframework.mock.web.server.MockServerWebExchange.from(
+                            org.springframework.mock.http.server.reactive.MockServerHttpRequest.post("/api/auth/register")
+                                    .remoteAddress(new java.net.InetSocketAddress("198.51.100.7", 12345))
+                                    .build());
+
+            com.devknowledge.dto.RegisterRequest regReq = new com.devknowledge.dto.RegisterRequest();
+            regReq.setEmail("u@example.com");
+            regReq.setPassword("secret123");
+            regReq.setDisplayName("U");
+
+            // 连续注册 5 次放行，第 6 次触发 429
+            for (int i = 0; i < 5; i++) {
+                assertThat(controller.register(exchange, regReq).block().getStatusCode()).isEqualTo(HttpStatus.OK);
+            }
+            assertThatThrownBy(() -> controller.register(exchange, regReq).block())
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                            .isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
+
+            // 连续登录 10 次放行，第 11 次触发 429
+            com.devknowledge.dto.LoginRequest loginReq = new com.devknowledge.dto.LoginRequest();
+            loginReq.setEmail("u@example.com");
+            loginReq.setPassword("secret123");
+            for (int i = 0; i < 10; i++) {
+                assertThat(controller.login(exchange, loginReq).block().getStatusCode()).isEqualTo(HttpStatus.OK);
+            }
+            assertThatThrownBy(() -> controller.login(exchange, loginReq).block())
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                            .isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
+
+            // 连续刷新 20 次放行，第 21 次触发 429
+            for (int i = 0; i < 20; i++) {
+                assertThat(controller.refresh(exchange, java.util.Map.of("refreshToken", "rt")).block().getStatusCode())
+                        .isEqualTo(HttpStatus.OK);
+            }
+            assertThatThrownBy(() -> controller.refresh(exchange, java.util.Map.of("refreshToken", "rt")).block())
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                            .isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
         }
     }
 }
