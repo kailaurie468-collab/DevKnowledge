@@ -6,6 +6,9 @@ import com.devknowledge.mapper.KnowledgeBaseMapper;
 import com.devknowledge.model.KnowledgeBase;
 import com.devknowledge.service.DemoService;
 import com.devknowledge.service.KbService;
+import com.devknowledge.service.TokenCounterService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.Data;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,6 +66,8 @@ public class EvalInternalController {
     private final KbService kbService;
     private final DemoService demoService;
     private final KnowledgeBaseMapper knowledgeBaseMapper;
+    private final TokenCounterService tokenCounterService;
+    private final ObjectMapper objectMapper = new ObjectMapper();
     private final String configuredInternalToken;
     private final String configuredDefaultUserId;
 
@@ -71,11 +76,13 @@ public class EvalInternalController {
             KbService kbService,
             DemoService demoService,
             KnowledgeBaseMapper knowledgeBaseMapper,
+            @Autowired(required = false) TokenCounterService tokenCounterService,
             @Value("${app.eval.internal-token:}") String configuredInternalToken,
             @Value("${app.eval.default-user-id:}") String configuredDefaultUserId) {
         this.kbService = kbService;
         this.demoService = demoService;
         this.knowledgeBaseMapper = knowledgeBaseMapper;
+        this.tokenCounterService = tokenCounterService != null ? tokenCounterService : new TokenCounterService();
         this.configuredInternalToken = configuredInternalToken;
         this.configuredDefaultUserId = configuredDefaultUserId;
     }
@@ -135,34 +142,40 @@ public class EvalInternalController {
 
         // 3. 在 boundedElastic 响应式解析目标评测用户 ID（优先 request.userId -> 配置默认 userId -> kbId 所属用户）
         return resolveEvalUserId(request)
-                .flatMap(userId -> executeRetrievalIfApplicable(userId, request, topK)
-                        .flatMap(retrievalSnap -> {
-                            // 支持纯检索离线/半离线评估模式（不触发大模型生成）
-                            if (Boolean.TRUE.equals(request.getRetrievalOnly())) {
-                                EvalRunResponse resp = new EvalRunResponse();
-                                resp.setAnswer("");
-                                resp.setRetrievedChunks(retrievalSnap.chunks());
-                                resp.setToolTrajectory(List.of());
-                                resp.setRetrievalMs(retrievalSnap.retrievalMs());
-                                resp.setBm25Count(retrievalSnap.bm25Count());
-                                resp.setVectorCount(retrievalSnap.vectorCount());
-                                resp.setMergedCount(retrievalSnap.mergedCount());
-                                resp.setRerankUsed(retrievalSnap.rerankUsed());
-                                resp.setTotalTokens(0);
-                                resp.setTotalElapsedMs(elapsedMillis(requestStartNanos));
-                                resp.setWarnings(List.of());
-                                return Mono.just(ResponseEntity.ok(resp));
-                            }
+                .flatMap(userId -> {
+                    // 纯检索离线/半离线评估模式：仅执行一次检索，不触发大模型生成
+                    if (Boolean.TRUE.equals(request.getRetrievalOnly())) {
+                        return executeRetrievalIfApplicable(userId, request, topK)
+                                .map(retrievalSnap -> {
+                                    EvalRunResponse resp = new EvalRunResponse();
+                                    resp.setAnswer("");
+                                    resp.setRetrievedChunks(retrievalSnap.chunks());
+                                    resp.setToolTrajectory(List.of());
+                                    resp.setRetrievalMs(retrievalSnap.retrievalMs());
+                                    resp.setBm25Count(retrievalSnap.bm25Count());
+                                    resp.setVectorCount(retrievalSnap.vectorCount());
+                                    resp.setMergedCount(retrievalSnap.mergedCount());
+                                    resp.setRerankUsed(retrievalSnap.rerankUsed());
+                                    resp.setTotalTokens(0);
+                                    resp.setTotalElapsedMs(elapsedMillis(requestStartNanos));
+                                    resp.setWarnings(List.of());
+                                    return ResponseEntity.ok(resp);
+                                });
+                    }
 
-                            GenerateDemoRequest demoReq = buildGenerateDemoRequest(request, topK);
-                            return demoService.generateDemo(userId, demoReq)
-                                    .collectList()
-                                    .map(events -> aggregateEvalResponse(
-                                            demoReq.getPrompt(),
-                                            retrievalSnap,
-                                            events,
-                                            requestStartNanos));
-                        }));
+                    // 完整端到端评测模式：直接交由 DemoService 执行单次检索 + 生成，通过 Reactor Context 捕获检索快照，
+                    // 彻底消除双重检索浪费并隔离生产 demos / rag_metrics / llm_usage / eval_badcase_inbox。
+                    GenerateDemoRequest demoReq = buildGenerateDemoRequest(request, topK);
+                    DemoService.EvalCapture evalCapture = new DemoService.EvalCapture();
+                    return demoService.generateDemo(userId, demoReq)
+                            .contextWrite(DemoService.withEvalCapture(evalCapture))
+                            .collectList()
+                            .map(events -> aggregateEvalResponse(
+                                    demoReq.getPrompt(),
+                                    evalCapture.getRetrieval(),
+                                    events,
+                                    requestStartNanos));
+                });
     }
 
     private Mono<UUID> resolveEvalUserId(EvalRunRequest request) {
@@ -239,7 +252,7 @@ public class EvalInternalController {
 
     private ResponseEntity<EvalRunResponse> aggregateEvalResponse(
             String effectivePrompt,
-            RetrievalSnapshot retrievalSnap,
+            DemoService.CapturedRetrieval capturedRetrieval,
             List<ServerSentEvent<String>> events,
             long requestStartNanos) {
 
@@ -247,6 +260,7 @@ public class EvalInternalController {
         List<EvalToolStep> toolSteps = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
         List<String> errors = new ArrayList<>();
+        String fallbackSourcesJson = null;
 
         for (ServerSentEvent<String> sse : events) {
             if (sse == null || sse.event() == null) continue;
@@ -255,6 +269,9 @@ public class EvalInternalController {
                 case "text" -> answerBuilder.append(data);
                 case "warning" -> {
                     if (!data.isBlank()) warnings.add(data);
+                }
+                case "sources" -> {
+                    if (!data.isBlank()) fallbackSourcesJson = data;
                 }
                 case "tool_call" -> {
                     int colonIdx = data.indexOf(':');
@@ -270,10 +287,11 @@ public class EvalInternalController {
                     String preview = data.length() <= TOOL_RESULT_PREVIEW_MAX_CHARS
                             ? data
                             : data.substring(0, TOOL_RESULT_PREVIEW_MAX_CHARS) + "...";
-                    if (!toolSteps.isEmpty()) {
-                        EvalToolStep latest = toolSteps.get(toolSteps.size() - 1);
-                        if (latest.getResultPreview() == null) {
-                            latest.setResultPreview(preview);
+                    // 按顺序匹配首个尚未填充 resultPreview 的 tool_call step，避免单轮多工具调用错绑
+                    for (EvalToolStep step : toolSteps) {
+                        if (step.getResultPreview() == null) {
+                            step.setResultPreview(preview);
+                            break;
                         }
                     }
                 }
@@ -281,7 +299,7 @@ public class EvalInternalController {
                     if (!data.isBlank()) errors.add(data);
                 }
                 default -> {
-                    // thought / sources / done 事件按需忽略
+                    // thought / route / metadata / done 事件按需忽略
                 }
             }
         }
@@ -290,6 +308,8 @@ public class EvalInternalController {
         if (answer.isEmpty() && !errors.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, String.join("; ", errors));
         }
+
+        RetrievalSnapshot retrievalSnap = resolveRetrievalSnapshot(capturedRetrieval, fallbackSourcesJson);
 
         EvalRunResponse response = new EvalRunResponse();
         response.setAnswer(answer);
@@ -304,6 +324,70 @@ public class EvalInternalController {
         response.setTotalElapsedMs(elapsedMillis(requestStartNanos));
         response.setWarnings(warnings);
         return ResponseEntity.ok(response);
+    }
+
+    private RetrievalSnapshot resolveRetrievalSnapshot(
+            DemoService.CapturedRetrieval captured,
+            String fallbackSourcesJson) {
+        if (captured != null) {
+            List<DemoService.CapturedChunk> raw = captured.chunks() != null ? captured.chunks() : List.of();
+            List<EvalRetrievedChunk> mapped = new ArrayList<>(raw.size());
+            for (DemoService.CapturedChunk item : raw) {
+                EvalRetrievedChunk chunk = new EvalRetrievedChunk();
+                chunk.setId(item.id());
+                chunk.setDocId(item.docId());
+                chunk.setFilename(item.filename());
+                chunk.setChunkIndex(item.chunkIndex());
+                chunk.setContent(item.content() != null ? item.content() : "");
+                chunk.setHeadingPath(extractHeadingPath(item.filename(), item.content()));
+                chunk.setScore(Double.isFinite(item.score()) ? item.score() : 0.0);
+                mapped.add(chunk);
+            }
+            return new RetrievalSnapshot(
+                    mapped,
+                    captured.retrievalMs(),
+                    captured.bm25Count(),
+                    captured.vectorCount(),
+                    captured.mergedCount(),
+                    captured.rerankUsed());
+        }
+        if (fallbackSourcesJson != null && !fallbackSourcesJson.isBlank()) {
+            List<EvalRetrievedChunk> parsed = parseFallbackSources(fallbackSourcesJson);
+            if (!parsed.isEmpty()) {
+                return new RetrievalSnapshot(parsed, 0L, 0, 0, parsed.size(), false);
+            }
+        }
+        return RetrievalSnapshot.empty();
+    }
+
+    private List<EvalRetrievedChunk> parseFallbackSources(String sourcesJson) {
+        try {
+            JsonNode arr = objectMapper.readTree(sourcesJson);
+            if (arr == null || !arr.isArray()) {
+                return List.of();
+            }
+            List<EvalRetrievedChunk> list = new ArrayList<>(arr.size());
+            int idx = 0;
+            for (JsonNode item : arr) {
+                if (item == null || !item.isObject()) continue;
+                EvalRetrievedChunk chunk = new EvalRetrievedChunk();
+                String filename = item.has("filename") && !item.get("filename").isNull()
+                        ? item.get("filename").asText()
+                        : (item.has("title") && !item.get("title").isNull() ? item.get("title").asText() : "unknown");
+                String content = item.has("snippet") && !item.get("snippet").isNull()
+                        ? item.get("snippet").asText()
+                        : "";
+                chunk.setFilename(filename);
+                chunk.setChunkIndex(idx++);
+                chunk.setContent(content);
+                chunk.setHeadingPath(extractHeadingPath(filename, content));
+                chunk.setScore(item.has("score") && item.get("score").isNumber() ? item.get("score").asDouble(0.0) : 0.0);
+                list.add(chunk);
+            }
+            return list;
+        } catch (Exception e) {
+            return List.of();
+        }
     }
 
     /**
@@ -357,29 +441,20 @@ public class EvalInternalController {
         return sb.toString();
     }
 
-    private static int estimateTokensBpe(String prompt, List<EvalRetrievedChunk> chunks, String answer) {
-        int total = estimateSingleTextTokens(prompt) + estimateSingleTextTokens(answer);
+    /**
+     * 使用单例 TokenCounterService（JTokkit cl100k_base BPE）真实统计评测 Prompt、检索上下文与回答 Token 数。
+     */
+    private int estimateTokensBpe(String prompt, List<EvalRetrievedChunk> chunks, String answer) {
+        int total = tokenCounterService.countTokens(prompt, null)
+                + tokenCounterService.countTokens(answer, null);
         if (chunks != null) {
             for (EvalRetrievedChunk c : chunks) {
-                total += estimateSingleTextTokens(c.getContent());
+                if (c != null) {
+                    total += tokenCounterService.countTokens(c.getContent(), null);
+                }
             }
         }
         return total;
-    }
-
-    private static int estimateSingleTextTokens(String text) {
-        if (text == null || text.isEmpty()) return 0;
-        int cjkChars = 0;
-        int asciiChars = 0;
-        for (int i = 0; i < text.length(); i++) {
-            char ch = text.charAt(i);
-            if (Character.UnicodeScript.of(ch) == Character.UnicodeScript.HAN) {
-                cjkChars++;
-            } else if (!Character.isWhitespace(ch)) {
-                asciiChars++;
-            }
-        }
-        return (int) Math.ceil(cjkChars * 1.4 + asciiChars / 3.6);
     }
 
     private static long elapsedMillis(long startNanos) {

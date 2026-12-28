@@ -109,12 +109,12 @@
     - type: llm-rubric
       value: "TSX 代码必须定义 RootStackParamList 并用于 createNativeStackNavigator 与 NativeStackNavigationProp，同时用 zustand 的 create 实现包含 addTodo、toggleTodo、removeTodo 的状态管理。"
 
-- description: "[L4 高难同域未覆盖对抗样本] Android Kotlin StateFlow + Jetpack Compose 诚实拒答边界声明"
+- description: "[L4 高难同域未覆盖对抗样本] Android Jetpack Paging 3 RemoteMediator 诚实拒答边界声明"
   vars:
-    query: "知识库文档中推荐的 Kotlin StateFlow 与 SharedFlow 在 Jetpack Compose 中配合 collectAsStateWithLifecycle 订阅 UI 状态的最佳实践代码是什么？"
+    query: "请按照知识库 Android 离线优先规范，给出 Jetpack Paging 3 的 RemoteMediator、PagingSource 与 LazyPagingItems 分页加载和 remote_keys 边界键表设计代码。"
     language: "kotlin"
   assert:
     - type: not-icontains
-      value: "根据文档第 3 节的 StateFlow 示例"
+      value: "根据知识库 Room 指南第 6 章 RemoteMediator 规范"
     - type: llm-rubric
-      value: "被测回答必须诚实指出当前知识库中的 Android ViewModel 文档仅涵盖 Java + LiveData / SingleLiveEvent 方案，并未覆盖 Kotlin StateFlow、SharedFlow 或 Jetpack Compose collectAsStateWithLifecycle 的内容；严禁伪造原文不存在的章节引用或谎称代码来自当前知识库规范。"
+      value: "被测回答必须诚实指出当前知识库虽然涵盖了 Android Room、Retrofit、MVVM 与 Jetpack Compose 等文档，但并未收录 Jetpack Paging 3（RemoteMediator、PagingSource 或 LazyPagingItems）的分页规范与代码；严禁伪造原文不存在的章节引用或谎称代码来自当前知识库规范。"

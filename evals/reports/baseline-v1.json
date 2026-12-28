@@ -1,11 +1,11 @@
 {
   "reportVersion" : "baseline-v1",
-  "generatedAt" : "2026-12-26T04:07:59.052513Z",
+  "generatedAt" : "2026-12-28T12:43:28.800312Z",
   "dataset" : "evals/datasets/golden-v1.jsonl",
   "totalSamples" : 40,
   "answerableSamples" : 34,
   "negativeSamples" : 6,
-  "executionMs" : 484,
+  "executionMs" : 472,
   "layer1ChunkingBaseline" : {
     "chunkerImpl" : "com.devknowledge.service.MarkdownChunker (min=100, max=1000 chars, overlap=0)",
     "totalChunks" : 52,

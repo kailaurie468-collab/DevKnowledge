@@ -20,6 +20,12 @@ jobs:
     name: Dataset Schema + Offline Chunking/IR + Optional Promptfoo
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      EVAL_INTERNAL_TOKEN: ${{ secrets.EVAL_INTERNAL_TOKEN }}
+      EVAL_KB_ID: ${{ secrets.EVAL_KB_ID }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      EVAL_SERVER_READY: ${{ vars.EVAL_SERVER_READY }}
+      EVAL_BASE_URL: ${{ vars.EVAL_BASE_URL || 'http://localhost:8080' }}
 
     steps:
       - name: Checkout repository
@@ -40,6 +46,7 @@ jobs:
         run: |
           node evals/scripts/validate_dataset.mjs
           node evals/scripts/code_check.mjs --self-test
+          node evals/scripts/export_regression_to_promptfoo.mjs --self-test
 
       - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v4
@@ -62,11 +69,6 @@ jobs:
 
       - name: Gate 3 - Optional End-to-End Promptfoo Regression (when secrets are configured)
         if: ${{ env.EVAL_INTERNAL_TOKEN != '' && env.EVAL_KB_ID != '' && env.OPENAI_API_KEY != '' && env.EVAL_SERVER_READY == 'true' }}
-        env:
-          EVAL_INTERNAL_TOKEN: ${{ secrets.EVAL_INTERNAL_TOKEN }}
-          EVAL_KB_ID: ${{ secrets.EVAL_KB_ID }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          EVAL_SERVER_READY: ${{ vars.EVAL_SERVER_READY }}
         run: |
           mkdir -p evals/reports
           npx --yes promptfoo@latest eval \

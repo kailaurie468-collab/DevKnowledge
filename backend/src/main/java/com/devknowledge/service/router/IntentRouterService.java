@@ -182,9 +182,17 @@ public class IntentRouterService {
     }
 
     private static RoutePlan buildLocalFallback(RouteRequest req, RoutePlan l1Plan, long latencyMs) {
-        IntentTarget fallbackTarget = (l1Plan != null && l1Plan.getTarget() != null && l1Plan.getConfidence() >= 0.30)
-                ? l1Plan.getTarget()
-                : (req.kbId() != null ? IntentTarget.KB_RAG : IntentTarget.AGENT_DEMO_TOOL);
+        IntentTarget fallbackTarget;
+        if (l1Plan != null
+                && l1Plan.getTarget() != null
+                && l1Plan.getTarget() != IntentTarget.CLARIFY_OR_REFUSE
+                && l1Plan.getConfidence() >= 0.30) {
+            fallbackTarget = l1Plan.getTarget();
+        } else if (l1Plan != null && l1Plan.getTarget() == IntentTarget.CLARIFY_OR_REFUSE) {
+            fallbackTarget = req.kbId() != null ? IntentTarget.KB_RAG : IntentTarget.DIRECT_LLM;
+        } else {
+            fallbackTarget = req.kbId() != null ? IntentTarget.KB_RAG : IntentTarget.AGENT_DEMO_TOOL;
+        }
         return RoutePlan.builder()
                 .target(fallbackTarget)
                 .tier(RoutePlan.RouteTier.FALLBACK)

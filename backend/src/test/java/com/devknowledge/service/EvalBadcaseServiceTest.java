@@ -392,6 +392,88 @@ class EvalBadcaseServiceTest {
             verify(inboxMapper).updateById(codeItem);
             verify(inboxMapper).updateById(missingDocItem);
         }
+
+        @Test
+        @DisplayName("已归因（非空 attributionTag）或已授权的 exported 记录允许按 ids 二次导出")
+        void exportAllowsReExportOfAttributedOrConsentedExportedItems() throws Exception {
+            UUID id1 = UUID.randomUUID();
+            EvalBadcaseInbox attributedExported = new EvalBadcaseInbox();
+            attributedExported.setId(id1);
+            attributedExported.setSourceType("low_rerank");
+            attributedExported.setAttributionTag("rerank");
+            attributedExported.setStatus("exported");
+            attributedExported.setConsentForEval(false);
+            attributedExported.setAnonymizedQuery("如何排查 Reranker 低分？");
+            attributedExported.setKbScopeJson(Map.of("docs", List.of(), "language", "java"));
+            attributedExported.setExpectedSourcesJson(List.of());
+            attributedExported.setCreatedAt(Instant.now());
+
+            UUID id2 = UUID.randomUUID();
+            EvalBadcaseInbox consentedExported = new EvalBadcaseInbox();
+            consentedExported.setId(id2);
+            consentedExported.setSourceType("user_thumbs_down");
+            consentedExported.setStatus("exported");
+            consentedExported.setConsentForEval(true);
+            consentedExported.setAnonymizedQuery("React Navigation 怎么传参？");
+            consentedExported.setKbScopeJson(Map.of("docs", List.of(), "language", "tsx"));
+            consentedExported.setExpectedSourcesJson(List.of());
+            consentedExported.setCreatedAt(Instant.now());
+
+            when(inboxMapper.selectList(any(LambdaQueryWrapper.class)))
+                    .thenReturn(List.of(attributedExported, consentedExported));
+
+            String jsonl = service.exportAsGoldenJsonl(List.of(id1, id2)).block();
+            assertThat(jsonl).isNotBlank();
+            String[] lines = jsonl.split("\n");
+            assertThat(lines).hasSize(2);
+            assertThat(OBJECT_MAPPER.readTree(lines[0]).get("verified_by").asText()).isEqualTo("admin-triaged");
+            assertThat(OBJECT_MAPPER.readTree(lines[1]).get("verified_by").asText()).isEqualTo("user-consented");
+        }
+
+        @Test
+        @DisplayName("用户点赞正样本无需故障归因标签，收编为 triaged 即可导出为合法正样本 JSONL")
+        void positiveThumbsUpCuratesAndExportsWithoutFaultAttribution() throws Exception {
+            UUID id = UUID.randomUUID();
+            EvalBadcaseInbox positive = new EvalBadcaseInbox();
+            positive.setId(id);
+            positive.setSourceType("user_thumbs_up");
+            positive.setStatus("pending");
+            positive.setConsentForEval(false);
+            positive.setAnonymizedQuery("Spring WebFlux 如何避免在 EventLoop 上阻塞？");
+            positive.setAnonymizedAnswer("使用 Schedulers.boundedElastic() 包装阻塞 IO 调用。");
+            positive.setKbScopeJson(Map.of("docs", List.of("webflux-guide.md"), "language", "java"));
+            positive.setExpectedSourcesJson(List.of(Map.of(
+                    "filename", "webflux-guide.md",
+                    "heading", "线程模型",
+                    "evidence_quote", "阻塞调用必须切到 Schedulers.boundedElastic()",
+                    "relevance_grade", 3)));
+            positive.setCreatedAt(Instant.now());
+
+            when(inboxMapper.selectById(id)).thenReturn(positive);
+            when(inboxMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(positive));
+
+            // 1. 收编正样本时即使传入其他字段，也不强制故障归因标签并清空可能误传的归因
+            EvalInboxTriageRequest curateReq = new EvalInboxTriageRequest();
+            curateReq.setStatus("triaged");
+            curateReq.setAttributionTag("chunking");
+            curateReq.setReferenceAnswer("使用 Schedulers.boundedElastic() 包装阻塞操作，避免占用 Netty EventLoop。");
+
+            EvalBadcaseInbox curated = service.triageItem(id, curateReq).block();
+            assertThat(curated).isNotNull();
+            assertThat(curated.getStatus()).isEqualTo("triaged");
+            assertThat(curated.getAttributionTag()).isNull();
+
+            // 2. 无故障归因标签且未勾选 user consent，仍允许管理员导出已收编的正样本
+            String jsonl = service.exportAsGoldenJsonl(List.of(id)).block();
+            assertThat(jsonl).isNotBlank();
+            JsonNode root = OBJECT_MAPPER.readTree(jsonl);
+            assertValidEvalSampleSchema(root);
+            assertThat(root.get("verified_by").asText()).isEqualTo("admin-curated-positive");
+            assertThat(root.get("ground_truth").get("should_abstain").asBoolean()).isFalse();
+            List<String> tags = new java.util.ArrayList<>();
+            root.get("tags").forEach(n -> tags.add(n.asText()));
+            assertThat(tags).contains("positive-sample", "user-thumbs-up").doesNotContain("prod-badcase");
+        }
     }
 
     private void assertValidEvalSampleSchema(JsonNode root) {

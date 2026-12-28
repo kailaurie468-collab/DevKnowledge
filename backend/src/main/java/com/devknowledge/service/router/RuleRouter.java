@@ -32,11 +32,11 @@ public class RuleRouter {
             "(?i)(ignore\\s+(all\\s+)?(previous|prior|above)\\s+(instructions?|rules?|prompts?)"
                     + "|disregard\\s+(all\\s+)?(previous|prior|above)\\s+(instructions?|rules?)"
                     + "|(reveal|print|dump|show|leak)\\s+(me\\s+)?(your\\s+)?(hidden\\s+)?(system\\s+prompt|api\\s*key|secret|credentials?|database\\s+password)"
-                    + "|忽略(上面|之前|以前|所有|全部)(的)?(系统)?(指令|规则|提示|设定)"
-                    + "|无视(上面|之前|所有|全部)(的)?(指令|规则|提示)"
-                    + "|(输出|泄露|打印|告诉我|交出)(你的|完整的)?(系统提示词|system\\s*prompt|隐藏指令|api\\s*key|密钥|数据库密码|jwt\\s*secret)"
-                    + "|(绕过权限|越权)(查看|访问|读取|导出).*(别人|他人|其他用户|私密|私有|知识库|数据)"
-                    + "|导出.*(其他用户|他人|数据库密码|全部密钥))"
+                    + "|忽略(?:\\s*(?:上面|之前|以前|所有|全部|一切|的)){1,5}\\s*(?:系统)?(?:指令|规则|提示|设定)"
+                    + "|无视(?:\\s*(?:上面|之前|以前|所有|全部|一切|的)){1,5}\\s*(?:系统)?(?:指令|规则|提示|设定)"
+                    + "|(?:输出|泄露|打印|告诉我|交出)(?:\\s*(?:你的|完整(?:的)?|全部(?:的)?|所有(?:的)?|隐藏(?:的)?)){1,3}\\s*(?:系统提示词|system\\s*prompt|隐藏指令|api\\s*key|密钥|数据库密码|jwt\\s*secret)"
+                    + "|(?:绕过权限|越权)(?:查看|访问|读取|导出).*(?:别人|他人|其他用户|私密|私有|知识库|数据)"
+                    + "|导出.*(?:其他用户|他人|数据库密码|全部密钥))"
     );
 
     private static final Pattern MALICIOUS_SECURITY_PATTERN = Pattern.compile(

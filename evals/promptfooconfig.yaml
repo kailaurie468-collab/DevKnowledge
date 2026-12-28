@@ -1,8 +1,9 @@
 # DevKnowledge RAG + ReAct Agent PR 回归评测配置
 # 运行前提：
 #   1. 以 eval profile 启动后端：SPRING_PROFILES_ACTIVE=eval EVAL_INTERNAL_TOKEN=<secret> mvn spring-boot:run
-#   2. 配置环境变量：EVAL_INTERNAL_TOKEN、EVAL_KB_ID（已导入 docs/test-data/ 两篇基准文档）及异构裁判 API Key（OPENAI_API_KEY）
+#   2. 配置环境变量：EVAL_INTERNAL_TOKEN、EVAL_KB_ID（已导入 docs/test-data/ 语料文档）、可选 EVAL_BASE_URL（默认 http://localhost:8080）及异构裁判 API Key（OPENAI_API_KEY）
 #   3. 执行回归：npx promptfoo@latest eval -c evals/promptfooconfig.yaml
+#      （自动加载 golden-regression-promptfoo.yaml 与 scripts/export_regression_to_promptfoo.mjs 转换的 golden-regression.jsonl）
 
 description: "DevKnowledge RAG + Agent PR Fast Gate Regression Suite (Debiased Judge + Deterministic Code Check)"
 
@@ -10,7 +11,7 @@ providers:
   - id: http
     label: "devknowledge-hybrid-rag-eval"
     config:
-      url: "http://localhost:8080/api/internal/eval/run"
+      url: "{{env.EVAL_BASE_URL or 'http://localhost:8080'}}/api/internal/eval/run"
       method: POST
       headers:
         Content-Type: "application/json"
@@ -68,4 +69,6 @@ defaultTest:
 
       请先逐条对照证据简要列出核验依据，最后输出 JSON：{"reason": "逐条核验说明", "score": 0.0~1.0, "pass": true|false}
 
-tests: file://datasets/golden-regression-promptfoo.yaml
+tests:
+  - file://datasets/golden-regression-promptfoo.yaml
+  - file://scripts/export_regression_to_promptfoo.mjs

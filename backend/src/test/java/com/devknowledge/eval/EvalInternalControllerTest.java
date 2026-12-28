@@ -5,11 +5,30 @@ import com.devknowledge.config.SecurityConfig;
 import com.devknowledge.controller.EvalInternalController;
 import com.devknowledge.dto.GenerateDemoRequest;
 import com.devknowledge.dto.KbChunkSearchResult;
+import com.devknowledge.mapper.DemoMapper;
+import com.devknowledge.mapper.FrameworkMapper;
 import com.devknowledge.mapper.KnowledgeBaseMapper;
+import com.devknowledge.mapper.RagMetricMapper;
+import com.devknowledge.mapper.UserAiConfigMapper;
+import com.devknowledge.model.Demo;
 import com.devknowledge.model.KnowledgeBase;
+import com.devknowledge.model.RagMetric;
+import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.security.JwtTokenProvider;
+import com.devknowledge.service.AiConfigService;
 import com.devknowledge.service.DemoService;
+import com.devknowledge.service.EvalBadcaseService;
+import com.devknowledge.service.JiebaSegmenter;
 import com.devknowledge.service.KbService;
+import com.devknowledge.service.KnowledgeService;
+import com.devknowledge.service.LlmUsageService;
+import com.devknowledge.service.SkillService;
+import com.devknowledge.service.TokenCounterService;
+import com.devknowledge.service.WikiRetrievalService;
+import com.devknowledge.service.ai.AiChunk;
+import com.devknowledge.service.ai.DemoToolProvider;
+import com.devknowledge.service.ai.ReActAgent;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -68,6 +87,11 @@ class EvalInternalControllerTest {
         @Bean
         KnowledgeBaseMapper knowledgeBaseMapper() {
             return mock(KnowledgeBaseMapper.class);
+        }
+
+        @Bean
+        TokenCounterService tokenCounterService() {
+            return new TokenCounterService();
         }
 
         @Bean
@@ -198,7 +222,7 @@ class EvalInternalControllerTest {
     class AggregationExecutionTests {
 
         @Test
-        @DisplayName("合法 X-Eval-Token 自动按 kbId 解析归属用户，聚合返回 answer、retrievedChunks(含 headingPath)、toolTrajectory 与通道计数")
+        @DisplayName("非 retrievalOnly 模式不重复调用 kbService，经 EvalCapture 透传单次检索结果，按序配对多 tool_result 且用 JTokkit 计算 totalTokens")
         void validRequestAggregatesRetrievalAndAgentStream() {
             UUID ownerId = UUID.randomUUID();
             UUID kbId = UUID.randomUUID();
@@ -213,6 +237,7 @@ class EvalInternalControllerTest {
                         KnowledgeBaseMapper kbMapper = context.getBean(KnowledgeBaseMapper.class);
                         KbService kbService = context.getBean(KbService.class);
                         DemoService demoService = context.getBean(DemoService.class);
+                        TokenCounterService tokenCounter = context.getBean(TokenCounterService.class);
 
                         KnowledgeBase kb = new KnowledgeBase();
                         kb.setId(kbId);
@@ -220,30 +245,35 @@ class EvalInternalControllerTest {
                         kb.setName("Eval Benchmark KB");
                         when(kbMapper.selectById(kbId)).thenReturn(kb);
 
-                        KbChunkSearchResult chunk = new KbChunkSearchResult();
-                        chunk.setId(chunkId);
-                        chunk.setDocId(docId);
-                        chunk.setFilename("android-jetpack-viewmodel.md");
-                        chunk.setChunkIndex(4);
-                        chunk.setContent("### 3.4 一次性事件处理（SingleLiveEvent）\nprivate final AtomicBoolean pending = new AtomicBoolean(false);");
-                        chunk.setScore(0.872);
+                        String chunkContent = "### 3.4 一次性事件处理（SingleLiveEvent）\nprivate final AtomicBoolean pending = new AtomicBoolean(false);";
+                        String answerText = "```java\npublic class SingleLiveEvent<T> extends MutableLiveData<T> {}\n```";
 
-                        KbService.HybridSearchOutcome outcome = new KbService.HybridSearchOutcome(
-                                List.of(chunk), 8, 12, 5, true);
-                        when(kbService.searchKbVectorWithStats(eq(ownerId), eq(kbId), any(), eq(5)))
-                                .thenReturn(Mono.just(outcome));
-
-                        Flux<ServerSentEvent<String>> mockSse = Flux.just(
-                                ServerSentEvent.<String>builder().event("thought").data("先核对 SingleLiveEvent 实现").build(),
-                                ServerSentEvent.<String>builder().event("tool_call").data("search_kb:{\"query\":\"SingleLiveEvent\"}").build(),
-                                ServerSentEvent.<String>builder().event("tool_result").data("命中 AtomicBoolean compareAndSet").build(),
-                                ServerSentEvent.<String>builder().event("text").data("```java\npublic class SingleLiveEvent<T> ")
-                                        .build(),
-                                ServerSentEvent.<String>builder().event("text").data("extends MutableLiveData<T> {}\n```").build(),
-                                ServerSentEvent.<String>builder().event("done").data("[DONE]").build()
-                        );
+                        // 模拟 DemoService 在内部执行单次检索并通过 Reactor Context 中的 EvalCapture 回传检索快照
+                        Flux<ServerSentEvent<String>> mockSse = Flux.deferContextual(ctx -> {
+                            DemoService.EvalCapture capture = ctx.getOrDefault(DemoService.EVAL_CAPTURE_CONTEXT_KEY, null);
+                            if (capture != null) {
+                                capture.recordRetrieval(new DemoService.CapturedRetrieval(
+                                        List.of(new DemoService.CapturedChunk(
+                                                chunkId, docId, "android-jetpack-viewmodel.md", 4, chunkContent, 0.872)),
+                                        18L, 8, 12, 5, true));
+                            }
+                            return Flux.just(
+                                    ServerSentEvent.<String>builder().event("thought").data("先核对 SingleLiveEvent 实现").build(),
+                                    ServerSentEvent.<String>builder().event("tool_call").data("search_kb:{\"query\":\"SingleLiveEvent\"}").build(),
+                                    ServerSentEvent.<String>builder().event("tool_call").data("search_knowledge_links:{\"query\":\"LiveData\"}").build(),
+                                    ServerSentEvent.<String>builder().event("tool_result").data("命中 AtomicBoolean compareAndSet").build(),
+                                    ServerSentEvent.<String>builder().event("tool_result").data("命中官方文档链接").build(),
+                                    ServerSentEvent.<String>builder().event("text").data("```java\npublic class SingleLiveEvent<T> ").build(),
+                                    ServerSentEvent.<String>builder().event("text").data("extends MutableLiveData<T> {}\n```").build(),
+                                    ServerSentEvent.<String>builder().event("done").data("[DONE]").build()
+                            );
+                        });
                         when(demoService.generateDemo(eq(ownerId), any(GenerateDemoRequest.class)))
                                 .thenReturn(mockSse);
+
+                        int expectedTokens = tokenCounter.countTokens("如何实现 SingleLiveEvent？", null)
+                                + tokenCounter.countTokens(chunkContent, null)
+                                + tokenCounter.countTokens(answerText, null);
 
                         WebTestClient client = WebTestClient.bindToApplicationContext(context).build();
                         client.post()
@@ -258,24 +288,118 @@ class EvalInternalControllerTest {
                                 .exchange()
                                 .expectStatus().isOk()
                                 .expectBody()
-                                .jsonPath("$.answer").isEqualTo("```java\npublic class SingleLiveEvent<T> extends MutableLiveData<T> {}\n```")
+                                .jsonPath("$.answer").isEqualTo(answerText)
                                 .jsonPath("$.retrievedChunks.length()").isEqualTo(1)
                                 .jsonPath("$.retrievedChunks[0].filename").isEqualTo("android-jetpack-viewmodel.md")
                                 .jsonPath("$.retrievedChunks[0].headingPath")
                                 .isEqualTo("android-jetpack-viewmodel.md > 3.4 一次性事件处理（SingleLiveEvent）")
-                                .jsonPath("$.toolTrajectory.length()").isEqualTo(1)
+                                .jsonPath("$.toolTrajectory.length()").isEqualTo(2)
                                 .jsonPath("$.toolTrajectory[0].toolName").isEqualTo("search_kb")
                                 .jsonPath("$.toolTrajectory[0].resultPreview").isEqualTo("命中 AtomicBoolean compareAndSet")
+                                .jsonPath("$.toolTrajectory[1].toolName").isEqualTo("search_knowledge_links")
+                                .jsonPath("$.toolTrajectory[1].resultPreview").isEqualTo("命中官方文档链接")
                                 .jsonPath("$.bm25Count").isEqualTo(8)
                                 .jsonPath("$.vectorCount").isEqualTo(12)
                                 .jsonPath("$.rerankUsed").isEqualTo(true)
-                                .jsonPath("$.totalTokens").isNumber();
+                                .jsonPath("$.totalTokens").isEqualTo(expectedTokens);
 
+                        // 验证 EvalInternalController 在非 retrievalOnly 模式下不额外调用 kbService，消除双重检索
+                        verify(kbService, never()).searchKbVectorWithStats(any(), any(), any(), org.mockito.ArgumentMatchers.anyInt());
                         ArgumentCaptor<GenerateDemoRequest> reqCaptor = ArgumentCaptor.forClass(GenerateDemoRequest.class);
                         verify(demoService).generateDemo(eq(ownerId), reqCaptor.capture());
                         assertThat(reqCaptor.getValue().getLanguage()).isEqualTo("java");
                         assertThat(reqCaptor.getValue().getKbId()).isEqualTo(kbId);
                     });
+        }
+
+        @Test
+        @DisplayName("真实 DemoService + EvalInternalController 联动：单次检索无重复、零污染 demos / rag_metrics / llm_usage / eval_badcase_inbox")
+        void endToEndWithRealDemoServiceEliminatesDoubleRetrievalAndPreventsProdPollution() {
+            UUID ownerId = UUID.randomUUID();
+            UUID kbId = UUID.randomUUID();
+            UUID chunkId = UUID.randomUUID();
+            UUID docId = UUID.randomUUID();
+
+            KnowledgeBaseMapper kbMapper = mock(KnowledgeBaseMapper.class);
+            KbService kbService = mock(KbService.class);
+            ReActAgent reactAgent = mock(ReActAgent.class);
+            AiConfigService aiConfigService = mock(AiConfigService.class);
+            DemoMapper demoMapper = mock(DemoMapper.class);
+            RagMetricMapper ragMetricMapper = mock(RagMetricMapper.class);
+            LlmUsageService llmUsageService = mock(LlmUsageService.class);
+            EvalBadcaseService evalBadcaseService = mock(EvalBadcaseService.class);
+            TokenCounterService tokenCounterService = new TokenCounterService();
+
+            KnowledgeBase kb = new KnowledgeBase();
+            kb.setId(kbId);
+            kb.setUserId(ownerId);
+            when(kbMapper.selectById(kbId)).thenReturn(kb);
+
+            UserAiConfig aiConfig = new UserAiConfig();
+            aiConfig.setId(UUID.randomUUID());
+            aiConfig.setUserId(ownerId);
+            aiConfig.setProvider("openai");
+            aiConfig.setBaseUrl("https://api.openai.com/v1");
+            aiConfig.setApiKey("sk-decrypted");
+            aiConfig.setModel("gpt-4o-mini");
+            when(aiConfigService.getActiveDecryptedConfig(ownerId)).thenReturn(Mono.just(aiConfig));
+            when(kbService.hasEmbeddingConfig(ownerId)).thenReturn(true);
+
+            KbChunkSearchResult chunk = new KbChunkSearchResult();
+            chunk.setId(chunkId);
+            chunk.setDocId(docId);
+            chunk.setFilename("react-native-basics.md");
+            chunk.setChunkIndex(2);
+            chunk.setContent("## 5.1 安装与配置\nnpm install react-native-mmkv");
+            chunk.setScore(0.91);
+            when(kbService.searchKbVectorWithStats(eq(ownerId), eq(kbId), any(), eq(5)))
+                    .thenReturn(Mono.just(new KbService.HybridSearchOutcome(List.of(chunk), 4, 6, 1, false)));
+            when(reactAgent.run(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(), any()))
+                    .thenReturn(Flux.just(AiChunk.text("推荐使用 react-native-mmkv"), AiChunk.done()));
+
+            DemoService realDemoService = new DemoService(
+                    reactAgent,
+                    mock(UserAiConfigMapper.class),
+                    aiConfigService,
+                    demoMapper,
+                    mock(FrameworkMapper.class),
+                    new DemoToolProvider(mock(KnowledgeService.class), kbService),
+                    kbService,
+                    ragMetricMapper,
+                    mock(WikiRetrievalService.class),
+                    mock(SkillService.class),
+                    new JiebaSegmenter(),
+                    new ObjectMapper(),
+                    llmUsageService,
+                    tokenCounterService,
+                    null,
+                    null);
+            realDemoService.setEvalBadcaseService(evalBadcaseService);
+
+            EvalInternalController controller = new EvalInternalController(
+                    kbService, realDemoService, kbMapper, tokenCounterService, TEST_EVAL_SECRET, "");
+
+            EvalInternalController.EvalRunRequest req = new EvalInternalController.EvalRunRequest();
+            req.setKbId(kbId);
+            req.setPrompt("React Native 推荐哪个本地存储库？");
+            req.setLanguage("typescript");
+            req.setTopK(5);
+
+            var respEntity = controller.runEval(TEST_EVAL_SECRET, req).block();
+            assertThat(respEntity).isNotNull();
+            assertThat(respEntity.getBody()).isNotNull();
+            assertThat(respEntity.getBody().getAnswer()).isEqualTo("推荐使用 react-native-mmkv");
+            assertThat(respEntity.getBody().getRetrievedChunks()).hasSize(1);
+            assertThat(respEntity.getBody().getBm25Count()).isEqualTo(4);
+            assertThat(respEntity.getBody().getVectorCount()).isEqualTo(6);
+
+            // 核心断言：仅检索 1 次且零污染生产表与收件箱
+            verify(kbService, org.mockito.Mockito.times(1))
+                    .searchKbVectorWithStats(eq(ownerId), eq(kbId), any(), eq(5));
+            verify(demoMapper, never()).insert(any(Demo.class));
+            verify(ragMetricMapper, never()).insert(any(RagMetric.class));
+            verify(evalBadcaseService, never()).captureWeakSignalAsync(any());
+            verify(llmUsageService, never()).recordUsageSync(any(), any(), any(), any(), any(), any());
         }
 
         @Test

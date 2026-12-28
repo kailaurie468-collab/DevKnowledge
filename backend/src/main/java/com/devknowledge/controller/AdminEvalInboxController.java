@@ -46,16 +46,19 @@ public class AdminEvalInboxController {
     private final AdminAccessService adminAccessService;
     private final EvalBadcaseService evalBadcaseService;
 
-    /** 分页筛选评测收件箱 */
+    /** 分页筛选评测收件箱（支持 excludePositive=true 排除正向点赞记录，聚焦异常待归因队列） */
     @GetMapping
     public Mono<ResponseEntity<EvalInboxPageResponse>> listInbox(
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @RequestParam(required = false) String status,
             @RequestParam(required = false) String sourceType,
+            @RequestParam(defaultValue = "false") boolean excludePositive,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {
         return requireAdmin(authorization)
-                .flatMap(ignored -> evalBadcaseService.listInbox(status, sourceType, page, size))
+                .flatMap(ignored -> excludePositive
+                        ? evalBadcaseService.listInbox(status, sourceType, true, page, size)
+                        : evalBadcaseService.listInbox(status, sourceType, page, size))
                 .map(ResponseEntity::ok);
     }
 

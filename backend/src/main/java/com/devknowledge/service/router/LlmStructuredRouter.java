@@ -2,12 +2,14 @@ package com.devknowledge.service.router;
 
 import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.service.AiConfigService;
+import com.devknowledge.service.DemoService;
 import com.devknowledge.service.LlmUsageService;
 import com.devknowledge.service.SensitiveDataSanitizer;
 import com.devknowledge.service.TokenCounterService;
 import com.devknowledge.service.ai.AiProviderAdapter;
 import com.devknowledge.service.ai.AiProviderFactory;
 import com.devknowledge.service.ai.LlmUsageCapture;
+import com.devknowledge.service.ai.StructuredOutputHelper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -25,8 +27,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -45,12 +45,10 @@ public class LlmStructuredRouter {
 
     private static final Logger log = LoggerFactory.getLogger(LlmStructuredRouter.class);
 
-    private static final int ROUTER_MAX_TOKENS = 600;
+    /** 兼容思考模型（如 deepseek-v4-flash / deepseek-reasoner / qwq）与普通模型共用上限：普通模型在 } 处自然停止不额外耗 Token，思考模型避免 JSON 被截断 */
+    private static final int ROUTER_MAX_TOKENS = 2048;
     private static final int MAX_CLARIFY_OPTIONS = 3;
-    private static final long DEFAULT_TIMEOUT_MS = 8000L;
-
-    private static final Pattern MARKDOWN_JSON_FENCE = Pattern.compile(
-            "```(?:json)?\\s*(\\{.*?})\\s*```", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
+    private static final long DEFAULT_TIMEOUT_MS = 30000L;
 
     static final String ROUTER_SYSTEM_PROMPT = """
             你是 DevKnowledge 开发知识平台的意图路由与查询理解器。
@@ -121,7 +119,7 @@ public class LlmStructuredRouter {
                                TokenCounterService tokenCounterService,
                                ObjectMapper objectMapper,
                                @Value("${app.router.fast-model:}") String fastModel,
-                               @Value("${app.router.llm-timeout-ms:8000}") long llmTimeoutMs) {
+                               @Value("${app.router.llm-timeout-ms:30000}") long llmTimeoutMs) {
         this.aiProviderFactory = aiProviderFactory;
         this.aiConfigService = aiConfigService;
         this.llmUsageService = llmUsageService;
@@ -142,8 +140,10 @@ public class LlmStructuredRouter {
 
         return Mono.deferContextual(ctx -> {
             String requestId = LlmUsageService.extractRequestId(ctx);
+            boolean evalMode = ctx.hasKey(DemoService.EVAL_CAPTURE_CONTEXT_KEY);
             return resolveActiveConfig(request)
-                    .flatMap(baseConfig -> invokeStructuredModel(request, l1Candidate, baseConfig, requestId, startNanos))
+                    .flatMap(baseConfig -> invokeStructuredModel(
+                            request, l1Candidate, baseConfig, requestId, evalMode, startNanos))
                     .switchIfEmpty(Mono.fromSupplier(() -> buildFallbackPlan(
                             request, l1Candidate, elapsedMs(startNanos),
                             "L3 未找到可用 AI 配置，降级复用候选路由")))
@@ -163,7 +163,7 @@ public class LlmStructuredRouter {
      * @throws IllegalArgumentException 当 JSON 损坏或 primary_route 非法时抛出
      */
     public RoutePlan parseRouteResponse(String rawOutput, String originalQuery, long latencyMs) {
-        String jsonText = extractJsonObject(rawOutput);
+        String jsonText = StructuredOutputHelper.extractAndCleanJson(rawOutput);
         if (jsonText == null || jsonText.isBlank()) {
             throw new IllegalArgumentException("L3 路由响应未包含有效 JSON 对象");
         }
@@ -284,6 +284,7 @@ public class LlmStructuredRouter {
                                                   RoutePlan l1Candidate,
                                                   UserAiConfig baseConfig,
                                                   String requestId,
+                                                  boolean evalMode,
                                                   long startNanos) {
         if (aiProviderFactory == null) {
             return Mono.just(buildFallbackPlan(
@@ -316,8 +317,9 @@ public class LlmStructuredRouter {
                             userPrompt,
                             rawOutput);
 
-                    Mono<Void> recordMono = recordRouterUsage(
-                            request.userId(), effectiveConfig, usage, requestId);
+                    Mono<Void> recordMono = evalMode
+                            ? Mono.empty()
+                            : recordRouterUsage(request.userId(), effectiveConfig, usage, requestId);
 
                     try {
                         RoutePlan plan = parseRouteResponse(rawOutput, request.prompt(), latencyMs);
@@ -339,7 +341,7 @@ public class LlmStructuredRouter {
                     String sanitized = SensitiveDataSanitizer.sanitize(e.getMessage());
                     log.warn("L3 路由调用失败/超时，优雅降级: type={}, msg={}",
                             e.getClass().getSimpleName(), sanitized);
-                    Mono<Void> partialUsageMono = usageCapture.hasActualUsage()
+                    Mono<Void> partialUsageMono = (!evalMode && usageCapture.hasActualUsage())
                             ? recordRouterUsage(
                                     request.userId(),
                                     effectiveConfig,
@@ -419,7 +421,8 @@ public class LlmStructuredRouter {
     }
 
     /**
-     * 优雅降级保底策略：优先复用有效 L1 候选目标，否则按是否绑定 kbId 兜底至 KB_RAG 或 AGENT_DEMO_TOOL。
+     * 优雅降级保底策略：优先复用非拒答类有效 L1 候选目标，否则按是否绑定 kbId 兜底至 KB_RAG 或 DIRECT_LLM/AGENT_DEMO_TOOL。
+     * 注意：未经 L3 确认的灰区 CLARIFY_OR_REFUSE 绝不直接继承拒答，避免 L3 超时或异常时误杀正常技术提问。
      */
     RoutePlan buildFallbackPlan(IntentRouterService.RouteRequest request,
                                 RoutePlan l1Candidate,
@@ -427,9 +430,17 @@ public class LlmStructuredRouter {
                                 String reason) {
         IntentTarget fallbackTarget;
         double fallbackConfidence;
-        if (l1Candidate != null && l1Candidate.getTarget() != null && l1Candidate.getConfidence() >= 0.30) {
+        if (l1Candidate != null
+                && l1Candidate.getTarget() != null
+                && l1Candidate.getTarget() != IntentTarget.CLARIFY_OR_REFUSE
+                && l1Candidate.getConfidence() >= 0.30) {
             fallbackTarget = l1Candidate.getTarget();
             fallbackConfidence = l1Candidate.getConfidence();
+        } else if (l1Candidate != null && l1Candidate.getTarget() == IntentTarget.CLARIFY_OR_REFUSE) {
+            fallbackTarget = (request != null && request.kbId() != null)
+                    ? IntentTarget.KB_RAG
+                    : IntentTarget.DIRECT_LLM;
+            fallbackConfidence = 0.40;
         } else if (request != null && request.kbId() != null) {
             fallbackTarget = IntentTarget.KB_RAG;
             fallbackConfidence = 0.40;
@@ -478,23 +489,6 @@ public class LlmStructuredRouter {
         } catch (Exception e) {
             return Map.of();
         }
-    }
-
-    private static String extractJsonObject(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String trimmed = raw.trim();
-        Matcher fenced = MARKDOWN_JSON_FENCE.matcher(trimmed);
-        if (fenced.find()) {
-            return fenced.group(1).trim();
-        }
-        int start = trimmed.indexOf('{');
-        int end = trimmed.lastIndexOf('}');
-        if (start >= 0 && end > start) {
-            return trimmed.substring(start, end + 1).trim();
-        }
-        return null;
     }
 
     private static String readText(JsonNode node, String field) {

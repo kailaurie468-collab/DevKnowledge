@@ -7,8 +7,10 @@ import com.huaban.analysis.jieba.JiebaSegmenter;
 import com.huaban.analysis.jieba.JiebaSegmenter.SegMode;
 import com.huaban.analysis.jieba.SegToken;
 import com.vladsch.flexmark.ast.FencedCodeBlock;
+import com.vladsch.flexmark.ext.tables.TablesExtension;
 import com.vladsch.flexmark.parser.Parser;
 import com.vladsch.flexmark.util.ast.Node;
+import com.vladsch.flexmark.util.data.MutableDataSet;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -379,6 +381,183 @@ class OfflineEvalBaselineTest {
         assertThat(meanOf(inScopeTop1Scores))
                 .as("库内正样本 Top-1 词法得分均值应显著高于 L4 库外/未覆盖负样本")
                 .isGreaterThan(meanOf(outOfScopeTop1Scores));
+    }
+
+    @Test
+    @DisplayName("④ 验证 Phase 2 AST 分层切分质量门禁（code>=99%、table>=98%、breadcrumb=100%、围栏平衡=100%）")
+    void evaluatePhase2HierarchicalAstChunkingQualityGate() throws IOException {
+        MarkdownChunker chunker = new MarkdownChunker();
+        MutableDataSet parserOptions = new MutableDataSet();
+        parserOptions.set(Parser.EXTENSIONS, List.of(TablesExtension.create()));
+        Parser astParser = Parser.builder(parserOptions).build();
+
+        // 覆盖全部 docs/test-data/*.md（含 2 篇黄金基准 + 全部 14 篇 Android/RN 测试文档）
+        Path testDataDir = repoRoot.resolve("docs/test-data");
+        Map<String, String> allTestDocs = new LinkedHashMap<>(rawDocuments);
+        try (var stream = Files.list(testDataDir)) {
+            stream.filter(p -> p.toString().endsWith(".md"))
+                    .sorted()
+                    .forEach(p -> {
+                        String name = p.getFileName().toString();
+                        allTestDocs.computeIfAbsent(name, k -> {
+                            try {
+                                return Files.readString(p, StandardCharsets.UTF_8).replace("\r\n", "\n");
+                            } catch (IOException e) {
+                                throw new RuntimeException(e);
+                            }
+                        });
+                    });
+        }
+
+        int totalRawCodeBlocks = 0;
+        int intactRawCodeBlocks = 0;
+        int totalRawTables = 0;
+        int intactRawTables = 0;
+        int totalChildChunks = 0;
+        int balancedFenceChunks = 0;
+        int breadcrumbChunks = 0;
+
+        List<IndexedChunk> goldenAstChunks = new ArrayList<>();
+
+        for (Map.Entry<String, String> entry : allTestDocs.entrySet()) {
+            String filename = entry.getKey();
+            String docContent = entry.getValue();
+
+            MarkdownChunker.HierarchicalChunkResult res = chunker.chunkHierarchical(filename, docContent);
+            assertThat(res.totalTokens()).as("%s totalTokens 必须大于 0", filename).isGreaterThan(0);
+            assertThat(res.tocTree()).as("%s tocTree 不可为空", filename).isNotEmpty();
+            assertThat(res.sections()).as("%s sections 不可为空", filename).isNotEmpty();
+            assertThat(res.chunks()).as("%s chunks 不可为空", filename).isNotEmpty();
+
+            Set<String> validSectionNodeIds = new HashSet<>();
+            for (MarkdownChunker.ParentSection sec : res.sections()) {
+                assertThat(validSectionNodeIds.add(sec.nodeId()))
+                        .as("%s 父章节 nodeId 不可重复: %s", filename, sec.nodeId())
+                        .isTrue();
+            }
+            verifyTocNodeIdsExist(filename, res.tocTree(), validSectionNodeIds);
+
+            List<String> childTexts = new ArrayList<>(res.chunks().size());
+            for (MarkdownChunker.ChildChunk c : res.chunks()) {
+                assertThat(validSectionNodeIds)
+                        .as("%s 子块 sectionNodeId 必须指向合法父章节", filename)
+                        .contains(c.sectionNodeId());
+                childTexts.add(c.content());
+                totalChildChunks++;
+                if (hasBalancedCodeFences(c.content())) {
+                    balancedFenceChunks++;
+                }
+                if (c.headingPath() != null
+                        && !c.headingPath().isBlank()
+                        && c.headingPath().startsWith(filename)
+                        && c.content().startsWith(c.headingPath() + "\n\n")) {
+                    breadcrumbChunks++;
+                }
+                if (rawDocuments.containsKey(filename)) {
+                    goldenAstChunks.add(new IndexedChunk(filename, c.chunkIndex(), c.content()));
+                }
+            }
+
+            List<String> rawCodeBlocks = extractRawFencedCodeBlocks(astParser, docContent);
+            List<String> rawTables = extractRawMarkdownTables(docContent);
+
+            for (String codeSnippet : rawCodeBlocks) {
+                totalRawCodeBlocks++;
+                boolean intactInOneChunk = childTexts.stream()
+                        .anyMatch(c -> c.contains(codeSnippet) && hasBalancedCodeFences(c));
+                if (intactInOneChunk) {
+                    intactRawCodeBlocks++;
+                } else {
+                    // 若代码块本身 > 512t 被拆分为多个带围栏切片，只要所有含其代码行的切片均围栏闭合且保留语言即视为受保护完整
+                    String[] codeLines = codeSnippet.split("\n");
+                    String firstLine = codeLines.length > 0 ? codeLines[0].trim() : "```";
+                    String sampleBodyLine = codeLines.length > 2 ? codeLines[1].trim() : "";
+                    boolean safelySplit = !sampleBodyLine.isEmpty()
+                            && childTexts.stream().anyMatch(c -> c.contains(firstLine)
+                                    && c.contains(sampleBodyLine) && hasBalancedCodeFences(c));
+                    if (safelySplit) {
+                        intactRawCodeBlocks++;
+                    }
+                }
+            }
+
+            for (String tableBlock : rawTables) {
+                totalRawTables++;
+                boolean intactInOneChunk = childTexts.stream().anyMatch(c -> c.contains(tableBlock));
+                if (intactInOneChunk) {
+                    intactRawTables++;
+                } else {
+                    String[] lines = tableBlock.split("\n");
+                    String headerAndSep = lines.length >= 2 ? (lines[0] + "\n" + lines[1]) : "";
+                    boolean safelySplit = !headerAndSep.isEmpty()
+                            && childTexts.stream().filter(c -> c.contains(headerAndSep)).count() >= 2;
+                    if (safelySplit) {
+                        intactRawTables++;
+                    }
+                }
+            }
+        }
+
+        double codeBlockIntegrityRate = totalRawCodeBlocks == 0 ? 1.0 : (double) intactRawCodeBlocks / totalRawCodeBlocks;
+        double balancedFenceRate = totalChildChunks == 0 ? 1.0 : (double) balancedFenceChunks / totalChildChunks;
+        double tableIntegrityRate = totalRawTables == 0 ? 1.0 : (double) intactRawTables / totalRawTables;
+        double headingBreadcrumbRate = totalChildChunks == 0 ? 0.0 : (double) breadcrumbChunks / totalChildChunks;
+
+        // 同步验证新 AST 子块在 40 条黄金集上的离线词法 IR 检索表现
+        InMemoryLexicalIndex astLexicalIndex = new InMemoryLexicalIndex(goldenAstChunks);
+        List<QueryIrResult> astAnswerable = new ArrayList<>();
+        for (JsonNode sample : goldenSamples) {
+            if (sample.path("ground_truth").path("should_abstain").asBoolean()) {
+                continue;
+            }
+            String queryText = extractQueryText(sample.path("turns"));
+            List<ScoredChunk> ranked = astLexicalIndex.search(queryText, goldenAstChunks.size());
+            List<ExpectedEvidence> expected = parseExpectedSources(sample.path("ground_truth").path("expected_sources"));
+            astAnswerable.add(computeIrMetrics(
+                    sample.path("sample_id").asText(),
+                    sample.path("category").asText(),
+                    ranked,
+                    expected));
+        }
+        IrAggregate astIr = aggregateIr(astAnswerable);
+
+        System.out.printf(Locale.ROOT,
+                "%n[Phase 2 AST 分层切分质量门禁 | 覆盖 %d 篇文档 / %d 子块]%n"
+                        + "  • 代码块完整率       : %.2f%% (%d/%d) | 围栏平衡率=%.2f%%%n"
+                        + "  • Markdown 表格完整率: %.2f%% (%d/%d)%n"
+                        + "  • 面包屑归属完整率   : %.2f%% (%d/%d)%n"
+                        + "  • 黄金集词法 IR      : Hit@5=%.1f%% | Recall@5=%.1f%% | MRR=%.4f | NDCG@5=%.4f%n",
+                allTestDocs.size(), totalChildChunks,
+                codeBlockIntegrityRate * 100, intactRawCodeBlocks, totalRawCodeBlocks, balancedFenceRate * 100,
+                tableIntegrityRate * 100, intactRawTables, totalRawTables,
+                headingBreadcrumbRate * 100, breadcrumbChunks, totalChildChunks,
+                astIr.hitAt5() * 100, astIr.recallAt5() * 100, astIr.mrr(), astIr.ndcgAt5());
+
+        assertThat(codeBlockIntegrityRate)
+                .as("Phase 2 AST 切分代码块完整率必须 >= 99%%")
+                .isGreaterThanOrEqualTo(0.99);
+        assertThat(balancedFenceRate)
+                .as("Phase 2 AST 切分子块代码围栏闭合平衡率必须达到 100%%")
+                .isEqualTo(1.0);
+        assertThat(tableIntegrityRate)
+                .as("Phase 2 AST 切分表格完整率必须 >= 98%%")
+                .isGreaterThanOrEqualTo(0.98);
+        assertThat(headingBreadcrumbRate)
+                .as("Phase 2 AST 切分标题面包屑归属完整率必须达到 100%%")
+                .isEqualTo(1.0);
+        assertThat(astIr.hitAt5()).isGreaterThanOrEqualTo(0.75);
+    }
+
+    private static void verifyTocNodeIdsExist(
+            String filename,
+            List<MarkdownChunker.TocNode> nodes,
+            Set<String> validSectionNodeIds) {
+        for (MarkdownChunker.TocNode n : nodes) {
+            assertThat(validSectionNodeIds)
+                    .as("%s TOC 节点 %s 必须存在于 sections 中", filename, n.nodeId())
+                    .contains(n.nodeId());
+            verifyTocNodeIdsExist(filename, n.children(), validSectionNodeIds);
+        }
     }
 
     // ==================== 静态切分质量辅助方法 ====================

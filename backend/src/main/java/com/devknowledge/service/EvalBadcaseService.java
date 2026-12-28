@@ -48,12 +48,14 @@ public class EvalBadcaseService {
     public static final double LOW_RERANK_THRESHOLD = 0.25;
     public static final double LOW_AVG_SIMILARITY_THRESHOLD = 0.40;
     public static final int HIGH_TOOL_CALL_THRESHOLD = 3;
+    private static final long CLARIFY_REFUSE_DEDUP_WINDOW_SECONDS = 600L;
 
     private static final int MAX_QUERY_LENGTH = 4000;
     private static final int MAX_ANSWER_LENGTH = 16000;
     private static final int MAX_REFERENCE_ANSWER_LENGTH = 8000;
     private static final int MAX_SHORT_TEXT_LENGTH = 1000;
 
+    private static final String SOURCE_USER_THUMBS_UP = "user_thumbs_up";
     private static final Set<String> ALLOWED_RATINGS = Set.of("thumbs_up", "thumbs_down");
     private static final Set<String> ALLOWED_USER_REASONS = Set.of("missed_doc", "hallucination", "code_error", "other");
     private static final Set<String> ALLOWED_ATTRIBUTION_TAGS = Set.of(
@@ -201,7 +203,7 @@ public class EvalBadcaseService {
     }
 
     /**
-     * 检测 5 类线上弱信号并返回命中的信号名列表（按严重度排序，首位作为 source_type）。
+     * 检测 6 类线上弱信号并返回命中的信号名列表（按严重度排序，首位作为 source_type）。
      */
     public List<String> detectWeakSignals(WeakSignalCommand cmd) {
         List<String> signals = new ArrayList<>();
@@ -210,6 +212,9 @@ public class EvalBadcaseService {
         }
         if (Boolean.TRUE.equals(cmd.getErrorTerminated())) {
             signals.add("error_terminated");
+        }
+        if (Boolean.TRUE.equals(cmd.getRouterClarifyRefuse())) {
+            signals.add("route_clarify_refuse");
         }
         if (Boolean.TRUE.equals(cmd.getRerankUsed())
                 && cmd.getMaxRerankScore() != null
@@ -232,6 +237,23 @@ public class EvalBadcaseService {
     }
 
     private void persistWeakSignalSync(WeakSignalCommand cmd, List<String> triggeredSignals) {
+        String sourceType = triggeredSignals.get(0);
+        String anonymizedQuery = nonBlankOrDefault(sanitizeForEval(cmd.getQuery(), MAX_QUERY_LENGTH), "[REDACTED_QUERY]");
+
+        // 路由澄清/拒答短窗去重：同用户 10 分钟内重复试探同一句仅记 1 条，避免刷屏
+        if ("route_clarify_refuse".equals(sourceType) && cmd.getUserId() != null) {
+            Instant windowStart = Instant.now().minusSeconds(CLARIFY_REFUSE_DEDUP_WINDOW_SECONDS);
+            Long existing = inboxMapper.selectCount(new LambdaQueryWrapper<EvalBadcaseInbox>()
+                    .eq(EvalBadcaseInbox::getUserId, cmd.getUserId())
+                    .eq(EvalBadcaseInbox::getSourceType, "route_clarify_refuse")
+                    .eq(EvalBadcaseInbox::getAnonymizedQuery, anonymizedQuery)
+                    .ge(EvalBadcaseInbox::getCreatedAt, windowStart));
+            if (existing != null && existing > 0) {
+                log.debug("跳过短窗重复 route_clarify_refuse 入箱: userId={}", cmd.getUserId());
+                return;
+            }
+        }
+
         Map<String, Object> metrics = new LinkedHashMap<>();
         if (cmd.getExtraMetrics() != null) {
             metrics.putAll(sanitizeMap(cmd.getExtraMetrics()));
@@ -255,6 +277,9 @@ public class EvalBadcaseService {
         if (cmd.getRouterGrayZone() != null) {
             metrics.put("routerGrayZone", cmd.getRouterGrayZone());
         }
+        if (cmd.getRouterClarifyRefuse() != null) {
+            metrics.put("routerClarifyRefuse", cmd.getRouterClarifyRefuse());
+        }
         if (cmd.getErrorTerminated() != null) {
             metrics.put("errorTerminated", cmd.getErrorTerminated());
         }
@@ -266,8 +291,8 @@ public class EvalBadcaseService {
         record.setKbId(cmd.getKbId());
         record.setDemoId(cmd.getDemoId());
         record.setRequestId(trimToMax(cmd.getRequestId(), 64));
-        record.setSourceType(triggeredSignals.get(0));
-        record.setAnonymizedQuery(nonBlankOrDefault(sanitizeForEval(cmd.getQuery(), MAX_QUERY_LENGTH), "[REDACTED_QUERY]"));
+        record.setSourceType(sourceType);
+        record.setAnonymizedQuery(anonymizedQuery);
         record.setAnonymizedAnswer(sanitizeForEval(cmd.getAnswer(), MAX_ANSWER_LENGTH));
         record.setKbScopeJson(cmd.getKbScope() != null ? sanitizeMap(cmd.getKbScope()) : new LinkedHashMap<>());
         record.setRetrievedChunksJson(cmd.getRetrievedChunks() != null ? sanitizeList(cmd.getRetrievedChunks()) : new ArrayList<>());
@@ -287,6 +312,15 @@ public class EvalBadcaseService {
      * 分页查询评测收件箱（支持按 status / sourceType 筛选）。
      */
     public Mono<EvalInboxPageResponse> listInbox(String status, String sourceType, int page, int size) {
+        return listInbox(status, sourceType, false, page, size);
+    }
+
+    /**
+     * 分页查询评测收件箱（支持按 status / sourceType / excludePositive 筛选）。
+     * 当 {@code excludePositive} 为 true 且未显式指定 {@code sourceType=user_thumbs_up} 时，
+     * 自动排除用户正向点赞记录，避免污染异常待归因队列。
+     */
+    public Mono<EvalInboxPageResponse> listInbox(String status, String sourceType, boolean excludePositive, int page, int size) {
         return Mono.fromCallable(() -> {
             String normalizedStatus = normalizeLower(status);
             if (normalizedStatus != null && !ALLOWED_STATUSES.contains(normalizedStatus)) {
@@ -297,13 +331,13 @@ public class EvalBadcaseService {
             int normalizedSize = Math.max(1, Math.min(size, 100));
             int requestedPage = Math.max(page, 1);
 
-            LambdaQueryWrapper<EvalBadcaseInbox> countWrapper = buildListWrapper(normalizedStatus, normalizedSource);
+            LambdaQueryWrapper<EvalBadcaseInbox> countWrapper = buildListWrapper(normalizedStatus, normalizedSource, excludePositive);
             long total = inboxMapper.selectCount(countWrapper);
             int totalPages = total == 0 ? 0 : (int) ((total + normalizedSize - 1) / normalizedSize);
             int actualPage = totalPages == 0 ? 1 : Math.min(requestedPage, totalPages);
             int offset = (actualPage - 1) * normalizedSize;
 
-            LambdaQueryWrapper<EvalBadcaseInbox> pageWrapper = buildListWrapper(normalizedStatus, normalizedSource)
+            LambdaQueryWrapper<EvalBadcaseInbox> pageWrapper = buildListWrapper(normalizedStatus, normalizedSource, excludePositive)
                     .orderByDesc(EvalBadcaseInbox::getCreatedAt)
                     .last("LIMIT " + normalizedSize + " OFFSET " + offset);
             List<EvalBadcaseInbox> items = inboxMapper.selectList(pageWrapper);
@@ -336,7 +370,10 @@ public class EvalBadcaseService {
                 throw new NoSuchElementException("评测收件箱记录不存在");
             }
 
-            if (req.getAttributionTag() != null) {
+            if (SOURCE_USER_THUMBS_UP.equalsIgnoreCase(existing.getSourceType())) {
+                // 正向点赞样本不涉及故障归因，清空可能遗留的故障归因标签
+                existing.setAttributionTag(null);
+            } else if (req.getAttributionTag() != null) {
                 String tag = normalizeLower(req.getAttributionTag());
                 if (tag != null && !ALLOWED_ATTRIBUTION_TAGS.contains(tag)) {
                     throw new IllegalArgumentException(
@@ -475,8 +512,16 @@ public class EvalBadcaseService {
         if (Boolean.TRUE.equals(item.getConsentForEval())) {
             return true;
         }
-        return "triaged".equalsIgnoreCase(item.getStatus())
-                && item.getAttributionTag() != null
+        boolean triagedOrExported = "triaged".equalsIgnoreCase(item.getStatus())
+                || "exported".equalsIgnoreCase(item.getStatus());
+        if (!triagedOrExported) {
+            return false;
+        }
+        // 正向点赞样本本身并非故障，无需故障归因标签，经管理员确认收编（triaged/exported）后即可导出
+        if (SOURCE_USER_THUMBS_UP.equalsIgnoreCase(item.getSourceType())) {
+            return true;
+        }
+        return item.getAttributionTag() != null
                 && !item.getAttributionTag().isBlank();
     }
 
@@ -536,7 +581,15 @@ public class EvalBadcaseService {
             sample.put("notes", notes);
         }
         sample.put("created_by", "prod-eval-inbox");
-        sample.put("verified_by", "triaged".equalsIgnoreCase(item.getStatus()) ? "admin-triaged" : "user-consented");
+        boolean triagedOrExported = "triaged".equalsIgnoreCase(item.getStatus())
+                || "exported".equalsIgnoreCase(item.getStatus());
+        boolean isPositive = SOURCE_USER_THUMBS_UP.equalsIgnoreCase(item.getSourceType());
+        boolean adminTriaged = triagedOrExported
+                && item.getAttributionTag() != null && !item.getAttributionTag().isBlank();
+        String verifiedBy = isPositive && triagedOrExported
+                ? "admin-curated-positive"
+                : (adminTriaged ? "admin-triaged" : "user-consented");
+        sample.put("verified_by", verifiedBy);
         return sample;
     }
 
@@ -667,7 +720,11 @@ public class EvalBadcaseService {
 
     private List<String> buildSampleTags(EvalBadcaseInbox item) {
         LinkedHashSet<String> tags = new LinkedHashSet<>();
-        tags.add("prod-badcase");
+        if (SOURCE_USER_THUMBS_UP.equalsIgnoreCase(item.getSourceType())) {
+            tags.add("positive-sample");
+        } else {
+            tags.add("prod-badcase");
+        }
         if (item.getSourceType() != null && !item.getSourceType().isBlank()) {
             tags.add(item.getSourceType().trim().toLowerCase(Locale.ROOT).replace('_', '-'));
         }
@@ -692,13 +749,15 @@ public class EvalBadcaseService {
         return sanitizeForEval(sb.toString(), MAX_SHORT_TEXT_LENGTH);
     }
 
-    private LambdaQueryWrapper<EvalBadcaseInbox> buildListWrapper(String status, String sourceType) {
+    private LambdaQueryWrapper<EvalBadcaseInbox> buildListWrapper(String status, String sourceType, boolean excludePositive) {
         LambdaQueryWrapper<EvalBadcaseInbox> wrapper = new LambdaQueryWrapper<>();
         if (status != null) {
             wrapper.eq(EvalBadcaseInbox::getStatus, status);
         }
         if (sourceType != null) {
             wrapper.eq(EvalBadcaseInbox::getSourceType, sourceType);
+        } else if (excludePositive) {
+            wrapper.ne(EvalBadcaseInbox::getSourceType, SOURCE_USER_THUMBS_UP);
         }
         return wrapper;
     }
@@ -837,6 +896,7 @@ public class EvalBadcaseService {
         private Double avgSimilarity;
         private Integer toolCallCount;
         private Boolean routerGrayZone;
+        private Boolean routerClarifyRefuse;
         private Boolean errorTerminated;
         private Map<String, Object> extraMetrics;
     }
