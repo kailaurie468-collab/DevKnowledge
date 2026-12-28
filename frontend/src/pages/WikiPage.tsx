@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import {
   FiAlertCircle,
   FiAlertTriangle,
@@ -7,20 +7,21 @@ import {
   FiBookOpen,
   FiCheckCircle,
   FiCpu,
+  FiDatabase,
+  FiDownload,
   FiFileText,
   FiGitBranch,
   FiLink,
   FiMenu,
-  FiPlus,
   FiRefreshCw,
   FiSearch,
   FiShield,
   FiTag,
   FiTrash2,
-  FiUpload,
   FiX,
 } from 'react-icons/fi'
-import { wikiApi } from '@/api/wiki'
+import { wikiApi, type WikiPageEntry } from '@/api/wiki'
+import { useAuthStore } from '@/stores/authStore'
 import { useNotify } from '@/stores/notify'
 import { WikiUpload } from '@/components/wiki/WikiUpload'
 import { WikiGraphErrorBoundary } from '@/components/wiki/WikiGraphErrorBoundary'
@@ -36,7 +37,6 @@ import type { BadgeVariant } from '@/components/ui'
 import type {
   WikiFailedDocument,
   WikiGraphData,
-  WikiIndexEntry,
   WikiLintResult,
 } from '@/types/wiki'
 
@@ -75,6 +75,52 @@ const FRONTMATTER_KEY_LABELS: Record<string, string> = {
   aliases: '别名',
   related: '关联',
   status: '状态',
+  versionTag: '版本',
+  version_tag: '版本',
+  stale: '源文档状态',
+}
+
+function getWikiStatusMeta(status?: string): {
+  label: string
+  variant: BadgeVariant
+  dot?: boolean
+} | null {
+  if (!status) return null
+  const normalized = status.trim().toLowerCase()
+  if (normalized === 'active') {
+    return { label: '正常', variant: 'sage', dot: true }
+  }
+  if (normalized === 'deprecated') {
+    return { label: '已过时', variant: 'neutral' }
+  }
+  if (normalized === 'conflicting') {
+    return { label: '存在冲突', variant: 'amber', dot: true }
+  }
+  return { label: status, variant: 'neutral' }
+}
+
+function resolvePageMeta(
+  entry: WikiPageEntry | null,
+  frontmatter?: Record<string, string | string[]>
+): { versionTag?: string; status?: string; stale: boolean } {
+  const fmVersion =
+    typeof frontmatter?.versionTag === 'string'
+      ? frontmatter.versionTag.trim()
+      : typeof frontmatter?.version_tag === 'string'
+        ? frontmatter.version_tag.trim()
+        : undefined
+  const fmStatus =
+    typeof frontmatter?.status === 'string' ? frontmatter.status.trim() : undefined
+  const fmStale =
+    typeof frontmatter?.stale === 'string'
+      ? frontmatter.stale.trim().toLowerCase() === 'true'
+      : false
+
+  return {
+    versionTag: entry?.versionTag?.trim() || fmVersion || undefined,
+    status: entry?.status?.trim() || fmStatus || undefined,
+    stale: Boolean(entry?.stale) || fmStale,
+  }
 }
 
 function normalizeWikiKey(raw: string): string {
@@ -96,7 +142,7 @@ function getBaseName(path: string): string {
  * 解析 [[目标]] 对应的 Wiki 页面条目：
  * 优先级：pagePath 精确匹配 -> title 忽略大小写 -> 文件名去目录与 .md -> 空格/连字符归一匹配
  */
-function findWikiPageByTarget(pages: WikiIndexEntry[], target: string): WikiIndexEntry | null {
+function findWikiPageByTarget(pages: WikiPageEntry[], target: string): WikiPageEntry | null {
   const trimmed = target.trim()
   if (!trimmed) return null
   const normalizedTarget = normalizeWikiKey(trimmed)
@@ -186,10 +232,12 @@ function GraphLoadingSkeleton() {
 }
 
 export function WikiPage() {
+  const { isAuthenticated } = useAuthStore()
   const { notify } = useNotify()
+  const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
 
-  const [pages, setPages] = useState<WikiIndexEntry[]>([])
+  const [pages, setPages] = useState<WikiPageEntry[]>([])
   const [selectedPage, setSelectedPage] = useState<string | null>(null)
   const [pageContent, setPageContent] = useState<string>('')
   const [pageLoading, setPageLoading] = useState(false)
@@ -250,10 +298,17 @@ export function WikiPage() {
   }, [])
 
   useEffect(() => {
+    if (!isAuthenticated) {
+      setLoading(false)
+      setPages([])
+      setGraphData(null)
+      setFailedDocs([])
+      return
+    }
     loadPages()
     loadGraph()
     loadFailedDocs()
-  }, [loadFailedDocs, loadGraph, loadPages])
+  }, [isAuthenticated, loadFailedDocs, loadGraph, loadPages])
 
   // 加载指定路径页面内容并同步 URL ?path=
   const openPage = useCallback(
@@ -299,10 +354,11 @@ export function WikiPage() {
 
   // 监听 URL ?path=... 外部直达（如 DemoPage 引用溯源跳转）
   useEffect(() => {
+    if (!isAuthenticated) return
     const queryPath = searchParams.get('path')
     if (!queryPath || queryPath === lastLoadedPathRef.current) return
     openPage(queryPath, { pushHistory: false, syncUrl: false, switchToContent: true })
-  }, [openPage, searchParams])
+  }, [isAuthenticated, openPage, searchParams])
 
   // 返回上一浏览页
   const handleGoBack = () => {
@@ -434,6 +490,31 @@ export function WikiPage() {
     [pages, selectedPage]
   )
   const selectedDocId = selectedPageEntry?.docIds?.[0]
+  const selectedPageMeta = useMemo(
+    () => resolvePageMeta(selectedPageEntry, parsedDoc.metadata),
+    [parsedDoc.metadata, selectedPageEntry]
+  )
+  const selectedStatusMeta = getWikiStatusMeta(selectedPageMeta.status)
+
+  // 导出当前概念页为 Markdown 文件
+  const handleExportMarkdown = () => {
+    if (!selectedPage || !pageContent) return
+    const safeName =
+      (displayPageTitle || selectedPage.split('/').pop() || 'wiki-page')
+        .replace(/[\\/:*?"<>|]/g, '-')
+        .replace(/\.md$/i, '')
+        .trim() || 'wiki-page'
+    const blob = new Blob([pageContent], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${safeName}.md`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 0)
+    notify(`已导出 ${safeName}.md`, 'success')
+  }
 
   // 汇总顶部 Notion 属性条目（优先使用 YAML frontmatter，缺失时补齐索引表元信息）
   const propertyRows = useMemo(() => {
@@ -445,10 +526,17 @@ export function WikiPage() {
       if (Array.isArray(value) && value.length === 0) return
       if (typeof value === 'string' && !value.trim()) return
       seenKeys.add(key.toLowerCase())
+      let displayValue: string | string[] = value
+      if (key.toLowerCase() === 'status' && typeof value === 'string') {
+        displayValue = getWikiStatusMeta(value)?.label || value
+      } else if (key.toLowerCase() === 'stale' && typeof value === 'string') {
+        displayValue =
+          value.trim().toLowerCase() === 'true' ? '源文档已变更/删除，待重编' : '已同步'
+      }
       rows.push({
         key,
         label: FRONTMATTER_KEY_LABELS[key] || key,
-        value,
+        value: displayValue,
       })
     })
 
@@ -512,9 +600,9 @@ export function WikiPage() {
               setActiveTab('upload')
               setMobileSidebarOpen(false)
             }}
-            icon={<FiPlus className="w-3.5 h-3.5" />}
+            icon={<FiDatabase className="w-3.5 h-3.5" />}
           >
-            上传
+            构建
           </Button>
         </div>
 
@@ -632,7 +720,7 @@ export function WikiPage() {
             </p>
             <p className="text-[11px] text-[var(--text-muted)]">
               {pages.length === 0
-                ? '点击上方「上传」或从知识库导入文档即可开始沉淀'
+                ? '前往知识库上传文档并点击「编译入 Wiki」即可生成派生概念页'
                 : '尝试切换分类或清空关键词'}
             </p>
           </div>
@@ -643,6 +731,8 @@ export function WikiPage() {
               label: page.category,
               badge: 'neutral' as BadgeVariant,
             }
+            const statusMeta = getWikiStatusMeta(page.status)
+            const hasMetaRow = Boolean(page.versionTag || statusMeta || page.stale)
             return (
               <button
                 key={page.id}
@@ -672,6 +762,29 @@ export function WikiPage() {
                     {catMeta.label}
                   </Badge>
                 </div>
+                {hasMetaRow && (
+                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                    {page.versionTag && (
+                      <Badge variant="slate" size="sm" className="font-mono">
+                        {page.versionTag}
+                      </Badge>
+                    )}
+                    {statusMeta && (
+                      <Badge variant={statusMeta.variant} size="sm" dot={statusMeta.dot}>
+                        {statusMeta.label}
+                      </Badge>
+                    )}
+                    {page.stale && (
+                      <Badge
+                        variant="amber"
+                        size="sm"
+                        title="源文档已变更/删除，待重编"
+                      >
+                        待重编
+                      </Badge>
+                    )}
+                  </div>
+                )}
                 {page.summary && (
                   <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)] line-clamp-1">
                     {page.summary}
@@ -684,6 +797,37 @@ export function WikiPage() {
       </div>
     </div>
   )
+
+  if (!isAuthenticated) {
+    return (
+      <div className="flex-1 overflow-y-auto px-5 py-12">
+        <div className="max-w-[520px] mx-auto animate-editorial-in">
+          <Card padding="lg" className="text-center space-y-4">
+            <div className="w-11 h-11 mx-auto rounded-xl bg-[var(--surface-subtle)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-secondary)]">
+              <FiGitBranch className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="font-editorial text-xl font-semibold text-[var(--text-primary)]">
+                Wiki 知识图谱
+              </h1>
+              <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
+                请先登录后浏览个人双链 Wiki 页面、3D 知识图谱及执行健康检查
+              </p>
+            </div>
+            <Link
+              to="/login"
+              state={{ from: location.pathname + location.search }}
+              className="inline-block"
+            >
+              <Button variant="primary" size="md">
+                前往登录
+              </Button>
+            </Link>
+          </Card>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="flex-1 min-h-0 flex overflow-hidden bg-[var(--surface-canvas)] relative">
@@ -725,7 +869,7 @@ export function WikiPage() {
               [
                 { key: 'content' as const, label: '文档', icon: FiBookOpen },
                 { key: 'graph' as const, label: '3D 图谱', icon: FiGitBranch },
-                { key: 'upload' as const, label: '上传', icon: FiUpload },
+                { key: 'upload' as const, label: '构建指南', icon: FiDatabase },
                 { key: 'lint' as const, label: 'Lint', icon: FiShield },
               ] as const
             ).map((tab) => {
@@ -764,32 +908,45 @@ export function WikiPage() {
 
           {/* 右侧上下文操作 */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {activeTab === 'content' && selectedDocId && (
+            {activeTab === 'content' && selectedPage && (
               <>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={analyzing}
-                  onClick={() => handleAnalyze(selectedDocId)}
-                  icon={<FiCpu className="w-3.5 h-3.5" />}
-                >
-                  深度分析
-                </Button>
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() =>
-                    setDeleteConfirm({
-                      type: 'document',
-                      docId: selectedDocId,
-                      label: displayPageTitle,
-                    })
-                  }
-                  className="hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)]"
-                  icon={<FiTrash2 className="w-3.5 h-3.5" />}
+                  disabled={!pageContent || pageLoading}
+                  onClick={handleExportMarkdown}
+                  icon={<FiDownload className="w-3.5 h-3.5" />}
                 >
-                  <span className="hidden sm:inline">删除</span>
+                  <span className="hidden sm:inline">导出 MD</span>
                 </Button>
+                {selectedDocId && (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={analyzing}
+                      onClick={() => handleAnalyze(selectedDocId)}
+                      icon={<FiCpu className="w-3.5 h-3.5" />}
+                    >
+                      深度分析
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() =>
+                        setDeleteConfirm({
+                          type: 'document',
+                          docId: selectedDocId,
+                          label: displayPageTitle,
+                        })
+                      }
+                      className="hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)]"
+                      icon={<FiTrash2 className="w-3.5 h-3.5" />}
+                    >
+                      <span className="hidden sm:inline">删除</span>
+                    </Button>
+                  </>
+                )}
               </>
             )}
 
@@ -862,6 +1019,60 @@ export function WikiPage() {
                   <h1 className="font-editorial text-[28px] font-semibold tracking-[-0.025em] leading-tight text-[var(--text-primary)]">
                     {displayPageTitle}
                   </h1>
+                )}
+
+                {/* 版本、状态与 stale 徽标行（严格只显不藏） */}
+                {(selectedPageMeta.versionTag || selectedStatusMeta || selectedPageMeta.stale) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedPageMeta.versionTag && (
+                      <Badge variant="slate" size="md" className="font-mono">
+                        {selectedPageMeta.versionTag}
+                      </Badge>
+                    )}
+                    {selectedStatusMeta && (
+                      <Badge
+                        variant={selectedStatusMeta.variant}
+                        size="md"
+                        dot={selectedStatusMeta.dot}
+                      >
+                        {selectedStatusMeta.label}
+                      </Badge>
+                    )}
+                    {selectedPageMeta.stale && (
+                      <Badge variant="amber" size="md">
+                        <FiAlertTriangle className="w-3.5 h-3.5" />
+                        <span>源文档已变更/删除，待重编</span>
+                      </Badge>
+                    )}
+                  </div>
+                )}
+
+                {/* 源文档变更/删除提醒条 */}
+                {selectedPageMeta.stale && (
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-xs text-[var(--accent-amber)]">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <FiAlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>
+                        源文档已变更/删除，待重编。当前概念内容为历史编译快照，可在知识库重新编译最新文档后更新。
+                      </span>
+                    </div>
+                    <Link
+                      to="/kb"
+                      className="font-medium underline hover:opacity-80 shrink-0"
+                    >
+                      前往知识库 →
+                    </Link>
+                  </div>
+                )}
+
+                {/* 冲突状态警示条（严格只显不藏） */}
+                {selectedPageMeta.status?.toLowerCase() === 'conflicting' && (
+                  <div className="flex items-start gap-2 px-4 py-3 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-xs text-[var(--accent-amber)]">
+                    <FiAlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      存在冲突：不同来源文档对该概念的表述存在分歧，系统严格保留供人工核对，请结合版本与来源文档确认。
+                    </span>
+                  </div>
                 )}
 
                 {/* Notion 风格 YAML Frontmatter 属性元数据条 */}
@@ -952,13 +1163,21 @@ export function WikiPage() {
                     </p>
                   </div>
                   <div className="flex items-center justify-center gap-2.5 pt-1">
+                    <Link to="/kb">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        icon={<FiDatabase className="w-3.5 h-3.5" />}
+                      >
+                        前往知识库
+                      </Button>
+                    </Link>
                     <Button
-                      variant="primary"
+                      variant="secondary"
                       size="sm"
                       onClick={() => setActiveTab('upload')}
-                      icon={<FiUpload className="w-3.5 h-3.5" />}
                     >
-                      上传文档
+                      构建指南
                     </Button>
                     {graphData && graphData.entities.length > 0 && (
                       <Button
@@ -1011,16 +1230,17 @@ export function WikiPage() {
                     暂无 3D 知识图谱数据
                   </p>
                   <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                    上传技术文档或从知识库导入后，系统会自动抽取实体与关系并呈现在这里。
+                    请先在知识库上传文档并显式触发「编译入 Wiki」，系统会自动抽取实体与关系并呈现在这里。
                   </p>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setActiveTab('upload')}
-                    icon={<FiUpload className="w-3.5 h-3.5" />}
-                  >
-                    前往上传文档
-                  </Button>
+                  <Link to="/kb" className="inline-block">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon={<FiDatabase className="w-3.5 h-3.5" />}
+                    >
+                      前往知识库
+                    </Button>
+                  </Link>
                 </div>
               </div>
             )}
@@ -1033,10 +1253,10 @@ export function WikiPage() {
             <div className="max-w-[760px] mx-auto px-6 sm:px-10 py-8 space-y-6 animate-editorial-in">
               <div>
                 <h2 className="font-editorial text-2xl font-semibold text-[var(--text-primary)]">
-                  上传与导入 Wiki 资料
+                  Wiki 派生视图构建指南
                 </h2>
                 <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                  上传本地技术文档或整个 Obsidian Vault，系统将解析正文、提取核心实体并生成双链索引。
+                  Wiki 已收编为知识库的 PG 单主派生视图，所有内容均由知识库已就绪文档显式编译生成。
                 </p>
               </div>
 
@@ -1213,15 +1433,15 @@ export function WikiPage() {
         )}
       </section>
 
-      {/* 删除确认弹窗（替代原生 confirm） */}
+      {/* 删除确认弹窗（替代原生 confirm，明确说明源文档级联影响） */}
       <ConfirmDialog
         open={Boolean(deleteConfirm)}
-        title={deleteConfirm?.type === 'failed' ? '删除失败文档记录？' : '删除此 Wiki 文档？'}
+        title={deleteConfirm?.type === 'failed' ? '删除失败文档记录？' : '删除此 Wiki 源文档？'}
         description={
           deleteConfirm
             ? deleteConfirm.type === 'failed'
               ? `确定移除失败文档「${deleteConfirm.label}」吗？移除后可随时重新上传。`
-              : `确定删除「${deleteConfirm.label}」及其关联的实体与页面索引吗？此操作无法撤销。`
+              : `确定删除「${deleteConfirm.label}」吗？将删除关联源文档及其生成的全部实体与概念页，此操作无法撤销。`
             : undefined
         }
         confirmText="确认删除"

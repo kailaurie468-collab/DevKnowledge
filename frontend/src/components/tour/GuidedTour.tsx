@@ -22,10 +22,19 @@ function isFunctionalPage(pathname: string): boolean {
   return FUNCTIONAL_PREFIXES.some(p => pathname === p || pathname.startsWith(p + '/'))
 }
 
-/** 等待目标元素挂载（跨页导航后 React 可能尚未渲染完）；超时返回 false */
+/** 校验聚光灯目标元素是否已挂载且在当前视口可见（避免 <1024px 移动端高亮 display:none 的桌面侧栏） */
+export function isTourTargetVisible(el: Element | null): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  const style = window.getComputedStyle(el)
+  if (style.display === 'none' || style.visibility === 'hidden') return false
+  const rect = el.getBoundingClientRect()
+  return rect.width > 0 && rect.height > 0
+}
+
+/** 等待目标元素挂载且可见（跨页导航后 React 可能尚未渲染完）；超时返回 false */
 function waitForElement(selector: string, timeout = 3000): Promise<boolean> {
   return new Promise(resolve => {
-    if (document.querySelector(selector)) {
+    if (isTourTargetVisible(document.querySelector(selector))) {
       resolve(true)
       return
     }
@@ -34,13 +43,13 @@ function waitForElement(selector: string, timeout = 3000): Promise<boolean> {
       resolve(false)
     }, timeout)
     const observer = new MutationObserver(() => {
-      if (document.querySelector(selector)) {
+      if (isTourTargetVisible(document.querySelector(selector))) {
         window.clearTimeout(timer)
         observer.disconnect()
         resolve(true)
       }
     })
-    observer.observe(document.body, { childList: true, subtree: true })
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true })
   })
 }
 
@@ -145,7 +154,9 @@ export function GuidedTour() {
   const [centerStep, setCenterStep] = useState<TourStep | null>(null)
   /** 卸载时若引导仍在进行，需要重置 store */
   const activeRef = useRef(active)
-  activeRef.current = active
+  useEffect(() => {
+    activeRef.current = active
+  }, [active])
 
   const destroyDriver = () => {
     driverRef.current?.destroy()

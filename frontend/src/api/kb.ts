@@ -1,5 +1,11 @@
 import { api } from './client'
-import type { KnowledgeBase, KbDocument, KbChunkSearchResult } from '@/types/api'
+import type {
+  KnowledgeBase,
+  KbDocument,
+  KbChunkSearchResult,
+  KbTocNode,
+  KbSectionDetail,
+} from '@/types/api'
 
 /** 后端 KbController 批量上传单次上限 */
 export const KB_BATCH_UPLOAD_LIMIT = 10
@@ -54,4 +60,19 @@ export const kbApi = {
   /** 重建知识库 BM25 索引，返回重建切片数量 */
   reindexBm25: (kbId: string) =>
     api.post<{ reindexed: number }>(`/kb/${kbId}/reindex-bm25`),
+
+  /** 获取文档 AST 目录树（兼容直接返回数组或 { tocTree } 包装） */
+  getDocumentToc: async (kbId: string, docId: string): Promise<KbTocNode[]> => {
+    const res = await api.get<KbTocNode[] | { tocTree?: KbTocNode[] }>(
+      `/kb/${encodeURIComponent(kbId)}/docs/${encodeURIComponent(docId)}/toc`
+    )
+    if (Array.isArray(res)) return res
+    return Array.isArray(res?.tocTree) ? res.tocTree : []
+  },
+
+  /** 获取完整父章节正文（点击 AST 目录节点精读） */
+  getSection: (kbId: string, docId: string, nodeId: string) =>
+    api.get<KbSectionDetail>(
+      `/kb/${encodeURIComponent(kbId)}/sections/${encodeURIComponent(docId)}/${encodeURIComponent(nodeId)}`
+    ),
 }

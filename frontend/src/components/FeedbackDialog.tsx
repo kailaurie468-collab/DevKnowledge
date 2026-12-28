@@ -4,10 +4,12 @@ import { createPortal } from 'react-dom'
 import { FiMessageSquare, FiX } from 'react-icons/fi'
 import { telemetryApi } from '@/api/telemetry'
 import { useNotify } from '@/stores/notify'
+import { CustomSelect } from '@/components/effects/CustomSelect'
 import { Button } from '@/components/ui/Button'
 
 const FEEDBACK_TYPES = [
   { value: 'FEATURE', label: '功能建议' },
+  { value: 'BUG', label: '缺陷反馈' },
   { value: 'EXPERIENCE', label: '体验问题' },
   { value: 'INACCURATE', label: '结果不准确' },
   { value: 'OTHER', label: '其他' },
@@ -106,24 +108,16 @@ export function FeedbackDialog() {
                   </button>
                 </div>
 
-                <label
-                  className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
-                  htmlFor="feedback-type"
-                >
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
                   反馈类型
                 </label>
-                <select
-                  id="feedback-type"
-                  value={feedbackType}
-                  onChange={(event) => setFeedbackType(event.target.value)}
-                  className="w-full mb-4 rounded-lg border border-[var(--border-default)] bg-[var(--surface-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/20"
-                >
-                  {FEEDBACK_TYPES.map((item) => (
-                    <option key={item.value} value={item.value}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
+                <div className="mb-4">
+                  <CustomSelect
+                    value={feedbackType}
+                    onChange={setFeedbackType}
+                    options={FEEDBACK_TYPES}
+                  />
+                </div>
 
                 <label
                   className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"

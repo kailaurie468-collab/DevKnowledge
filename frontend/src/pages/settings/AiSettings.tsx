@@ -1,10 +1,54 @@
-import { useState, useEffect, useCallback } from 'react'
-import { FiCheckCircle, FiEye, FiEyeOff, FiPlus, FiTrash2 } from 'react-icons/fi'
+import { useState, useEffect, useCallback, type KeyboardEvent } from 'react'
+import {
+  FiAlertTriangle,
+  FiCheck,
+  FiCheckCircle,
+  FiEdit2,
+  FiEye,
+  FiEyeOff,
+  FiPlus,
+  FiTrash2,
+  FiX,
+} from 'react-icons/fi'
 import { settingsApi } from '@/api/settings'
 import { useNotify } from '@/stores/notify'
 import { CustomSelect } from '@/components/effects/CustomSelect'
 import { Badge, Button, Card, ConfirmDialog } from '@/components/ui'
-import type { AiConfig, AiConfigRequest, ProviderInfo, TokenUsage } from '@/types/api'
+import type {
+  AiConfig,
+  AiConfigRequest,
+  AiConfigTestResult,
+  ProviderInfo,
+  TokenUsage,
+} from '@/types/api'
+
+function normalizeConfigModels(config?: Pick<AiConfig, 'model' | 'models'> | null): string[] {
+  if (!config) return []
+  const seen = new Set<string>()
+  const list: string[] = []
+  const push = (val?: string | null) => {
+    const trimmed = (val || '').trim()
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      list.push(trimmed)
+    }
+  }
+  for (const item of config.models || []) {
+    push(item)
+  }
+  if (config.model && !seen.has(config.model.trim())) {
+    const m = config.model.trim()
+    if (m) return [m, ...list]
+  }
+  return list
+}
+
+function splitModelIds(raw: string): string[] {
+  return raw
+    .split(/[,，;\n]+/)
+    .map(item => item.trim())
+    .filter(Boolean)
+}
 
 const INPUT_CLS =
   'w-full px-3 py-2 rounded-lg text-sm bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors duration-150 focus:outline-none focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/20'
@@ -30,10 +74,14 @@ export function AiSettings() {
   const [showApiKey, setShowApiKey] = useState(false)
   const [baseUrl, setBaseUrl] = useState('')
   const [model, setModel] = useState('')
+  const [models, setModels] = useState<string[]>([])
+  const [modelDraft, setModelDraft] = useState('')
+  const [editingModelId, setEditingModelId] = useState<string | null>(null)
+  const [editingModelValue, setEditingModelValue] = useState('')
   const [maxTokens, setMaxTokens] = useState(10000)
   const [maskedKey, setMaskedKey] = useState('')
 
-  const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null)
+  const [testResult, setTestResult] = useState<AiConfigTestResult | null>(null)
   const [testing, setTesting] = useState(false)
   const [saving, setSaving] = useState(false)
   const [activatingId, setActivatingId] = useState<string | null>(null)
@@ -45,12 +93,17 @@ export function AiSettings() {
 
   // 仅填充表单用于查看/编辑，不触发激活切换（避免误触）
   const applyConfigToForm = useCallback((config: AiConfig) => {
+    const normalizedModels = normalizeConfigModels(config)
     setSelectedId(config.id || null)
     setIsNew(false)
     setName(config.name || '')
     setProvider(config.provider)
     setBaseUrl(config.baseUrl)
-    setModel(config.model)
+    setModel(config.model || normalizedModels[0] || '')
+    setModels(normalizedModels)
+    setModelDraft('')
+    setEditingModelId(null)
+    setEditingModelValue('')
     setMaxTokens(config.maxTokens)
     setMaskedKey(config.apiKeyMasked)
     setApiKey('')
@@ -98,9 +151,90 @@ export function AiSettings() {
     const defaultProvider = providers.find(p => p.name === 'openai')
     setBaseUrl(defaultProvider?.defaultBaseUrl || '')
     setModel('')
+    setModels([])
+    setModelDraft('')
+    setEditingModelId(null)
+    setEditingModelValue('')
     setMaxTokens(10000)
     setMaskedKey('')
     setTestResult(null)
+  }
+
+  const addModelIds = (raw: string) => {
+    const incoming = splitModelIds(raw)
+    if (incoming.length === 0) return
+    const nextModels = [...models]
+    for (const id of incoming) {
+      if (!nextModels.includes(id)) {
+        nextModels.push(id)
+      }
+    }
+    setModels(nextModels)
+    if (!model.trim() || !nextModels.includes(model.trim())) {
+      setModel(nextModels[0] || '')
+    }
+    setModelDraft('')
+  }
+
+  const handleModelDraftKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      addModelIds(modelDraft)
+    }
+  }
+
+  const removeModelId = (targetId: string) => {
+    const nextModels = models.filter(id => id !== targetId)
+    setModels(nextModels)
+    if (model === targetId) {
+      setModel(nextModels[0] || '')
+    }
+    if (editingModelId === targetId) {
+      setEditingModelId(null)
+      setEditingModelValue('')
+    }
+  }
+
+  const startEditModelId = (targetId: string) => {
+    setEditingModelId(targetId)
+    setEditingModelValue(targetId)
+  }
+
+  const cancelEditModelId = () => {
+    setEditingModelId(null)
+    setEditingModelValue('')
+  }
+
+  const commitEditModelId = () => {
+    if (!editingModelId) return
+    const nextId = editingModelValue.trim()
+    if (!nextId) {
+      notify('模型 ID 不能为空', 'warning')
+      return
+    }
+    if (nextId === editingModelId) {
+      cancelEditModelId()
+      return
+    }
+    if (models.includes(nextId)) {
+      notify(`模型 ID「${nextId}」已存在`, 'warning')
+      return
+    }
+    setModels(prev => prev.map(id => (id === editingModelId ? nextId : id)))
+    if (model === editingModelId) {
+      setModel(nextId)
+    }
+    cancelEditModelId()
+  }
+
+  const handleEditModelKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      commitEditModelId()
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      cancelEditModelId()
+    }
   }
 
   const handleProviderChange = (nextProvider: string) => {
@@ -112,6 +246,49 @@ export function AiSettings() {
   }
 
   const handleSave = async () => {
+    let baseModels = [...models]
+    let currentDefaultModel = model.trim()
+
+    // 若存在未按 Enter 确认的行内模型编辑，保存时自动应用（重名时提示并中止）
+    if (editingModelId) {
+      const editedId = editingModelValue.trim()
+      if (!editedId) {
+        notify('模型 ID 不能为空', 'warning')
+        return
+      }
+      if (editedId !== editingModelId) {
+        if (baseModels.includes(editedId)) {
+          notify(`模型 ID「${editedId}」已存在`, 'warning')
+          return
+        }
+        baseModels = baseModels.map(id => (id === editingModelId ? editedId : id))
+        if (currentDefaultModel === editingModelId) {
+          currentDefaultModel = editedId
+        }
+      }
+      setEditingModelId(null)
+      setEditingModelValue('')
+    }
+
+    const pendingIds = splitModelIds(modelDraft)
+    const mergedModels = [...baseModels]
+    for (const id of pendingIds) {
+      if (!mergedModels.includes(id)) {
+        mergedModels.push(id)
+      }
+    }
+    const effectiveModel =
+      currentDefaultModel && mergedModels.includes(currentDefaultModel)
+        ? currentDefaultModel
+        : mergedModels[0] || currentDefaultModel
+    if (!effectiveModel) {
+      notify('请至少添加一个模型 ID', 'warning')
+      return
+    }
+    if (!mergedModels.includes(effectiveModel)) {
+      mergedModels.unshift(effectiveModel)
+    }
+
     setSaving(true)
     try {
       const data: AiConfigRequest = {
@@ -120,12 +297,14 @@ export function AiSettings() {
         provider,
         apiKey,
         baseUrl: baseUrl.trim(),
-        model: model.trim(),
+        model: effectiveModel,
+        models: mergedModels,
         maxTokens,
       }
       const saved = await settingsApi.updateAiConfig(data)
       setMaskedKey(saved.apiKeyMasked)
       setApiKey('')
+      setModelDraft('')
       setShowApiKey(false)
       setIsNew(false)
       setSelectedId(saved.id || null)
@@ -142,7 +321,9 @@ export function AiSettings() {
     setTesting(true)
     setTestResult(null)
     try {
-      const res = await settingsApi.testAiConfig()
+      const res = await settingsApi.testAiConfig(
+        selectedId ? { configId: selectedId, model: model.trim() || undefined } : undefined
+      )
       setTestResult(res)
     } catch (err) {
       setTestResult({ success: false, message: err instanceof Error ? err.message : '测试失败' })
@@ -182,11 +363,27 @@ export function AiSettings() {
 
   const activeConfig = configs.find(c => c.isActive)
   const selectedConfig = configs.find(c => c.id === selectedId)
+  const savedModels = normalizeConfigModels(selectedConfig)
+  const modelsChanged =
+    models.length !== savedModels.length ||
+    models.some((id, idx) => id !== savedModels[idx]) ||
+    Boolean(modelDraft.trim()) ||
+    Boolean(editingModelId && editingModelValue.trim() !== editingModelId)
+  const hasUnsavedChanges =
+    isNew ||
+    !selectedConfig ||
+    name.trim() !== (selectedConfig.name || '').trim() ||
+    provider !== selectedConfig.provider ||
+    baseUrl.trim() !== (selectedConfig.baseUrl || '').trim() ||
+    model.trim() !== (selectedConfig.model || '').trim() ||
+    modelsChanged ||
+    Number(maxTokens) !== Number(selectedConfig.maxTokens) ||
+    Boolean(apiKey.trim())
+  const canTestConnection = Boolean(!isNew && selectedConfig?.id && !hasUnsavedChanges)
   const providerOptions =
     providers.length > 0
       ? providers.map(p => ({ value: p.name, label: p.name }))
       : FALLBACK_PROVIDERS
-  const currentProviderInfo = providers.find(p => p.name === provider)
 
   const maxTokenValue = tokenUsage.reduce((max, d) => Math.max(max, d.tokens), 0)
   const totalTokens = tokenUsage.reduce((sum, d) => sum + d.tokens, 0)
@@ -228,6 +425,7 @@ export function AiSettings() {
           <div className="space-y-1.5">
             {configs.map(config => {
               const isSelected = !isNew && selectedId === config.id
+              const cfgModels = normalizeConfigModels(config)
               return (
                 <div
                   key={config.id}
@@ -253,9 +451,16 @@ export function AiSettings() {
                         </Badge>
                       )}
                     </div>
-                    <p className="text-xs font-mono text-[var(--text-muted)] truncate mt-1">
-                      {config.model || config.provider}
-                    </p>
+                    <div className="flex items-center gap-1.5 mt-1 min-w-0">
+                      <p className="text-xs font-mono text-[var(--text-muted)] truncate">
+                        {config.model || config.provider}
+                      </p>
+                      {cfgModels.length > 1 && (
+                        <span className="shrink-0 text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--surface-subtle)] text-[var(--text-secondary)]">
+                          +{cfgModels.length - 1}
+                        </span>
+                      )}
+                    </div>
                   </button>
                   <button
                     type="button"
@@ -382,23 +587,128 @@ export function AiSettings() {
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                  模型名称
-                </label>
-                <input
-                  type="text"
-                  value={model}
-                  onChange={e => setModel(e.target.value)}
-                  placeholder="如：gpt-4o / deepseek-chat"
-                  className={`${INPUT_CLS} font-mono`}
-                />
-                {currentProviderInfo?.models?.length ? (
-                  <p className="mt-1 text-[11px] text-[var(--text-muted)] truncate">
-                    可选参考：{currentProviderInfo.models.slice(0, 4).join('、')}
-                  </p>
-                ) : null}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-start">
+              <div className="sm:col-span-2 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                    模型 ID 列表（支持多个模型，点击设为当前默认）
+                  </label>
+                  <span className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+                    {models.length} 个模型
+                  </span>
+                </div>
+
+                {/* 已添加模型标签列表 */}
+                {models.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {models.map(itemId => {
+                      const isCurrent = itemId === model
+                      const isEditing = editingModelId === itemId
+                      if (isEditing) {
+                        return (
+                          <div
+                            key={itemId}
+                            className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-lg border border-[var(--accent-primary)] bg-[var(--surface-card)] text-xs font-mono"
+                          >
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingModelValue}
+                              onChange={e => setEditingModelValue(e.target.value)}
+                              onKeyDown={handleEditModelKeyDown}
+                              aria-label={`编辑模型 ID ${itemId}`}
+                              className="w-44 bg-transparent text-xs font-mono text-[var(--text-primary)] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={commitEditModelId}
+                              aria-label="确认修改模型"
+                              title="确认修改 (Enter)"
+                              className="p-0.5 rounded text-[var(--accent-sage)] hover:bg-[var(--accent-sage-soft)] cursor-pointer"
+                            >
+                              <FiCheck className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={cancelEditModelId}
+                              aria-label="取消修改模型"
+                              title="取消 (Esc)"
+                              className="p-0.5 rounded text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] cursor-pointer"
+                            >
+                              <FiX className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )
+                      }
+                      return (
+                        <div
+                          key={itemId}
+                          className={[
+                            'inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-lg border text-xs font-mono transition-colors',
+                            isCurrent
+                              ? 'bg-[var(--accent-sage-soft)] border-[var(--accent-sage-border)] text-[var(--accent-sage)] font-medium'
+                              : 'bg-[var(--surface-subtle)]/60 border-[var(--border-default)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]',
+                          ].join(' ')}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setModel(itemId)}
+                            onDoubleClick={() => startEditModelId(itemId)}
+                            title={isCurrent ? '当前默认模型（双击可修改）' : '点击设为当前默认模型（双击可修改）'}
+                            className="inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {isCurrent && <FiCheck className="w-3 h-3 shrink-0" />}
+                            <span>{itemId}</span>
+                            {isCurrent && (
+                              <span className="text-[10px] font-sans opacity-80">默认</span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEditModelId(itemId)}
+                            aria-label={`修改模型 ${itemId}`}
+                            title="修改模型 ID"
+                            className="p-0.5 rounded opacity-70 hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                          >
+                            <FiEdit2 className="w-3 h-3" />
+                          </button>
+                          {models.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => removeModelId(itemId)}
+                              aria-label={`移除模型 ${itemId}`}
+                              title="移除模型"
+                              className="p-0.5 rounded opacity-70 hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                            >
+                              <FiX className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {/* 新增模型 ID 输入框（支持 Enter 或逗号批量粘贴） */}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={modelDraft}
+                    onChange={e => setModelDraft(e.target.value)}
+                    onKeyDown={handleModelDraftKeyDown}
+                    placeholder="输入模型 ID（支持逗号批量添加，按 Enter 加入），如 gpt-4o"
+                    className={`${INPUT_CLS} font-mono flex-1`}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => addModelIds(modelDraft)}
+                    disabled={!modelDraft.trim()}
+                    icon={<FiPlus className="w-3.5 h-3.5" />}
+                  >
+                    添加
+                  </Button>
+                </div>
               </div>
 
               <div>
@@ -414,42 +724,76 @@ export function AiSettings() {
               </div>
             </div>
 
-            <div className="pt-2 flex flex-wrap items-center gap-2.5">
-              <Button variant="primary" size="md" loading={saving} onClick={handleSave}>
-                {saving ? '保存中…' : '保存'}
-              </Button>
-              <Button
-                variant="secondary"
-                size="md"
-                loading={testing}
-                disabled={isNew}
-                title={isNew ? '请先保存配置后再测试连接' : undefined}
-                onClick={handleTest}
-              >
-                {testing ? '测试中…' : '测试连接'}
-              </Button>
-              {!isNew && selectedId && selectedConfig && !selectedConfig.isActive && (
+            <div className="pt-2 space-y-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Button variant="primary" size="md" loading={saving} onClick={handleSave}>
+                  {saving ? '保存中…' : '保存'}
+                </Button>
                 <Button
                   variant="secondary"
                   size="md"
-                  loading={activatingId === selectedId}
-                  icon={<FiCheckCircle className="w-4 h-4" />}
-                  onClick={() => handleActivate(selectedId)}
+                  loading={testing}
+                  disabled={!canTestConnection}
+                  title={!canTestConnection ? '请先保存当前修改后再测试连接' : undefined}
+                  onClick={handleTest}
                 >
-                  设为默认
+                  {testing ? '测试中…' : `测试连接${model ? ` (${model})` : ''}`}
                 </Button>
+                {!isNew && selectedId && selectedConfig && !selectedConfig.isActive && (
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    loading={activatingId === selectedId}
+                    icon={<FiCheckCircle className="w-4 h-4" />}
+                    onClick={() => handleActivate(selectedId)}
+                  >
+                    设为默认
+                  </Button>
+                )}
+              </div>
+              {!canTestConnection && (
+                <p className="text-xs text-[var(--text-muted)]">
+                  请先保存当前配置修改后再测试连接（支持测试任意已保存配置及其选中模型）
+                </p>
               )}
             </div>
 
             {testResult && (
-              <div
-                className={`p-3 rounded-lg border text-xs leading-relaxed ${
-                  testResult.success
-                    ? 'bg-[var(--accent-sage-soft)] border-[var(--accent-sage-border)] text-[var(--accent-sage)]'
-                    : 'bg-[var(--accent-danger-soft)] border-[var(--accent-danger-border)] text-[var(--accent-danger)]'
-                }`}
-              >
-                {testResult.message}
+              <div className="space-y-2">
+                <div
+                  className={`p-3 rounded-lg border text-xs leading-relaxed ${
+                    testResult.success
+                      ? 'bg-[var(--accent-sage-soft)] border-[var(--accent-sage-border)] text-[var(--accent-sage)]'
+                      : 'bg-[var(--accent-danger-soft)] border-[var(--accent-danger-border)] text-[var(--accent-danger)]'
+                  }`}
+                >
+                  {testResult.message}
+                </div>
+
+                {testResult.success && testResult.kvCacheHint && (
+                  <div
+                    data-testid="kv-cache-probe-hint"
+                    className={`p-3 rounded-lg border text-xs leading-relaxed flex items-start gap-2 ${
+                      testResult.kvCacheFieldSupported
+                        ? 'bg-[var(--accent-sage-soft)]/70 border-[var(--accent-sage-border)] text-[var(--accent-sage)]'
+                        : 'bg-[var(--accent-amber-soft)] border-[var(--accent-amber-border)] text-[var(--accent-amber)]'
+                    }`}
+                  >
+                    {testResult.kvCacheFieldSupported ? (
+                      <FiCheckCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    ) : (
+                      <FiAlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <div className="space-y-0.5">
+                      <div className="font-medium">
+                        {testResult.kvCacheFieldSupported
+                          ? 'KV Cache 统计字段检测通过'
+                          : 'KV Cache 统计字段未检测到'}
+                      </div>
+                      <p className="opacity-95">{testResult.kvCacheHint}</p>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

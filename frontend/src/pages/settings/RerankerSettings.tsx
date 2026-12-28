@@ -149,6 +149,14 @@ export function RerankerSettings() {
 
   const activeConfig = configs.find(c => c.isActive)
   const selectedConfig = configs.find(c => c.id === selectedId)
+  const hasUnsavedChanges =
+    isNew ||
+    !selectedConfig ||
+    name.trim() !== (selectedConfig.name || '').trim() ||
+    baseUrl.trim() !== (selectedConfig.baseUrl || '').trim() ||
+    model.trim() !== (selectedConfig.model || '').trim() ||
+    Boolean(apiKey.trim())
+  const canTestConnection = Boolean(!isNew && selectedConfig?.isActive && !hasUnsavedChanges)
 
   return (
     <div className="space-y-5">
@@ -338,30 +346,37 @@ export function RerankerSettings() {
               </ul>
             </div>
 
-            <div className="pt-1 flex flex-wrap items-center gap-2.5">
-              <Button variant="primary" size="md" loading={saving} onClick={handleSave}>
-                {saving ? '保存中…' : '保存'}
-              </Button>
-              <Button
-                variant="secondary"
-                size="md"
-                loading={testing}
-                disabled={isNew}
-                title={isNew ? '请先保存配置后再测试连接' : undefined}
-                onClick={handleTest}
-              >
-                {testing ? '测试中…' : '测试连接'}
-              </Button>
-              {!isNew && selectedId && selectedConfig && !selectedConfig.isActive && (
+            <div className="pt-1 space-y-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Button variant="primary" size="md" loading={saving} onClick={handleSave}>
+                  {saving ? '保存中…' : '保存'}
+                </Button>
                 <Button
                   variant="secondary"
                   size="md"
-                  loading={activatingId === selectedId}
-                  icon={<FiCheckCircle className="w-4 h-4" />}
-                  onClick={() => handleActivate(selectedId)}
+                  loading={testing}
+                  disabled={!canTestConnection}
+                  title={!canTestConnection ? '请先保存并设为默认配置后再测试' : undefined}
+                  onClick={handleTest}
                 >
-                  设为默认
+                  {testing ? '测试中…' : '测试连接'}
                 </Button>
+                {!isNew && selectedId && selectedConfig && !selectedConfig.isActive && (
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    loading={activatingId === selectedId}
+                    icon={<FiCheckCircle className="w-4 h-4" />}
+                    onClick={() => handleActivate(selectedId)}
+                  >
+                    设为默认
+                  </Button>
+                )}
+              </div>
+              {!canTestConnection && (
+                <p className="text-xs text-[var(--text-muted)]">
+                  请先保存并设为默认配置后再测试
+                </p>
               )}
             </div>
 

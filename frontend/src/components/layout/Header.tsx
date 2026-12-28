@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { FiHelpCircle, FiLogOut, FiMenu, FiPlus, FiSettings } from 'react-icons/fi'
+import { Link, useLocation } from 'react-router-dom'
+import { FiHelpCircle, FiLogOut, FiMenu, FiSettings } from 'react-icons/fi'
 import { useAuthStore } from '@/stores/authStore'
 import { useTourStore } from '@/stores/tourStore'
 import { ThemeToggle } from '@/components/effects/ThemeToggle'
@@ -14,6 +14,7 @@ interface BreadcrumbMeta {
 function resolveBreadcrumb(pathname: string): BreadcrumbMeta {
   if (pathname === '/workspace' || pathname === '/workspace/') return { title: '工作台概览' }
   if (pathname.startsWith('/demos')) return { group: '工作台', title: 'Demo 生成' }
+  if (pathname.startsWith('/conversations')) return { group: '工作台', title: '多轮对话' }
   if (pathname.startsWith('/skills')) return { group: '工作台', title: 'Skills 构建' }
   if (pathname.startsWith('/knowledge')) return { group: '知识资产', title: '知识搜索' }
   if (pathname.startsWith('/kb')) return { group: '知识资产', title: '知识库' }
@@ -38,12 +39,10 @@ export interface HeaderProps {
 export function Header({ onOpenMobileMenu }: HeaderProps) {
   const { user, isAuthenticated, logout } = useAuthStore()
   const location = useLocation()
-  const navigate = useNavigate()
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
 
   const breadcrumb = resolveBreadcrumb(location.pathname)
-  const showQuickDemo = !location.pathname.startsWith('/demos')
   const userInitial = (user?.displayName || user?.email || 'U').trim().charAt(0).toUpperCase()
 
   useEffect(() => {
@@ -87,18 +86,9 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
         </nav>
       </div>
 
-      {/* 右侧：快捷操作 + 引导 + 反馈 + 主题 + 用户 */}
+      {/* 右侧：主题切换 + 引导 + 反馈 + 用户 */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-        {showQuickDemo && (
-          <button
-            type="button"
-            onClick={() => navigate('/demos')}
-            className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-subtle)] transition-colors duration-150 cursor-pointer"
-          >
-            <FiPlus className="w-3.5 h-3.5 text-[var(--accent-primary)]" strokeWidth={2} />
-            <span>新建 Demo</span>
-          </button>
-        )}
+        <ThemeToggle />
 
         {/* 引导重看入口 */}
         <button
@@ -112,10 +102,6 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
         </button>
 
         <FeedbackDialog />
-
-        <div className="lg:hidden">
-          <ThemeToggle />
-        </div>
 
         <span className="h-4 w-px bg-[var(--border-default)] mx-0.5" aria-hidden="true" />
 
@@ -180,6 +166,7 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
         ) : (
           <Link
             to="/login"
+            state={{ from: location.pathname + location.search }}
             className="px-2.5 py-1 rounded-lg text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] transition-colors duration-150"
           >
             登录

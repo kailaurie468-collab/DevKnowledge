@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { FiArrowLeft, FiArrowRight, FiExternalLink, FiGlobe, FiBookOpen } from 'react-icons/fi'
 import { knowledgeApi, type WebSearchResult } from '@/api/knowledge'
 import { SearchBar } from '@/components/knowledge/SearchBar'
@@ -20,6 +21,11 @@ const CATEGORY_LABELS: Record<string, string> = {
 }
 
 export function KnowledgePage() {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const consumedRouteQueryRef = useRef('')
+
   const [frameworks, setFrameworks] = useState<Framework[]>([])
   const [selectedFw, setSelectedFw] = useState<Framework | null>(null)
   const [links, setLinks] = useState<KnowledgeLink[]>([])
@@ -49,19 +55,30 @@ export function KnowledgePage() {
 
   // 全局搜索
   const handleSearch = useCallback(async (query: string) => {
-    if (!query.trim()) {
+    const trimmed = query.trim()
+    if (!trimmed) {
+      consumedRouteQueryRef.current = ''
       setSearchResults([])
       setWebResults([])
       setIsSearching(false)
       setSearchQuery('')
+      setSearchParams(
+        (prev) => {
+          if (!prev.has('q')) return prev
+          const next = new URLSearchParams(prev)
+          next.delete('q')
+          return next
+        },
+        { replace: true }
+      )
       return
     }
-    setSearchQuery(query)
+    setSearchQuery(trimmed)
     setIsSearching(true)
     try {
       const [localResults, webSearchResults] = await Promise.all([
-        knowledgeApi.searchLinks(query).catch(() => []),
-        knowledgeApi.webSearch(query, 8).catch(() => []),
+        knowledgeApi.searchLinks(trimmed).catch(() => []),
+        knowledgeApi.webSearch(trimmed, 8).catch(() => []),
       ])
       setSearchResults(localResults)
       setWebResults(webSearchResults)
@@ -70,7 +87,27 @@ export function KnowledgePage() {
     } finally {
       setIsSearching(false)
     }
-  }, [])
+  }, [setSearchParams])
+
+  // 读取 URL ?q=... 或 HomePage 传入的 location.state.initialQuery 自动回填并触发检索
+  useEffect(() => {
+    const stateQuery =
+      (location.state as { initialQuery?: string } | null)?.initialQuery?.trim() || ''
+    const paramQuery = searchParams.get('q')?.trim() || ''
+    const incoming = paramQuery || stateQuery
+    if (!incoming) {
+      consumedRouteQueryRef.current = ''
+      return
+    }
+    if (consumedRouteQueryRef.current === incoming) return
+    consumedRouteQueryRef.current = incoming
+    setSelectedFw(null)
+    setGlobalInputSync(incoming)
+    void handleSearch(incoming)
+    if (stateQuery) {
+      navigate(location.pathname + location.search, { replace: true, state: null })
+    }
+  }, [handleSearch, location.pathname, location.search, location.state, navigate, searchParams])
 
   // 框架内搜索
   const handleFwSearch = useCallback(async (query: string) => {
@@ -104,10 +141,16 @@ export function KnowledgePage() {
   }, [fwSearchQuery, handleSearch])
 
   const resetGlobalSearch = () => {
+    consumedRouteQueryRef.current = ''
     setGlobalInputSync('')
     setSearchQuery('')
     setSearchResults([])
     setWebResults([])
+    if (searchParams.has('q')) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('q')
+      setSearchParams(next, { replace: true })
+    }
   }
 
   const showGlobalSearch = searchQuery.length > 0

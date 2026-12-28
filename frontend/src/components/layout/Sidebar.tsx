@@ -13,13 +13,13 @@ import {
   FiLayers,
   FiLogIn,
   FiLogOut,
+  FiMessageSquare,
   FiSearch,
   FiSettings,
   FiShield,
   FiX,
 } from 'react-icons/fi'
 import { useAuthStore } from '@/stores/authStore'
-import { ThemeToggle } from '@/components/effects/ThemeToggle'
 
 interface NavItem {
   to: string
@@ -39,6 +39,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: '/workspace', label: '工作台首页', icon: FiHome, end: true },
       { to: '/demos', label: 'Demo 生成', icon: FiCode },
+      { to: '/conversations', label: '多轮对话', icon: FiMessageSquare },
       { to: '/skills', label: 'Skills 构建', icon: FiLayers },
     ],
   },
@@ -346,7 +347,7 @@ export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
           </div>
         </nav>
 
-        {/* 底部技术展示页入口、主题切换与用户区 */}
+        {/* 底部技术展示页入口与用户区 */}
         <div className="shrink-0 border-t border-[var(--border-subtle)] p-2.5 space-y-1.5">
           <Link
             to="/"
@@ -367,10 +368,6 @@ export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
               <FiArrowUpRight className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)] group-hover:text-[var(--accent-primary)] transition-colors" />
             )}
           </Link>
-
-          <div className={isNarrow ? 'flex justify-center' : ''}>
-            <ThemeToggle showLabel={!isNarrow} />
-          </div>
 
           {isAuthenticated ? (
             <div
@@ -411,6 +408,7 @@ export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
           ) : (
             <Link
               to="/login"
+              state={{ from: location.pathname + location.search }}
               onClick={onCloseMobile}
               title={isNarrow ? '登录 / 注册' : undefined}
               className={`flex items-center rounded-lg text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] transition-colors duration-150 ${

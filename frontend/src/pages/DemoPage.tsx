@@ -1,10 +1,12 @@
-import { useState, useEffect, useMemo, useCallback, useRef, type KeyboardEvent } from 'react'
+import { lazy, Suspense, useState, useEffect, useMemo, useCallback, useRef, type KeyboardEvent } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
+  FiAlertCircle,
   FiAlertTriangle,
   FiArrowUpRight,
   FiBookOpen,
   FiCheck,
+  FiCheckCircle,
   FiChevronDown,
   FiChevronLeft,
   FiChevronRight,
@@ -18,16 +20,20 @@ import {
   FiFileText,
   FiGitBranch,
   FiLayers,
+  FiMessageSquare,
+  FiPlay,
   FiRotateCcw,
   FiSearch,
   FiSend,
+  FiShield,
   FiSquare,
   FiThumbsDown,
   FiThumbsUp,
+  FiTool,
   FiTrash2,
   FiX,
 } from 'react-icons/fi'
-import { demosApi } from '@/api/demos'
+import { demosApi, type CodeVerifyResponse } from '@/api/demos'
 import {
   buildEvalFeedbackPayload,
   evalFeedbackApi,
@@ -38,10 +44,31 @@ import { settingsApi } from '@/api/settings'
 import { embeddingApi } from '@/api/embedding'
 import { knowledgeApi } from '@/api/knowledge'
 import { skillsApi } from '@/api/skills'
-import { useSSE } from '@/hooks/useSSE'
+import { sanitizeHttpUrl, useSSE } from '@/hooks/useSSE'
+import {
+  MAX_AUTO_REPAIR_ROUNDS,
+  buildAutoRepairPrompt,
+  buildSandpackConfig,
+  extractCodeBlocks,
+  pickPrimaryVerifiableBlock,
+  type RepairDiagnosticItem,
+} from '@/utils/codeExtract'
+import {
+  buildReasoningSteps,
+  extractRouteClarifyOptions,
+  truncateText,
+  type ReasoningStepItem,
+} from '@/utils/reasoningSteps'
 import { useAuthStore } from '@/stores/authStore'
+import { useDemoStore } from '@/stores/demoStore'
 import { useNotify } from '@/stores/notify'
 import { CustomSelect } from '@/components/effects/CustomSelect'
+import {
+  CAG_COST_WARNING_TEXT,
+  CAG_MAX_TOKENS,
+  formatTokenCount,
+  getCagAvailability,
+} from '@/components/conversation/SessionConfigBar'
 import {
   Badge,
   Button,
@@ -50,26 +77,55 @@ import {
   ConfirmDialog,
   MarkdownView,
 } from '@/components/ui'
+import {
+  SlashCommandMenu,
+  matchSlashCommands,
+  type SlashCommandOption,
+} from '@/components/ui/SlashCommandMenu'
 import type { Demo, DemoSourceItem, Framework, KnowledgeBase, Skill } from '@/types/api'
 
+const SandpackPreview = lazy(() => import('@/components/demo/SandpackPreview'))
+
 type RetrievalSource = 'none' | 'rag' | 'wiki' | 'auto'
-type RightTab = 'result' | 'sources'
+type RightTab = 'result' | 'preview' | 'sources'
 type MobilePane = 'composer' | 'reader'
 
 interface DemoLocationState {
   initialPrompt?: string
   skillId?: string
   skillName?: string
+  demoId?: string
 }
 
-interface ReasoningStepItem {
-  id: string
-  type: 'thought' | 'tool_call' | 'tool_result' | 'info'
-  title: string
-  summary: string
-  detail: string
-  toolResult?: string
-  durationMs?: number
+export { buildReasoningSteps, extractRouteClarifyOptions }
+export type { ReasoningStepItem }
+
+const DEMO_STORAGE_SOURCE_KEY = 'devknowledge.demo.retrievalSource'
+const DEMO_STORAGE_LANG_KEY = 'devknowledge.demo.language'
+const DEMO_STORAGE_KB_KEY = 'devknowledge.demo.selectedKbId'
+const DEMO_KB_EXPLICIT_NONE = '__none__'
+const DEMO_DRAFT_PROMPT_KEY = 'devknowledge.demo.draftPrompt'
+
+function safeGetStorage(storage: 'local' | 'session', key: string): string | null {
+  try {
+    return (storage === 'local' ? localStorage : sessionStorage).getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeSetStorage(storage: 'local' | 'session', key: string, value: string | null): void {
+  try {
+    const target = storage === 'local' ? localStorage : sessionStorage
+    if (value === null) target.removeItem(key)
+    else target.setItem(key, value)
+  } catch {
+    // 忽略无痕模式或配额限制
+  }
+}
+
+function isValidRetrievalSource(val: string | null): val is RetrievalSource {
+  return val === 'none' || val === 'rag' || val === 'wiki' || val === 'auto'
 }
 
 const FEEDBACK_REASON_OPTIONS: Array<{ value: EvalFeedbackReasonTag; label: string }> = [
@@ -78,132 +134,6 @@ const FEEDBACK_REASON_OPTIONS: Array<{ value: EvalFeedbackReasonTag; label: stri
   { value: 'code_error', label: '代码报错' },
   { value: 'other', label: '其他' },
 ]
-
-const ROUTE_TIER_LABELS: Record<string, string> = {
-  l0_rule: '快速规则层',
-  l0: '快速规则层',
-  rule: '快速规则层',
-  rules: '快速规则层',
-  l1_semantic: '语义判断层',
-  l1: '语义判断层',
-  l2: '语义判断层',
-  semantic: '语义判断层',
-  vector: '语义判断层',
-  l3_llm: '模型判别层',
-  l3: '模型判别层',
-  llm: '模型判别层',
-  fallback: '兜底规则层',
-}
-
-const ROUTE_TARGET_LABELS: Record<string, string> = {
-  kb_rag: '知识库混合检索',
-  wiki_graph: 'Wiki 知识图谱导航',
-  exact_search: '精准符号与文档检索',
-  agent_demo_tool: 'Agent 工具与 Demo 代码生成',
-  direct_llm: '直接轻量回答',
-  clarify_or_refuse: '主动澄清或安全拒答',
-  // 兼容旧简写别名
-  none: '直接轻量回答',
-  direct: '直接轻量回答',
-  rag: '知识库混合检索',
-  kb: '知识库混合检索',
-  wiki: 'Wiki 知识图谱导航',
-  exact: '精准符号与文档检索',
-  search: '精准符号与文档检索',
-  demo: 'Agent 工具与 Demo 代码生成',
-  hybrid: '知识库与图谱混合检索',
-  both: '知识库与图谱混合检索',
-  auto: '混合检索',
-}
-
-/** 将后端 SSE route 事件解析为友好中文摘要与明细（优先展示 targetLabel，兼容全量标准枚举） */
-function parseRouteStep(raw: string, id: string): ReasoningStepItem {
-  let tierLabel = ''
-  let targetLabel = ''
-  let durationMs: number | undefined
-  let isGrayZone = false
-  const detailLines: string[] = []
-
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (parsed && typeof parsed === 'object') {
-      const rec = parsed as Record<string, unknown>
-      const rawTier = String(rec.tier ?? rec.layer ?? rec.level ?? rec.stage ?? '')
-        .trim()
-        .toLowerCase()
-      const rawTarget = String(
-        rec.target ?? rec.route ?? rec.destination ?? rec.retrievalSource ?? rec.source ?? ''
-      )
-        .trim()
-        .toLowerCase()
-      const rawTargetLabel = typeof rec.targetLabel === 'string' ? rec.targetLabel.trim() : ''
-      const rawLatency = rec.latencyMs ?? rec.durationMs ?? rec.elapsedMs ?? rec.costMs
-      if (typeof rawLatency === 'number' && Number.isFinite(rawLatency) && rawLatency >= 0) {
-        durationMs = rawLatency
-      }
-
-      isGrayZone = Boolean(rec.grayZone)
-      if (rawTier) tierLabel = ROUTE_TIER_LABELS[rawTier] || '自动判断层'
-      // 优先使用后端下发的中文 targetLabel，其次按标准枚举映射
-      if (rawTargetLabel) {
-        targetLabel = rawTargetLabel
-      } else if (rawTarget) {
-        targetLabel = ROUTE_TARGET_LABELS[rawTarget] || '混合检索'
-      }
-
-      if (tierLabel) {
-        detailLines.push(`命中层级：${tierLabel}${isGrayZone ? '（灰区复核）' : ''}`)
-      }
-      if (targetLabel) detailLines.push(`分流目标：${targetLabel}`)
-      if (durationMs !== undefined) detailLines.push(`判断耗时：${Math.round(durationMs)} 毫秒`)
-      if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) {
-        const pct =
-          rec.confidence <= 1 ? Math.round(rec.confidence * 100) : Math.round(rec.confidence)
-        detailLines.push(`判断把握：${pct}%`)
-      }
-      if (typeof rec.rewrittenQuery === 'string' && rec.rewrittenQuery.trim()) {
-        detailLines.push(`改写查询：${rec.rewrittenQuery.trim()}`)
-      }
-      if (typeof rec.reason === 'string' && rec.reason.trim()) {
-        detailLines.push(`判断说明：${rec.reason.trim()}`)
-      }
-      if (Array.isArray(rec.clarifyOptions) && rec.clarifyOptions.length > 0) {
-        const optionsText = rec.clarifyOptions
-          .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
-          .join(' / ')
-        if (optionsText) detailLines.push(`建议澄清：${optionsText}`)
-      }
-    }
-  } catch {
-    const trimmed = raw.trim()
-    const lower = trimmed.toLowerCase()
-    for (const [k, label] of Object.entries(ROUTE_TARGET_LABELS)) {
-      if (lower.includes(k)) {
-        targetLabel = label
-        break
-      }
-    }
-    if (trimmed) detailLines.push(`分流说明：${trimmed}`)
-  }
-
-  const summaryParts = [
-    tierLabel ? `层级：${tierLabel}${isGrayZone ? '（灰区）' : ''}` : '',
-    targetLabel ? `目标：${targetLabel}` : '',
-    durationMs !== undefined ? `耗时 ${Math.round(durationMs)}ms` : '',
-  ].filter(Boolean)
-
-  return {
-    id,
-    type: 'info',
-    title: '智能分流路由',
-    summary: summaryParts.length > 0 ? summaryParts.join(' · ') : '已自动选择检索策略',
-    detail:
-      detailLines.length > 0
-        ? detailLines.join('\n')
-        : '系统已完成问题意图判断并分流检索策略。',
-    durationMs,
-  }
-}
 
 const LANGUAGE_OPTIONS = [
   { value: 'typescript', label: 'TypeScript' },
@@ -231,16 +161,46 @@ const QUICK_PROMPTS = [
   },
 ]
 
-function truncateText(text: string, maxLen = 84): string {
-  const singleLine = text.replace(/\s+/g, ' ').trim()
-  if (singleLine.length <= maxLen) return singleLine
-  return `${singleLine.slice(0, maxLen)}…`
+interface ScoreChip {
+  label: string
+  value: string
+  variant: 'accent' | 'sage' | 'slate' | 'neutral'
 }
 
-function formatScore(score?: number): string | null {
-  if (typeof score !== 'number' || Number.isNaN(score)) return null
-  if (score <= 1) return `${Math.round(score * 100)}%`
-  return score.toFixed(2)
+/** 拆解独立检索分值（Rerank / Vector / BM25 / RRF），不再混称相似度 */
+export function getSourceScoreChips(item: DemoSourceItem): ScoreChip[] {
+  const chips: ScoreChip[] = []
+  if (typeof item.rerankScore === 'number' && !Number.isNaN(item.rerankScore)) {
+    chips.push({ label: 'Rerank', value: item.rerankScore.toFixed(3), variant: 'accent' })
+  }
+  if (typeof item.vectorScore === 'number' && !Number.isNaN(item.vectorScore)) {
+    chips.push({ label: 'Vector', value: item.vectorScore.toFixed(3), variant: 'sage' })
+  }
+  if (typeof item.bm25Score === 'number' && !Number.isNaN(item.bm25Score)) {
+    chips.push({ label: 'BM25', value: item.bm25Score.toFixed(3), variant: 'slate' })
+  }
+  if (
+    chips.length === 0 &&
+    typeof item.rrfScore === 'number' &&
+    !Number.isNaN(item.rrfScore)
+  ) {
+    chips.push({ label: 'RRF', value: item.rrfScore.toFixed(3), variant: 'neutral' })
+  }
+  if (chips.length === 0 && typeof item.score === 'number' && !Number.isNaN(item.score)) {
+    const channel = (item.scoreChannel || '').toUpperCase()
+    if (channel === 'RERANK') {
+      chips.push({ label: 'Rerank', value: item.score.toFixed(3), variant: 'accent' })
+    } else if (channel === 'VECTOR') {
+      chips.push({ label: 'Vector', value: item.score.toFixed(3), variant: 'sage' })
+    } else if (channel === 'BM25') {
+      chips.push({ label: 'BM25', value: item.score.toFixed(3), variant: 'slate' })
+    } else if (channel === 'RRF') {
+      chips.push({ label: 'RRF', value: item.score.toFixed(3), variant: 'neutral' })
+    } else {
+      chips.push({ label: '综合分', value: item.score.toFixed(3), variant: 'neutral' })
+    }
+  }
+  return chips
 }
 
 function formatRelativeTime(iso?: string): string {
@@ -269,11 +229,16 @@ function buildHistoricalMarkdown(demo: Demo): string {
   return parts.join('\n\n---\n\n')
 }
 
-function SourceCard({ item, index }: { item: DemoSourceItem; index: number }) {
+export function SourceCard({ item, index }: { item: DemoSourceItem; index: number }) {
   const [expanded, setExpanded] = useState(false)
   const isWiki = item.sourceType === 'wiki' || item.type === 'wiki'
-  const scoreText = formatScore(item.score)
+  const isKnowledgeLink =
+    item.sourceType === 'knowledge_link' || item.type === 'knowledge_link'
+  const safeUrl = sanitizeHttpUrl(item.url)
+  const scoreChips = getSourceScoreChips(item)
   const hasLongSnippet = (item.snippet?.length ?? 0) > 220
+  const fallbackSubline = isWiki ? item.pagePath : item.filename || safeUrl
+  const breadcrumb = item.headingPath?.trim() || fallbackSubline
 
   return (
     <Card padding="sm" className="space-y-2.5">
@@ -282,10 +247,10 @@ function SourceCard({ item, index }: { item: DemoSourceItem; index: number }) {
           <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
             #{index + 1}
           </span>
-          <Badge variant={isWiki ? 'amber' : 'sage'}>
-            {isWiki ? 'Wiki 图谱' : '知识库 RAG'}
+          <Badge variant={isWiki ? 'amber' : isKnowledgeLink ? 'slate' : 'sage'}>
+            {isWiki ? 'Wiki 图谱' : isKnowledgeLink ? '知识链接' : '知识库 RAG'}
           </Badge>
-          {isWiki && item.category && (
+          {(isWiki || isKnowledgeLink) && item.category && (
             <Badge variant="neutral">{item.category}</Badge>
           )}
           <h4 className="text-sm font-medium text-[var(--text-primary)] truncate">
@@ -293,27 +258,40 @@ function SourceCard({ item, index }: { item: DemoSourceItem; index: number }) {
           </h4>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {scoreText && (
-            <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] px-1.5 py-0.5 rounded bg-[var(--surface-subtle)]">
-              相关度 {scoreText}
-            </span>
-          )}
-          {isWiki && item.pagePath && (
+        <div className="flex items-center gap-1.5 flex-wrap justify-end shrink-0">
+          {scoreChips.map((chip) => (
+            <Badge key={chip.label} variant={chip.variant} size="sm" className="font-mono">
+              {chip.label} {chip.value}
+            </Badge>
+          ))}
+          {isWiki && item.pagePath ? (
             <Link
               to={`/wiki?path=${encodeURIComponent(item.pagePath)}`}
-              className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:text-[var(--accent-primary-hover)] hover:underline"
+              className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:text-[var(--accent-primary-hover)] hover:underline ml-0.5"
             >
               <span>打开页面</span>
               <FiExternalLink className="w-3 h-3" />
             </Link>
-          )}
+          ) : safeUrl ? (
+            <a
+              href={safeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:text-[var(--accent-primary-hover)] hover:underline ml-0.5"
+            >
+              <span>打开链接</span>
+              <FiExternalLink className="w-3 h-3" />
+            </a>
+          ) : null}
         </div>
       </div>
 
-      {(item.filename || item.pagePath) && (
-        <div className="text-[11px] font-mono text-[var(--text-muted)] truncate">
-          {isWiki ? item.pagePath : item.filename}
+      {breadcrumb && (
+        <div
+          className="text-[11px] font-mono text-[var(--text-muted)] break-all"
+          title={breadcrumb}
+        >
+          {breadcrumb}
         </div>
       )}
 
@@ -358,13 +336,26 @@ export function DemoPage() {
   const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
 
-  // 表单状态
-  const [prompt, setPrompt] = useState('')
-  const [language, setLanguage] = useState('typescript')
+  // 表单状态（已登录用户默认启用 auto 智能分流，并在 localStorage 记忆检索源 / 语言 / 知识库）
+  const [prompt, setPrompt] = useState<string>(
+    () => safeGetStorage('session', DEMO_DRAFT_PROMPT_KEY) || ''
+  )
+  const [language, setLanguage] = useState<string>(() => {
+    const saved = safeGetStorage('local', DEMO_STORAGE_LANG_KEY)
+    return saved && LANGUAGE_OPTIONS.some((o) => o.value === saved) ? saved : 'typescript'
+  })
   const [frameworkId, setFrameworkId] = useState('')
-  const [retrievalSource, setRetrievalSource] = useState<RetrievalSource>('none')
-  const [selectedKbId, setSelectedKbId] = useState('')
+  const [retrievalSource, setRetrievalSource] = useState<RetrievalSource>(() => {
+    if (!isAuthenticated) return 'none'
+    const saved = safeGetStorage('local', DEMO_STORAGE_SOURCE_KEY)
+    return isValidRetrievalSource(saved) ? saved : 'auto'
+  })
+  const [selectedKbId, setSelectedKbId] = useState<string>(() => {
+    const saved = safeGetStorage('local', DEMO_STORAGE_KB_KEY)
+    return saved && saved !== DEMO_KB_EXPLICIT_NONE ? saved : ''
+  })
   const [topK, setTopK] = useState(4)
+  const [cagMode, setCagMode] = useState(false)
   const [selectedSkillId, setSelectedSkillId] = useState('')
   const [mountedSkillDetail, setMountedSkillDetail] = useState<Skill | null>(null)
   const [fallbackSkillName, setFallbackSkillName] = useState<string | null>(null)
@@ -390,8 +381,8 @@ export function DemoPage() {
   const [copiedOutput, setCopiedOutput] = useState(false)
   const [sourcesStripOpen, setSourcesStripOpen] = useState(false)
 
-  // 最近一次流式生成完成后关联的真实 demoId（供反馈条提交）
-  const [latestGeneratedDemoId, setLatestGeneratedDemoId] = useState<string | null>(null)
+  // 最近一次流式生成成功落库的真实 demoId 托管在全局 demoStore，切页不丢失反馈栏
+  const latestGeneratedDemoId = useDemoStore((s) => s.latestGeneratedDemoId)
   const [feedbackSubmitted, setFeedbackSubmitted] = useState<'up' | 'down' | null>(null)
   const [feedbackPopoverOpen, setFeedbackPopoverOpen] = useState(false)
   const [feedbackDrawerAnchor, setFeedbackDrawerAnchor] = useState<'header' | 'footer'>('header')
@@ -404,8 +395,138 @@ export function DemoPage() {
   const [deleteTarget, setDeleteTarget] = useState<Demo | null>(null)
   const [deleting, setDeleting] = useState(false)
 
+  // Sandpack 预览、静态编译校验与自动修复状态（硬限 2 轮）
+  const [repairRound, setRepairRound] = useState(0)
+  const [verifyResult, setVerifyResult] = useState<CodeVerifyResponse | null>(null)
+  const [verifyError, setVerifyError] = useState<string | null>(null)
+  const [verifying, setVerifying] = useState(false)
+  const lastUserPromptRef = useRef('')
+
   const consumedQueryRef = useRef<string>('')
-  const { isStreaming, output, events, sources, stream, cancel, reset } = useSSE()
+  const consumedDemoIdRef = useRef<string>('')
+  const { isStreaming, output, events, sources, lastEventIsText, stream, cancel, reset } =
+    useSSE()
+
+  const updateLanguage = useCallback((nextLang: string) => {
+    setLanguage(nextLang)
+    safeSetStorage('local', DEMO_STORAGE_LANG_KEY, nextLang)
+  }, [])
+
+  const updateRetrievalSource = useCallback(
+    (nextSource: RetrievalSource) => {
+      setRetrievalSource(nextSource)
+      safeSetStorage('local', DEMO_STORAGE_SOURCE_KEY, nextSource)
+      if (nextSource === 'auto') {
+        // 切回智能分流时自动解绑知识库与 CAG，回到纯智能分流（用户仍可在下拉框中显式指定）
+        setSelectedKbId('')
+        setCagMode(false)
+        safeSetStorage('local', DEMO_STORAGE_KB_KEY, DEMO_KB_EXPLICIT_NONE)
+        return
+      }
+      if (nextSource !== 'rag') {
+        setCagMode(false)
+        return
+      }
+      setSelectedKbId((prev) => {
+        if (prev && kbs.some((k) => k.id === prev)) return prev
+        const saved = safeGetStorage('local', DEMO_STORAGE_KB_KEY)
+        if (saved && saved !== DEMO_KB_EXPLICIT_NONE && kbs.some((k) => k.id === saved)) {
+          return saved
+        }
+        const firstId = kbs[0]?.id || ''
+        if (firstId) {
+          safeSetStorage('local', DEMO_STORAGE_KB_KEY, firstId)
+        }
+        return firstId
+      })
+    },
+    [kbs]
+  )
+
+  const updateSelectedKbId = useCallback(
+    (nextKbId: string) => {
+      setSelectedKbId(nextKbId)
+      safeSetStorage('local', DEMO_STORAGE_KB_KEY, nextKbId || DEMO_KB_EXPLICIT_NONE)
+      const nextKb = kbs.find((item) => item.id === nextKbId) || null
+      if (!getCagAvailability(nextKb).allowed) {
+        setCagMode(false)
+      }
+    },
+    [kbs]
+  )
+
+  const selectedKb = useMemo(
+    () => kbs.find((item) => item.id === selectedKbId) || null,
+    [kbs, selectedKbId]
+  )
+  const cagStatus = useMemo(() => getCagAvailability(selectedKb), [selectedKb])
+  const effectiveCagMode =
+    (retrievalSource === 'rag' || retrievalSource === 'auto') &&
+    Boolean(selectedKbId) &&
+    cagStatus.allowed &&
+    cagMode
+
+  const renderCagTogglePanel = () => (
+    <div className="space-y-2 pt-0.5">
+      <div
+        title={cagStatus.reason}
+        className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)]"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={effectiveCagMode}
+            aria-label="全库精读 CAG"
+            disabled={!cagStatus.allowed}
+            title={cagStatus.reason}
+            onClick={() => setCagMode((prev) => !prev)}
+            className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border transition-colors duration-150 ${
+              effectiveCagMode
+                ? 'bg-[var(--accent-amber)] border-[var(--accent-amber)]'
+                : 'bg-[var(--surface-subtle)] border-[var(--border-default)]'
+            } ${!cagStatus.allowed ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-sm transform transition-transform duration-150 mt-[1px] ${
+                effectiveCagMode ? 'translate-x-[17px]' : 'translate-x-[1px]'
+              }`}
+            />
+          </button>
+          <span
+            className={`text-xs font-medium ${
+              cagStatus.allowed ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
+            }`}
+          >
+            全库精读 CAG
+          </span>
+        </div>
+        <Badge
+          variant={
+            cagStatus.allowed ? 'sage' : cagStatus.totalTokens > CAG_MAX_TOKENS ? 'amber' : 'neutral'
+          }
+          size="sm"
+          className="font-mono shrink-0"
+        >
+          {formatTokenCount(selectedKb?.totalTokens)}
+        </Badge>
+      </div>
+
+      {!cagStatus.allowed && (
+        <p className="text-[11px] text-[var(--text-muted)] px-1">{cagStatus.reason}</p>
+      )}
+
+      {effectiveCagMode && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 px-3 py-2 rounded-lg bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-xs text-[var(--accent-amber)] leading-relaxed"
+        >
+          <FiAlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span>{CAG_COST_WARNING_TEXT}</span>
+        </div>
+      )}
+    </div>
+  )
 
   // 加载历史 Demo 列表
   const fetchDemos = useCallback(
@@ -446,8 +567,34 @@ export function DemoPage() {
       setDemoTotal(0)
       return
     }
+    if (!searchParams.get('retrievalSource')) {
+      const savedSource = safeGetStorage('local', DEMO_STORAGE_SOURCE_KEY)
+      setRetrievalSource(isValidRetrievalSource(savedSource) ? savedSource : 'auto')
+    }
     fetchDemos(1, '')
-    kbApi.getKbs().then((list) => setKbs(list || [])).catch(console.error)
+    kbApi
+      .getKbs()
+      .then((rawList) => {
+        const list = rawList || []
+        setKbs(list)
+        if (list.length === 0) {
+          setSelectedKbId('')
+          return
+        }
+        const savedKb = safeGetStorage('local', DEMO_STORAGE_KB_KEY)
+        if (savedKb === DEMO_KB_EXPLICIT_NONE) {
+          setSelectedKbId((prev) => (prev && list.some((k) => k.id === prev) ? prev : ''))
+          return
+        }
+        if (savedKb && list.some((k) => k.id === savedKb)) {
+          setSelectedKbId(savedKb)
+        } else {
+          setSelectedKbId((prev) =>
+            prev && list.some((k) => k.id === prev) ? prev : list[0].id
+          )
+        }
+      })
+      .catch(console.error)
     skillsApi
       .getSkills({ page: 1, size: 50 })
       .then((list) => setSkills(list || []))
@@ -473,16 +620,28 @@ export function DemoPage() {
       if (state.skillName) setFallbackSkillName(state.skillName)
       consumed = true
     }
+    if (state.demoId && isAuthenticated) {
+      demosApi
+        .getDemo(state.demoId)
+        .then((detail) => {
+          setSelectedDemo(detail)
+          setRightTab('result')
+          setMobilePane('reader')
+        })
+        .catch(() => {})
+      consumed = true
+    }
     if (consumed) {
       navigate(location.pathname + location.search, { replace: true, state: null })
     }
-  }, [location.pathname, location.search, location.state, navigate])
+  }, [isAuthenticated, location.pathname, location.search, location.state, navigate])
 
-  // 处理 URL 查询参数预填（?prompt=...&skillId=...&retrievalSource=...）
+  // 处理 URL 查询参数预填（?prompt=...&skillId=...&retrievalSource=...&demoId=...）
   useEffect(() => {
     const qs = searchParams.toString()
     if (!qs) {
       consumedQueryRef.current = ''
+      consumedDemoIdRef.current = ''
       return
     }
     if (consumedQueryRef.current === qs) return
@@ -495,18 +654,46 @@ export function DemoPage() {
 
     if (qpPrompt) setPrompt(qpPrompt)
     if (qpSkillId) setSelectedSkillId(qpSkillId)
-    if (
-      qpSource === 'none' ||
-      qpSource === 'rag' ||
-      qpSource === 'wiki' ||
-      qpSource === 'auto'
-    ) {
+    if (isValidRetrievalSource(qpSource)) {
       setRetrievalSource(qpSource)
     }
     if (qpLang && LANGUAGE_OPTIONS.some((o) => o.value === qpLang)) {
-      setLanguage(qpLang)
+      updateLanguage(qpLang)
     }
-  }, [searchParams])
+  }, [searchParams, updateLanguage])
+
+  // 支持从 HomePage「最近 Demo」通过 /demos?demoId=... 直达打开指定历史记录
+  useEffect(() => {
+    const targetDemoId = searchParams.get('demoId')?.trim() || ''
+    if (!targetDemoId) {
+      consumedDemoIdRef.current = ''
+      return
+    }
+    if (!isAuthenticated || consumedDemoIdRef.current === targetDemoId) return
+    consumedDemoIdRef.current = targetDemoId
+
+    const inList = demos.find((d) => d.id === targetDemoId)
+    if (inList) {
+      setSelectedDemo(inList)
+      setRightTab('result')
+      setMobilePane('reader')
+      return
+    }
+
+    let cancelled = false
+    demosApi
+      .getDemo(targetDemoId)
+      .then((detail) => {
+        if (cancelled) return
+        setSelectedDemo(detail)
+        setRightTab('result')
+        setMobilePane('reader')
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [demos, isAuthenticated, searchParams])
 
   // 若通过 ?skillId=... 挂载的 Skill 不在前 50 条列表中，补充拉取详情
   const mountedSkill = useMemo(() => {
@@ -537,52 +724,15 @@ export function DemoPage() {
     }
   }, [isAuthenticated, selectedSkillId, skills])
 
-  // 将 SSE 路由与推理事件整理为 CollapsibleStep 胶囊列表（自动配对 tool_call 与 tool_result）
-  const reasoningSteps = useMemo<ReasoningStepItem[]>(() => {
-    const steps: ReasoningStepItem[] = []
-    events.forEach((evt, idx) => {
-      if (evt.event === 'route' && evt.data.trim()) {
-        steps.push(parseRouteStep(evt.data, `route-${idx}`))
-      } else if (evt.event === 'thought' && evt.data.trim()) {
-        steps.push({
-          id: `thought-${idx}`,
-          type: 'thought',
-          title: '推理思考',
-          summary: truncateText(evt.data, 76),
-          detail: evt.data,
-        })
-      } else if (evt.event === 'tool_call') {
-        const colonIdx = evt.data.indexOf(':')
-        const fnName = colonIdx === -1 ? evt.data.trim() : evt.data.slice(0, colonIdx).trim()
-        const rawArgs = colonIdx === -1 ? '' : evt.data.slice(colonIdx + 1).trim()
-        steps.push({
-          id: `tool-${idx}`,
-          type: 'tool_call',
-          title: fnName ? `调用工具 · ${fnName}` : '调用工具',
-          summary: rawArgs ? truncateText(rawArgs, 72) : '执行检索查询',
-          detail: rawArgs || '（无附加参数）',
-        })
-      } else if (evt.event === 'tool_result' && evt.data.trim()) {
-        const prev = steps[steps.length - 1]
-        if (prev && prev.type === 'tool_call' && !prev.toolResult) {
-          prev.toolResult = evt.data
-        } else {
-          steps.push({
-            id: `result-${idx}`,
-            type: 'tool_result',
-            title: '工具返回',
-            summary: truncateText(evt.data, 76),
-            detail: evt.data,
-          })
-        }
-      }
-    })
-    return steps
-  }, [events])
-
-  const lastEventIsText =
-    events.length > 0 &&
-    (events[events.length - 1].event === 'text' || events[events.length - 1].event === 'message')
+  // 将 SSE 路由与推理事件整理为 CollapsibleStep 胶囊列表（合并连续 thought，按序配对 tool_result）
+  const reasoningSteps = useMemo<ReasoningStepItem[]>(
+    () => buildReasoningSteps(events),
+    [events]
+  )
+  const routeClarifyOptions = useMemo<string[]>(
+    () => (selectedDemo ? [] : extractRouteClarifyOptions(events)),
+    [events, selectedDemo]
+  )
 
   const allStepsExpanded =
     reasoningSteps.length > 0 && reasoningSteps.every((s) => Boolean(openSteps[s.id]))
@@ -610,17 +760,38 @@ export function DemoPage() {
     }
   }
 
-  // 发起流式生成
-  const handleGenerate = async () => {
-    if (!prompt.trim() || isStreaming) return
+  const clearDemoIdParam = useCallback(() => {
+    if (searchParams.has('demoId')) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('demoId')
+      setSearchParams(next, { replace: true })
+    }
+  }, [searchParams, setSearchParams])
+
+  // 发起流式生成（支持正常生成 repairRound=0 与自动修复 repairRound=1..2）
+  const runGenerateStream = async (submittedPrompt: string, nextRepairRound: number) => {
+    if (!submittedPrompt.trim() || isStreaming) return
+    if (nextRepairRound > MAX_AUTO_REPAIR_ROUNDS) {
+      notify(`已达自动修复 ${MAX_AUTO_REPAIR_ROUNDS} 轮上限，请手动微调代码`, 'warning')
+      return
+    }
+    if (!isAuthenticated) {
+      safeSetStorage('session', DEMO_DRAFT_PROMPT_KEY, submittedPrompt)
+      notify('请先登录后再生成 Demo，已为你保留当前输入需求', 'info')
+      return
+    }
     if (retrievalSource === 'rag' && !selectedKbId) {
       notify('请先选择一个知识库，或切换其他检索方式', 'warning')
       return
     }
 
+    safeSetStorage('session', DEMO_DRAFT_PROMPT_KEY, null)
+    clearDemoIdParam()
     reset()
     setSelectedDemo(null)
-    setLatestGeneratedDemoId(null)
+    setVerifyResult(null)
+    setVerifyError(null)
+    setRepairRound(nextRepairRound)
     setFeedbackSubmitted(null)
     setFeedbackPopoverOpen(false)
     setFeedbackReason('')
@@ -631,7 +802,6 @@ export function DemoPage() {
     setRightTab('result')
     setMobilePane('reader')
 
-    const submittedPrompt = prompt.trim()
     const requestKbId =
       retrievalSource === 'rag' || retrievalSource === 'auto'
         ? selectedKbId || undefined
@@ -641,13 +811,15 @@ export function DemoPage() {
       await stream(
         (signal) =>
           demosApi.generate({
-            prompt: submittedPrompt,
+            prompt: submittedPrompt.trim(),
             language: language || 'typescript',
             frameworkId: frameworkId || undefined,
             kbId: requestKbId,
             topK: requestKbId ? topK : undefined,
             retrievalSource,
             skillId: selectedSkillId || undefined,
+            ...(effectiveCagMode ? { cagMode: true } : {}),
+            ...(nextRepairRound > 0 ? { repairRound: nextRepairRound } : {}),
           })(signal),
         {
           onChunk: (chunk) => {
@@ -655,31 +827,12 @@ export function DemoPage() {
               notify(chunk.data.replace(/^\[ERROR\]/, '').trim() || '生成出错', 'error')
             } else if (chunk.event === 'warning') {
               notify(chunk.data, 'warning')
-            } else if (chunk.event === 'metadata' || chunk.event === 'done') {
-              try {
-                const parsed = JSON.parse(chunk.data) as { demoId?: string }
-                if (typeof parsed?.demoId === 'string' && parsed.demoId.trim()) {
-                  setLatestGeneratedDemoId(parsed.demoId.trim())
-                }
-              } catch {
-                // 非 JSON 控制帧（如 [DONE]），忽略即可
-              }
             }
           },
           onDone: () => {
+            // 仅刷新历史列表；真实落库 demoId 仅信赖后端下发的 metadata 事件（已在 useDemoScopedSSE 写入 demoStore）
             if (isAuthenticated) {
               fetchDemos(1, demoKeyword)
-              demosApi
-                .getDemos({ page: 1, size: 3 })
-                .then((res) => {
-                  const matched =
-                    (res.records || []).find((d) => (d.prompt || '').trim() === submittedPrompt) ||
-                    res.records?.[0]
-                  if (matched?.id) {
-                    setLatestGeneratedDemoId((prev) => prev || matched.id)
-                  }
-                })
-                .catch(() => {})
             }
           },
         }
@@ -689,13 +842,73 @@ export function DemoPage() {
     }
   }
 
+  const handleGenerate = async () => {
+    const trimmed = prompt.trim()
+    if (!trimmed) return
+    lastUserPromptRef.current = trimmed
+    await runGenerateStream(trimmed, 0)
+  }
+
   // 真正中止 SSE 流并恢复可操作态（后端取消不保存半成品，无需额外拉取历史）
   const handleStopGeneration = () => {
     cancel()
     notify('已停止生成', 'info')
   }
 
+  const promptTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const pendingAppliedSlashRef = useRef<string | null>(null)
+  const [slashDismissedForValue, setSlashDismissedForValue] = useState<string | null>(null)
+  const [activeSlashIndex, setActiveSlashIndex] = useState(0)
+
+  const slashItems = useMemo(() => {
+    if (isStreaming) return null
+    if (slashDismissedForValue === prompt) return null
+    return matchSlashCommands(prompt)
+  }, [isStreaming, prompt, slashDismissedForValue])
+
+  const slashMenuOpen = Boolean(slashItems && slashItems.length > 0)
+  const safeSlashIndex = slashMenuOpen && slashItems ? activeSlashIndex % slashItems.length : 0
+
+  const applySlashCommand = (option: SlashCommandOption) => {
+    const nextValue = `${option.command} `
+    pendingAppliedSlashRef.current = nextValue
+    setSlashDismissedForValue(null)
+    setActiveSlashIndex(0)
+    setPrompt(nextValue)
+    window.requestAnimationFrame(() => {
+      pendingAppliedSlashRef.current = null
+      const el = promptTextareaRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(nextValue.length, nextValue.length)
+      }
+    })
+  }
+
   const handlePromptKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMenuOpen && slashItems && !e.nativeEvent.isComposing) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        setActiveSlashIndex((prev) => (prev + 1) % slashItems.length)
+        return
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        setActiveSlashIndex((prev) => (prev - 1 + slashItems.length) % slashItems.length)
+        return
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
+        e.preventDefault()
+        applySlashCommand(slashItems[safeSlashIndex])
+        return
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setSlashDismissedForValue(prompt)
+        return
+      }
+    }
+
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault()
       handleGenerate()
@@ -726,6 +939,87 @@ export function DemoPage() {
     if (selectedDemo) return buildHistoricalMarkdown(selectedDemo)
     return output
   }, [output, selectedDemo])
+
+  const extractedBlocks = useMemo(
+    () => extractCodeBlocks(displayedMarkdown),
+    [displayedMarkdown]
+  )
+  const sandpackConfig = useMemo(
+    () => buildSandpackConfig(extractedBlocks),
+    [extractedBlocks]
+  )
+  const verifiableBlock = useMemo(
+    () => pickPrimaryVerifiableBlock(extractedBlocks),
+    [extractedBlocks]
+  )
+
+  // 当代码不再包含可预览前端块时，自动回落至文档视图
+  useEffect(() => {
+    if (rightTab === 'preview' && !sandpackConfig) {
+      setRightTab('result')
+    }
+  }, [rightTab, sandpackConfig])
+
+  // 切换历史快照或清空输出时重置校验诊断
+  useEffect(() => {
+    setVerifyResult(null)
+    setVerifyError(null)
+  }, [selectedDemo?.id])
+
+  const handleVerifyCode = async () => {
+    if (!verifiableBlock || verifying || isStreaming) return
+    if (!isAuthenticated) {
+      notify('请先登录后再使用后端编译校验', 'info')
+      return
+    }
+    setVerifying(true)
+    setVerifyError(null)
+    try {
+      const res = await demosApi.verifyCode({
+        code: verifiableBlock.code,
+        language: verifiableBlock.verifyLanguage || verifiableBlock.language || language,
+        ...(verifiableBlock.filename ? { filename: verifiableBlock.filename } : {}),
+      })
+      setVerifyResult(res)
+      if (res.skipped) {
+        notify(`已跳过静态校验：${res.skipReason || '编译器暂不可用'}`, 'info')
+      } else if (res.verified) {
+        notify('编译校验通过', 'success')
+      } else {
+        notify(`编译校验发现 ${res.diagnostics?.length || 0} 条诊断错误`, 'warning')
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '编译校验请求失败'
+      setVerifyError(msg)
+      notify(msg, 'error')
+    } finally {
+      setVerifying(false)
+    }
+  }
+
+  const handleAutoRepair = async (payload: {
+    diagnostics: RepairDiagnosticItem[]
+    code: string
+    language: string
+    nextRound: number
+  }) => {
+    if (repairRound >= MAX_AUTO_REPAIR_ROUNDS || payload.nextRound > MAX_AUTO_REPAIR_ROUNDS) {
+      notify(`已达自动修复 ${MAX_AUTO_REPAIR_ROUNDS} 轮上限，请手动微调代码`, 'warning')
+      return
+    }
+    if (!isAuthenticated) {
+      notify('请先登录后再发起自动修复', 'info')
+      return
+    }
+    const repairPrompt = buildAutoRepairPrompt({
+      language: payload.language || language,
+      diagnostics: payload.diagnostics,
+      code: payload.code,
+      nextRound: payload.nextRound,
+      originalPrompt: lastUserPromptRef.current || selectedDemo?.prompt || prompt,
+    })
+    await runGenerateStream(repairPrompt, payload.nextRound)
+  }
 
   const handleCopyMarkdown = async () => {
     if (!displayedMarkdown) return
@@ -823,7 +1117,10 @@ export function DemoPage() {
     }
   }
 
-  const activeSources = selectedDemo ? [] : sources
+  const activeSources = useMemo(
+    () => (selectedDemo ? [] : sources),
+    [selectedDemo, sources]
+  )
   const streamWarnings = useMemo(() => {
     if (selectedDemo) return []
     const seen = new Set<string>()
@@ -942,7 +1239,16 @@ export function DemoPage() {
           </p>
         </div>
 
-        {/* 移动端双栏切换 Tab */}
+        <div className="flex items-center gap-2">
+          <Link
+            to="/conversations"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-primary-border)] transition-colors shadow-[var(--shadow-card)]"
+          >
+            <FiMessageSquare className="w-3.5 h-3.5" />
+            <span>多轮对话</span>
+          </Link>
+
+          {/* 移动端双栏切换 Tab */}
         <div className="inline-flex lg:hidden items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
           <button
             type="button"
@@ -969,6 +1275,7 @@ export function DemoPage() {
               <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)] animate-pulse" />
             )}
           </button>
+        </div>
         </div>
       </div>
 
@@ -1008,24 +1315,77 @@ export function DemoPage() {
               </div>
             )}
 
+            {/* 未登录温和引导条（不打断构思，跳转登录并回跳后保留当前输入草稿） */}
+            {!isAuthenticated && (
+              <div className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-xs text-[var(--accent-amber)]">
+                <span>
+                  生成代码需登录个人账号；你在此编写的需求会自动暂存，登录后返回即可继续。
+                </span>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    if (prompt.trim()) {
+                      safeSetStorage('session', DEMO_DRAFT_PROMPT_KEY, prompt)
+                    }
+                    navigate('/login', {
+                      state: { from: location.pathname + location.search },
+                    })
+                  }}
+                >
+                  前往登录
+                </Button>
+              </div>
+            )}
+
             {/* 需求输入区 */}
             <div className="p-4 pb-3">
-              <label
-                htmlFor="demo-prompt-input"
-                className="block text-xs font-medium text-[var(--text-secondary)] mb-2"
-              >
-                描述你的编码需求
-              </label>
-              <textarea
-                id="demo-prompt-input"
-                data-tour="demo-prompt"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={handlePromptKeyDown}
-                placeholder="例如：用 React 19 + TypeScript 写一个带取消功能的搜索 Hook，包含错误处理与单元测试…"
-                rows={4}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-elevated)] text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/15 resize-y min-h-[104px] leading-relaxed transition-all duration-150"
-              />
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <label
+                  htmlFor="demo-prompt-input"
+                  className="block text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  描述你的编码需求
+                </label>
+                <span className="text-[11px] text-[var(--text-muted)] font-mono">
+                  输入 / 快捷路由
+                </span>
+              </div>
+              <div className="relative">
+                {slashMenuOpen && slashItems && (
+                  <SlashCommandMenu
+                    items={slashItems}
+                    activeIndex={safeSlashIndex}
+                    onSelect={applySlashCommand}
+                    onHoverIndex={setActiveSlashIndex}
+                    placement="bottom"
+                  />
+                )}
+                <textarea
+                  ref={promptTextareaRef}
+                  id="demo-prompt-input"
+                  data-tour="demo-prompt"
+                  value={prompt}
+                  onChange={(e) => {
+                    const rawNext = e.target.value
+                    if (
+                      pendingAppliedSlashRef.current &&
+                      rawNext === `${pendingAppliedSlashRef.current}\n`
+                    ) {
+                      return
+                    }
+                    pendingAppliedSlashRef.current = null
+                    setSlashDismissedForValue(null)
+                    setActiveSlashIndex(0)
+                    setPrompt(rawNext)
+                  }}
+                  onKeyDown={handlePromptKeyDown}
+                  placeholder="例如：用 React 19 + TypeScript 写一个带取消功能的搜索 Hook，或键入 /kb /wiki /direct 切换路由…"
+                  rows={4}
+                  aria-expanded={slashMenuOpen}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--surface-elevated)] text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/15 resize-y min-h-[104px] leading-relaxed transition-all duration-150"
+                />
+              </div>
             </div>
 
             {/* 语言、框架与 Skill 选择行 */}
@@ -1037,7 +1397,7 @@ export function DemoPage() {
                   </label>
                   <CustomSelect
                     value={language}
-                    onChange={setLanguage}
+                    onChange={updateLanguage}
                     placeholder="选择语言"
                     options={LANGUAGE_OPTIONS}
                   />
@@ -1109,12 +1469,7 @@ export function DemoPage() {
                       <button
                         key={source.value}
                         type="button"
-                        onClick={() => {
-                          setRetrievalSource(source.value)
-                          if (source.value !== 'rag' && source.value !== 'auto') {
-                            setSelectedKbId('')
-                          }
-                        }}
+                        onClick={() => updateRetrievalSource(source.value)}
                         className={`px-2.5 py-1 rounded-[6px] text-xs font-medium transition-colors duration-150 cursor-pointer ${
                           retrievalSource === source.value
                             ? 'bg-[var(--surface-card)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
@@ -1137,25 +1492,28 @@ export function DemoPage() {
                       </span>
                     </div>
                     {kbs.length > 0 && (
-                      <div>
-                        <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                          默认关联知识库（可选）
-                        </label>
-                        <CustomSelect
-                          value={selectedKbId}
-                          onChange={setSelectedKbId}
-                          placeholder="不指定默认知识库"
-                          options={[
-                            { value: '', label: '不指定默认知识库' },
-                            ...kbs.map((kb) => ({
-                              value: kb.id,
-                              label:
-                                kb.documentCount !== undefined
-                                  ? `${kb.name} (${kb.documentCount} 篇)`
-                                  : kb.name,
-                            })),
-                          ]}
-                        />
+                      <div className="space-y-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                            默认关联知识库（可选）
+                          </label>
+                          <CustomSelect
+                            value={selectedKbId}
+                            onChange={updateSelectedKbId}
+                            placeholder="不指定默认知识库"
+                            options={[
+                              { value: '', label: '不指定默认知识库' },
+                              ...kbs.map((kb) => ({
+                                value: kb.id,
+                                label:
+                                  kb.documentCount !== undefined
+                                    ? `${kb.name} (${kb.documentCount} 篇)`
+                                    : kb.name,
+                              })),
+                            ]}
+                          />
+                        </div>
+                        {selectedKbId && renderCagTogglePanel()}
                       </div>
                     )}
                   </div>
@@ -1195,7 +1553,7 @@ export function DemoPage() {
                       </div>
                       <CustomSelect
                         value={selectedKbId}
-                        onChange={setSelectedKbId}
+                        onChange={updateSelectedKbId}
                         placeholder={kbs.length > 0 ? '请选择知识库…' : '暂无可用知识库'}
                         disabled={kbs.length === 0}
                         options={kbs.map((kb) => ({
@@ -1209,21 +1567,25 @@ export function DemoPage() {
                     </div>
 
                     {selectedKbId && (
-                      <div className="flex items-center gap-3 pt-0.5">
-                        <span className="text-xs text-[var(--text-secondary)] shrink-0">
-                          Top-K 召回
-                        </span>
-                        <input
-                          type="range"
-                          min={1}
-                          max={10}
-                          value={topK}
-                          onChange={(e) => setTopK(Number(e.target.value))}
-                          className="flex-1 h-1.5 rounded-lg cursor-pointer accent-[var(--accent-primary)]"
-                        />
-                        <Badge variant="neutral" className="min-w-[40px] justify-center">
-                          {topK}
-                        </Badge>
+                      <div className="space-y-2.5">
+                        <div className="flex items-center gap-3 pt-0.5">
+                          <span className="text-xs text-[var(--text-secondary)] shrink-0">
+                            Top-K 召回
+                          </span>
+                          <input
+                            type="range"
+                            min={1}
+                            max={10}
+                            value={topK}
+                            disabled={effectiveCagMode}
+                            onChange={(e) => setTopK(Number(e.target.value))}
+                            className="flex-1 h-1.5 rounded-lg cursor-pointer accent-[var(--accent-primary)] disabled:opacity-45"
+                          />
+                          <Badge variant="neutral" className="min-w-[40px] justify-center">
+                            {topK}
+                          </Badge>
+                        </div>
+                        {renderCagTogglePanel()}
                       </div>
                     )}
 
@@ -1317,7 +1679,7 @@ export function DemoPage() {
                       title={step.title}
                       summary={step.summary}
                       durationMs={step.durationMs}
-                      status={isRunning ? 'running' : 'done'}
+                      status={step.isError ? 'error' : isRunning ? 'running' : 'done'}
                       open={Boolean(openSteps[step.id])}
                       onOpenChange={(nextOpen) =>
                         setOpenSteps((prev) => ({ ...prev, [step.id]: nextOpen }))
@@ -1329,10 +1691,22 @@ export function DemoPage() {
                         </div>
                         {step.toolResult && (
                           <div className="space-y-1">
-                            <span className="text-[11px] font-medium text-[var(--text-muted)]">
-                              工具返回结果
+                            <span
+                              className={`text-[11px] font-medium ${
+                                step.isError
+                                  ? 'text-[var(--accent-danger)]'
+                                  : 'text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {step.isError ? '工具执行异常' : '工具返回结果'}
                             </span>
-                            <div className="whitespace-pre-wrap break-words text-xs text-[var(--text-secondary)] bg-[var(--surface-elevated)] rounded-lg p-2.5 border border-[var(--border-subtle)] max-h-48 overflow-y-auto">
+                            <div
+                              className={`whitespace-pre-wrap break-words text-xs rounded-lg p-2.5 border max-h-48 overflow-y-auto ${
+                                step.isError
+                                  ? 'text-[var(--accent-danger)] bg-[var(--accent-danger-soft)] border-[var(--accent-danger-border)]'
+                                  : 'text-[var(--text-secondary)] bg-[var(--surface-elevated)] border-[var(--border-subtle)]'
+                              }`}
+                            >
                               {step.toolResult}
                             </div>
                           </div>
@@ -1404,6 +1778,10 @@ export function DemoPage() {
                             type="button"
                             onClick={() => {
                               setSelectedDemo(demo)
+                              setRepairRound(0)
+                              setVerifyResult(null)
+                              setVerifyError(null)
+                              clearDemoIdParam()
                               setRightTab('result')
                               setMobilePane('reader')
                             }}
@@ -1502,12 +1880,32 @@ export function DemoPage() {
               >
                 <span className="inline-flex items-center gap-1.5">
                   <FiCode className="w-3.5 h-3.5" />
-                  <span>生成结果</span>
+                  <span>{sandpackConfig ? '文档视图' : '生成结果'}</span>
                 </span>
                 {rightTab === 'result' && (
                   <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-[var(--accent-primary)]" />
                 )}
               </button>
+
+              {sandpackConfig && (
+                <button
+                  type="button"
+                  onClick={() => setRightTab('preview')}
+                  className={`relative px-3 py-3 text-sm font-medium transition-colors cursor-pointer ${
+                    rightTab === 'preview'
+                      ? 'text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <FiPlay className="w-3.5 h-3.5" />
+                    <span>实时预览</span>
+                  </span>
+                  {rightTab === 'preview' && (
+                    <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-[var(--accent-primary)]" />
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1571,7 +1969,7 @@ export function DemoPage() {
                         selectedDemo.language &&
                         LANGUAGE_OPTIONS.some((o) => o.value === selectedDemo.language)
                       ) {
-                        setLanguage(selectedDemo.language)
+                        updateLanguage(selectedDemo.language)
                       }
                       setMobilePane('composer')
                       notify('已将历史需求填入输入框', 'info')
@@ -1581,6 +1979,18 @@ export function DemoPage() {
                     复用需求
                   </Button>
                 </>
+              )}
+
+              {!isStreaming && verifiableBlock && isAuthenticated && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={verifying}
+                  onClick={() => void handleVerifyCode()}
+                  icon={<FiShield className="w-3.5 h-3.5" />}
+                >
+                  编译校验
+                </Button>
               )}
 
               {displayedMarkdown && (
@@ -1647,10 +2057,15 @@ export function DemoPage() {
                   onClick={() => {
                     if (selectedDemo) {
                       setSelectedDemo(null)
+                      clearDemoIdParam()
                     } else {
                       reset()
                       setOpenSteps({})
                     }
+                    setRepairRound(0)
+                    setVerifyResult(null)
+                    setVerifyError(null)
+                    setRightTab('result')
                   }}
                   icon={<FiX className="w-3.5 h-3.5" />}
                 >
@@ -1670,9 +2085,200 @@ export function DemoPage() {
               </div>
             )}
 
+          {/* 编译校验结果诊断条（文档视图与实时预览均可见） */}
+          {(verifyError || verifyResult) && (
+            <div className="shrink-0 px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--surface-card)]">
+              {verifyError ? (
+                <div
+                  role="alert"
+                  className="flex items-start justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-[var(--accent-danger-border)] bg-[var(--accent-danger-soft)] text-xs text-[var(--accent-danger)]"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <FiAlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="break-words">编译校验失败：{verifyError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="关闭校验提示"
+                    onClick={() => setVerifyError(null)}
+                    className="p-0.5 hover:opacity-75 cursor-pointer shrink-0"
+                  >
+                    <FiX className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : verifyResult?.skipped ? (
+                <div className="flex items-start justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-xs text-[var(--accent-amber)]">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <FiAlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      已跳过静态校验（{verifyResult.skipReason || '当前环境缺少可用编译器'}）
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="关闭校验提示"
+                    onClick={() => setVerifyResult(null)}
+                    className="p-0.5 hover:opacity-75 cursor-pointer shrink-0"
+                  >
+                    <FiX className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : verifyResult?.verified ? (
+                <div className="space-y-2 px-3.5 py-2.5 rounded-xl border border-[var(--accent-sage-border)] bg-[var(--accent-sage-soft)] text-xs text-[var(--accent-sage)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-medium">
+                      <FiCheckCircle className="w-4 h-4 shrink-0" />
+                      <span>
+                        编译校验通过
+                        {verifyResult.checker ? ` · ${verifyResult.checker}` : ''}
+                        {verifyResult.durationMs !== undefined ? ` · ${verifyResult.durationMs}ms` : ''}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="关闭校验提示"
+                      onClick={() => setVerifyResult(null)}
+                      className="p-0.5 hover:opacity-75 cursor-pointer shrink-0"
+                    >
+                      <FiX className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  {((verifyResult.warnings?.length || 0) > 0 ||
+                    (verifyResult.externalDependencyNotes?.length || 0) > 0) && (
+                    <div className="text-[11px] text-[var(--text-secondary)] space-y-0.5">
+                      {(verifyResult.externalDependencyNotes || verifyResult.warnings || [])
+                        .slice(0, 3)
+                        .map((note, idx) => (
+                          <div key={idx}>• {note}</div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              ) : verifyResult ? (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[var(--accent-danger-border)] bg-[var(--accent-danger-soft)] p-3.5 space-y-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-[var(--accent-danger)]">
+                      <FiAlertCircle className="w-4 h-4 shrink-0" />
+                      <span>
+                        编译校验未通过（{verifyResult.diagnostics?.length || 0} 条错误）
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {repairRound >= MAX_AUTO_REPAIR_ROUNDS ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-muted)] text-xs font-medium opacity-75 cursor-not-allowed"
+                        >
+                          <FiTool className="w-3.5 h-3.5" />
+                          <span>已达自动修复 2 轮上限，请手动微调代码</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isStreaming || !verifiableBlock}
+                          onClick={() =>
+                            void handleAutoRepair({
+                              diagnostics: (verifyResult.diagnostics || []).map((d) => ({
+                                source: 'verify' as const,
+                                message: d.message,
+                                file: d.file,
+                                line: d.line,
+                                column: d.column,
+                                code: d.code,
+                                severity: d.severity,
+                              })),
+                              code: verifiableBlock?.code || displayedMarkdown,
+                              language:
+                                verifiableBlock?.verifyLanguage ||
+                                verifyResult.language ||
+                                language,
+                              nextRound: repairRound + 1,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--accent-danger)] text-white text-xs font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                        >
+                          <FiTool className="w-3.5 h-3.5" />
+                          <span>
+                            回传 Agent 自动修复（第 {repairRound + 1}/{MAX_AUTO_REPAIR_ROUNDS} 轮）
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        aria-label="关闭校验提示"
+                        onClick={() => setVerifyResult(null)}
+                        className="p-0.5 text-[var(--accent-danger)] hover:opacity-75 cursor-pointer shrink-0"
+                      >
+                        <FiX className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  {(verifyResult.diagnostics || []).length > 0 && (
+                    <ul className="space-y-1 max-h-32 overflow-y-auto">
+                      {verifyResult.diagnostics.slice(0, 6).map((d, idx) => (
+                        <li
+                          key={`${d.file || ''}-${d.line ?? 0}-${idx}`}
+                          className="font-mono text-[11.5px] bg-[var(--surface-card)]/85 border border-[var(--accent-danger-border)]/60 rounded-lg px-2.5 py-1.5 text-[var(--text-primary)] break-words"
+                        >
+                          {(d.file || d.line !== undefined || d.code) && (
+                            <span className="text-[var(--accent-danger)] font-semibold mr-1.5">
+                              {[
+                                d.file,
+                                d.line !== undefined ? `L${d.line}` : '',
+                                d.column !== undefined ? `:${d.column}` : '',
+                                d.code ? `[${d.code}]` : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' ')}
+                            </span>
+                          )}
+                          <span>{d.message}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          )}
+
           {/* 阅读区正文（min-h-0 保证独立滚动区完整滚到底，底部保留充足留白） */}
           <div className="flex-1 min-h-0 px-6 sm:px-9 pt-6 pb-12 overflow-y-auto">
-            {rightTab === 'result' ? (
+            {rightTab === 'preview' && sandpackConfig ? (
+              <div className="space-y-4">
+                {isStreaming ? (
+                  <div className="py-16 text-center space-y-2.5">
+                    <p className="text-sm font-medium text-[var(--text-primary)]">
+                      正在流式生成代码中，完成后即可启动实时预览
+                    </p>
+                    <p className="text-xs text-[var(--text-muted)]">
+                      可先切回「文档视图」查看实时输出进度。
+                    </p>
+                  </div>
+                ) : (
+                  <Suspense
+                    fallback={
+                      <div className="py-16 text-center text-xs text-[var(--text-muted)]">
+                        正在按需加载 Sandpack 沙箱预览器…
+                      </div>
+                    }
+                  >
+                    <SandpackPreview
+                      config={sandpackConfig}
+                      repairRound={repairRound}
+                      isRepairing={isStreaming}
+                      height={480}
+                      showEditor
+                      onRequestRepair={(payload) => void handleAutoRepair(payload)}
+                    />
+                  </Suspense>
+                )}
+              </div>
+            ) : rightTab === 'result' ? (
               <div className="max-w-[760px] mx-auto space-y-5">
                 {/* 历史记录元信息条 */}
                 {selectedDemo && (
@@ -1738,14 +2344,19 @@ export function DemoPage() {
                       <div className="px-3.5 py-3 border-t border-[var(--border-subtle)] bg-[var(--surface-card)]/70 space-y-2">
                         {activeSources.map((src, idx) => {
                           const isWiki = src.sourceType === 'wiki' || src.type === 'wiki'
+                          const isKnowledgeLink =
+                            src.sourceType === 'knowledge_link' || src.type === 'knowledge_link'
+                          const safeUrl = sanitizeHttpUrl(src.url)
                           return (
                             <div
                               key={`${src.title}-${idx}`}
                               className="flex items-center justify-between gap-2 text-xs"
                             >
                               <div className="flex items-center gap-2 min-w-0">
-                                <Badge variant={isWiki ? 'amber' : 'sage'}>
-                                  {isWiki ? 'Wiki' : 'RAG'}
+                                <Badge
+                                  variant={isWiki ? 'amber' : isKnowledgeLink ? 'slate' : 'sage'}
+                                >
+                                  {isWiki ? 'Wiki' : isKnowledgeLink ? '链接' : 'RAG'}
                                 </Badge>
                                 <span className="text-[var(--text-primary)] truncate">
                                   {src.title}
@@ -1758,6 +2369,16 @@ export function DemoPage() {
                                 >
                                   跳转 →
                                 </Link>
+                              ) : safeUrl ? (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[var(--accent-primary)] hover:underline shrink-0"
+                                >
+                                  <span>外链</span>
+                                  <FiExternalLink className="w-3 h-3" />
+                                </a>
                               ) : (
                                 <button
                                   type="button"
@@ -1888,13 +2509,42 @@ export function DemoPage() {
                           type="button"
                           onClick={() => {
                             setPrompt(item.prompt)
-                            setLanguage(item.language)
+                            updateLanguage(item.language)
                             setMobilePane('composer')
                           }}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs text-[var(--text-secondary)] bg-[var(--surface-elevated)] border border-[var(--border-default)] hover:border-[var(--accent-primary-border)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer"
                         >
                           <span>{item.label}</span>
                           <FiArrowUpRight className="w-3 h-3" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* 路由主动澄清快捷追问胶囊（当 route 事件携带 clarifyOptions 时渲染） */}
+                {!selectedDemo && !isStreaming && routeClarifyOptions.length > 0 && (
+                  <div className="p-3.5 rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-default)] space-y-2.5">
+                    <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                      建议补充或追问方向（点击填入需求框）：
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      {routeClarifyOptions.map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() => {
+                            setPrompt(option)
+                            setMobilePane('composer')
+                            window.requestAnimationFrame(() => {
+                              document.getElementById('demo-prompt-input')?.focus()
+                            })
+                            notify('已填入追问建议，可补充细节后点击开始生成', 'info')
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs text-left text-[var(--text-secondary)] bg-[var(--surface-card)] border border-[var(--border-default)] hover:border-[var(--accent-primary-border)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer"
+                        >
+                          <span>{option}</span>
+                          <FiArrowUpRight className="w-3 h-3 shrink-0" />
                         </button>
                       ))}
                     </div>

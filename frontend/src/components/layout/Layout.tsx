@@ -8,7 +8,7 @@ import { Sidebar } from './Sidebar'
 /**
  * 自管分栏滚动的全高工作台路由前缀（避免与外层 main 产生内外双滚动条）
  */
-const FULL_BLEED_PATHS = ['/wiki']
+const FULL_BLEED_PATHS = ['/wiki', '/conversations']
 
 /**
  * 统一单壳布局：左侧燕麦导航栏 + 右侧精简顶栏与石纸主画布

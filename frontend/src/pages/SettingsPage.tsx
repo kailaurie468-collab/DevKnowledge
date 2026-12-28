@@ -34,7 +34,11 @@ export function SettingsPage() {
               请先登录后配置 AI 服务、向量模型、存储选项与检索指标
             </p>
           </div>
-          <Link to="/login" className="inline-block">
+          <Link
+            to="/login"
+            state={{ from: location.pathname + location.search }}
+            className="inline-block"
+          >
             <Button variant="primary" size="md">
               前往登录
             </Button>

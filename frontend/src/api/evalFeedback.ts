@@ -12,6 +12,43 @@ export type EvalAttributionTag =
   | 'other'
 export type EvalInboxStatus = 'pending' | 'triaged' | 'exported' | 'dismissed'
 export type EvalTriageStatus = 'pending' | 'triaged' | 'dismissed'
+export type RouterIntentTarget =
+  | 'kb_rag'
+  | 'wiki_graph'
+  | 'exact_search'
+  | 'agent_demo_tool'
+  | 'direct_llm'
+  | 'clarify_or_refuse'
+
+/** 动态路由原型实体（严格对齐 RouterPrototype.java） */
+export interface RouterPrototypeItem {
+  id: string
+  target: RouterIntentTarget | string
+  utterance: string
+  normalizedUtterance?: string
+  enabled: boolean
+  sourceInboxId?: string | null
+  note?: string | null
+  createdBy?: string | null
+  createdAt: string
+  updatedAt?: string
+}
+
+/** GET /api/admin/router-prototypes 概览响应 */
+export interface RouterPrototypeOverviewResponse {
+  builtInCounts: Record<string, number>
+  activeCounts: Record<string, number>
+  dynamicPrototypes: RouterPrototypeItem[]
+  cachedEmbeddingModels: number
+}
+
+/** POST /api/admin/router-prototypes 请求体 */
+export interface CreateRouterPrototypeRequest {
+  target: RouterIntentTarget
+  utterance: string
+  sourceInboxId?: string
+  note?: string
+}
 
 /** POST /api/eval-feedback 请求体（严格对齐 EvalFeedbackRequest.java） */
 export interface EvalFeedbackRequest {
@@ -94,6 +131,7 @@ export interface EvalInboxExportResult {
 export interface EvalInboxQueryParams {
   status?: EvalInboxStatus
   sourceType?: string
+  excludePositive?: boolean
   page?: number
   size?: number
 }
@@ -162,6 +200,7 @@ export const evalFeedbackApi = {
     }
     if (params.status) query.status = params.status
     if (params.sourceType) query.sourceType = params.sourceType
+    if (params.excludePositive) query.excludePositive = 'true'
     return api.get<EvalInboxPageResponse>('/admin/eval-inbox', query)
   },
 
@@ -190,4 +229,27 @@ export const evalFeedbackApi = {
   /** 管理员删除指定收件箱记录 */
   deleteInboxItem: (id: string) =>
     api.delete<void>(`/admin/eval-inbox/${encodeURIComponent(id)}`),
+}
+
+export const routerPrototypeApi = {
+  /** 管理员查看内置原型统计与动态路由原型列表 */
+  getOverview: (target?: RouterIntentTarget | '') => {
+    const query: Record<string, string> = {}
+    if (target) query.target = target
+    return api.get<RouterPrototypeOverviewResponse>('/admin/router-prototypes', query)
+  },
+
+  /** 管理员新增或从评测收件箱采纳动态路由原型并热生效 */
+  create: (payload: CreateRouterPrototypeRequest) =>
+    api.post<RouterPrototypeItem>('/admin/router-prototypes', payload),
+
+  /** 管理员启停指定动态原型并热刷新 L1 语义路由器 */
+  toggle: (id: string, enabled: boolean) =>
+    api.patch<RouterPrototypeItem>(`/admin/router-prototypes/${encodeURIComponent(id)}`, {
+      enabled,
+    }),
+
+  /** 管理员删除指定动态原型并热刷新 L1 语义路由器 */
+  remove: (id: string) =>
+    api.delete<void>(`/admin/router-prototypes/${encodeURIComponent(id)}`),
 }

@@ -6,6 +6,8 @@ const CLIENT_VERSION = import.meta.env.VITE_APP_VERSION || 'dev'
 
 /** 不触发 401 自动刷新的认证自身端点，避免无限递归与死循环 */
 const AUTH_EXCLUDED_ENDPOINTS = ['/auth/login', '/auth/register', '/auth/refresh']
+/** 前端 SSE 读取空闲看门狗默认超时（75s，高于后端 15s :ping 心跳与 45s 上游空闲超时），防止 TCP 半开导致 UI 永久卡在「生成中」 */
+const DEFAULT_SSE_IDLE_TIMEOUT_MS = 75_000
 
 /** 带 HTTP 状态码与关联 requestId 的业务请求异常，便于上层按 403/404 分流与链路追溯 */
 export class ApiError extends Error {
@@ -65,12 +67,23 @@ export function clearAuthTokens(): void {
   sessionStorage.removeItem('refreshToken')
 }
 
+/** 公开可匿名浏览路由：Token 过期刷新失败时仅静默清理本地凭证，不打断浏览强跳 /login */
+const PUBLIC_PATHS = new Set(['/', '/login', '/knowledge'])
+
+export function isPublicPathname(pathname: string): boolean {
+  if (!pathname) return true
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname
+  return PUBLIC_PATHS.has(normalized) || normalized.startsWith('/knowledge/')
+}
+
 function redirectToLoginSafely(): void {
   if (typeof window === 'undefined') return
   try {
     window.dispatchEvent(new CustomEvent('auth-session-expired'))
-    if (window.location.pathname !== '/login') {
-      window.location.href = '/login'
+    const currentPath = window.location.pathname || '/'
+    if (!isPublicPathname(currentPath)) {
+      const returnTo = `${currentPath}${window.location.search || ''}`
+      window.location.href = `/login?redirect=${encodeURIComponent(returnTo)}`
     }
   } catch {
     // 测试环境（如 jsdom）可能不支持页面跳转赋值，忽略导航异常
@@ -370,36 +383,127 @@ export class ApiClient {
   async *stream(
     endpoint: string,
     body: unknown,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { idleTimeoutMs?: number }
   ): AsyncGenerator<{ event: string; data: string }> {
-    const response = await this.send(
-      endpoint,
-      {
-        method: 'POST',
-        body: JSON.stringify(body),
-        signal,
-      },
-      { includeJsonContentType: true, stage: 'sse' }
-    )
+    const idleTimeoutMs = options?.idleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS
+    const internalController = new AbortController()
+    const onExternalAbort = () => internalController.abort(signal?.reason)
+    if (signal) {
+      if (signal.aborted) {
+        internalController.abort(signal.reason)
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+    }
 
-    if (!response.body) throw new Error('No response body')
+    let idleTimer: ReturnType<typeof setTimeout> | null = null
+    let rejectIdle: ((err: Error) => void) | null = null
+    let timedOutError: Error | null = null
 
-    const { EventSourceParserStream } = await import('eventsource-parser/stream')
-    const eventStream = response.body
-      .pipeThrough(new TextDecoderStream())
-      .pipeThrough(new EventSourceParserStream())
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer)
+        idleTimer = null
+      }
+    }
 
-    const reader = eventStream.getReader()
+    const buildIdleTimeoutError = () => {
+      const secs = Math.max(1, Math.round(idleTimeoutMs / 1000))
+      return new Error(`流式连接长时间无响应（超过 ${secs} 秒未收到新数据），已自动断开，请点击重试`)
+    }
+
+    let reader: ReadableStreamDefaultReader<{ event?: string; data: string }> | null = null
+
+    const resetIdleTimer = () => {
+      clearIdleTimer()
+      if (idleTimeoutMs <= 0 || internalController.signal.aborted) return
+      idleTimer = setTimeout(() => {
+        const err = buildIdleTimeoutError()
+        timedOutError = err
+        internalController.abort(err)
+        if (reader) {
+          void reader.cancel(err).catch(() => {})
+        }
+        rejectIdle?.(err)
+      }, idleTimeoutMs)
+    }
+
     try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const data = value.data
-        if (data === '[DONE]') return
-        if (data) yield { event: value.event || 'message', data }
+      const response = await this.send(
+        endpoint,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+          signal: internalController.signal,
+        },
+        { includeJsonContentType: true, stage: 'sse' }
+      )
+
+      if (!response.body) throw new Error('No response body')
+
+      const { EventSourceParserStream } = await import('eventsource-parser/stream')
+      const eventStream = response.body
+        .pipeThrough(new TextDecoderStream())
+        .pipeThrough(
+          new EventSourceParserStream({
+            // 收到后端周期性 : ping 心跳注释帧时同步喂狗，确保长推理/工具调用不误判超时
+            onComment: () => resetIdleTimer(),
+          })
+        )
+
+      reader = eventStream.getReader()
+      try {
+        while (true) {
+          resetIdleTimer()
+          let result: ReadableStreamReadResult<{ event?: string; data: string }>
+          if (idleTimeoutMs > 0) {
+            const idlePromise = new Promise<never>((_, reject) => {
+              rejectIdle = reject
+              if (timedOutError) {
+                reject(timedOutError)
+              }
+            })
+            try {
+              result = await Promise.race([reader.read(), idlePromise])
+            } finally {
+              rejectIdle = null
+            }
+          } else {
+            result = await reader.read()
+          }
+          if (timedOutError) {
+            throw timedOutError
+          }
+          const { done, value } = result
+          if (done) break
+          const data = value.data
+          if (data === '[DONE]') {
+            clearIdleTimer()
+            void reader.cancel().catch(() => {})
+            return
+          }
+          if (data) yield { event: value.event || 'message', data }
+        }
+      } catch (err) {
+        if (timedOutError) {
+          throw timedOutError
+        }
+        throw err
+      } finally {
+        clearIdleTimer()
+        try {
+          reader.releaseLock()
+        } catch {
+          // 取消中的流可能尚有未结算的 read 请求，安全忽略锁释放异常
+        }
+        reader = null
       }
     } finally {
-      reader.releaseLock()
+      clearIdleTimer()
+      if (signal) {
+        signal.removeEventListener('abort', onExternalAbort)
+      }
     }
   }
 }

@@ -21,27 +21,27 @@ export const TOUR_STEPS: TourStep[] = [
     target: '[data-tour="ai-add-btn"]',
     title: '第 1 站：配置 AI 服务',
     content:
-      '生成 Demo 前，先在这里添加一个 OpenAI 兼容的 AI 服务（API 地址 + Key）。保存后点「测试连接」验证通过，就可以开始使用了。',
+      '生成 Demo 前，先在这里添加一个 OpenAI 兼容的 AI 服务（API 地址 + Key）。保存并设为默认配置后点「测试连接」验证通过，即可开始使用。',
   },
   {
     page: '/demos',
     target: '[data-tour="demo-prompt"]',
-    title: '第 2 站：生成你的第一个 Demo',
+    title: '第 2 站：智能分流生成 Demo',
     content:
-      '在输入框里一句话描述想要的代码，ReAct Agent 会自动检索知识、多轮推理，流式生成可运行的 Demo。',
+      '一句话描述需求，开启「智能分流 (Auto)」后系统会自动判断意图，按需联动知识库 RAG、Wiki 双链图谱与 ReAct 工具链流式生成可运行代码。',
   },
   {
     page: '/kb',
     target: '[data-tour="kb-create-btn"]',
     title: '第 3 站：搭建你的知识库',
     content:
-      '上传 md / pdf / docx 文档建知识库（需先在设置里配好 Embedding AI）。之后生成 Demo 时选择知识库，就能挂上 RAG 混合检索。',
+      '上传 md / pdf / docx 文档建知识库（需先在设置里配好 Embedding AI），还可一键导入 Wiki 抽取实体并生成 3D 知识图谱。',
   },
   {
     page: null,
     target: null,
     title: '🎉 一切就绪！',
     content:
-      '主流程就是：配 AI → 写需求生成 Demo → 建知识库增强检索。Wiki 图谱和 Skills 还在打磨中，欢迎从左侧导航探索。遇到问题点右上角的反馈按钮。',
+      '主流程就是：配 AI → 建知识库或沉淀 Wiki 双链图谱 → 挂载 Skills 与智能分流生成 Demo。生成后可随时点赞或点踩反馈，遇到问题点右上角的反馈按钮。',
   },
 ]

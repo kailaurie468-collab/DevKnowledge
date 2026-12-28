@@ -1,5 +1,4 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { motion, AnimatePresence } from 'motion/react'
 import { FiCheck, FiChevronDown } from 'react-icons/fi'
 
 interface Option {
@@ -14,6 +13,7 @@ interface CustomSelectProps {
   onChange: (value: string) => void
   placeholder?: string
   disabled?: boolean
+  size?: 'sm' | 'md'
   className?: string
 }
 
@@ -23,6 +23,7 @@ export function CustomSelect({
   onChange,
   placeholder = '请选择...',
   disabled = false,
+  size = 'md',
   className = '',
 }: CustomSelectProps) {
   const [isOpen, setIsOpen] = useState(false)
@@ -96,7 +97,8 @@ export function CustomSelect({
         onKeyDown={handleKeyDown}
         disabled={disabled}
         className={[
-          'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm text-left',
+          'w-full flex items-center justify-between gap-1.5 rounded-lg text-left',
+          size === 'sm' ? 'px-2.5 py-1 text-xs' : 'px-3 py-2 text-sm gap-2',
           'border transition-all duration-150 ease-[var(--ease-editorial)]',
           disabled
             ? 'bg-[var(--surface-subtle)] text-[var(--text-muted)] border-[var(--border-subtle)] cursor-not-allowed'
@@ -113,55 +115,48 @@ export function CustomSelect({
           {selectedOption ? selectedOption.label : placeholder}
         </span>
         <FiChevronDown
-          className={`w-4 h-4 text-[var(--text-muted)] shrink-0 transition-transform duration-150 ${
+          className={`${size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-[var(--text-muted)] shrink-0 transition-transform duration-150 ${
             isOpen ? 'rotate-180' : ''
           }`}
         />
       </button>
 
-      <AnimatePresence>
-        {isOpen && (
-          <motion.div
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
-            className="absolute z-50 w-full mt-1.5"
+      {isOpen && (
+        <div className="absolute z-50 w-full mt-1.5 animate-editorial-in">
+          <div
+            ref={listRef}
+            className="bg-[var(--surface-elevated)] rounded-xl shadow-[var(--shadow-popover)] border border-[var(--border-default)] max-h-60 overflow-y-auto py-1"
           >
-            <div
-              ref={listRef}
-              className="bg-[var(--surface-elevated)] rounded-xl shadow-[var(--shadow-popover)] border border-[var(--border-default)] max-h-60 overflow-y-auto py-1"
-            >
-              {options.map((option, index) => {
-                const isSelected = option.value === value
-                const isHighlighted = index === highlightIndex
-                return (
-                  <div
-                    key={option.value}
-                    data-option
-                    onClick={() => handleSelect(option.value)}
-                    onMouseEnter={() => setHighlightIndex(index)}
-                    className={[
-                      'flex items-center gap-2 px-3 py-2 text-sm cursor-pointer transition-colors duration-100',
-                      isHighlighted
-                        ? 'bg-[var(--surface-subtle)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]',
-                      isSelected ? 'font-medium text-[var(--accent-primary)]' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                  >
-                    <span className="flex-1 truncate">{option.label}</span>
-                    {isSelected && (
-                      <FiCheck className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            {options.map((option, index) => {
+              const isSelected = option.value === value
+              const isHighlighted = index === highlightIndex
+              return (
+                <div
+                  key={option.value}
+                  data-option
+                  onClick={() => handleSelect(option.value)}
+                  onMouseEnter={() => setHighlightIndex(index)}
+                  className={[
+                    'flex items-center gap-2 cursor-pointer transition-colors duration-100',
+                    size === 'sm' ? 'px-2.5 py-1.5 text-xs' : 'px-3 py-2 text-sm',
+                    isHighlighted
+                      ? 'bg-[var(--surface-subtle)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]',
+                    isSelected ? 'font-medium text-[var(--accent-primary)]' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                >
+                  <span className="flex-1 truncate">{option.label}</span>
+                  {isSelected && (
+                    <FiCheck className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

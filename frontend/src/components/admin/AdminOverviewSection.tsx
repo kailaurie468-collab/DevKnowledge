@@ -1,5 +1,10 @@
-import { useEffect, useState } from 'react'
-import { adminApi, type AdminOverview } from '@/api/admin'
+import { useEffect, useMemo, useState } from 'react'
+import {
+  adminApi,
+  type AdminModuleTokenUsage,
+  type AdminOverview,
+  type AdminTokenUsageSummary,
+} from '@/api/admin'
 import { Card } from '@/components/ui'
 import { useNotify } from '@/stores/notify'
 import { notifyAdminError } from './shared'
@@ -14,26 +19,78 @@ const CORE_CARDS = [
   { key: 'feedbackCount', label: '反馈数' },
 ] as const
 
-/** 后台-概览：统计指标卡，明确隔离展示 LLM Token（真实/估算）与 Embedding Token */
+const CORE_MODULE_META: Array<{ key: string; label: string }> = [
+  { key: 'demo', label: 'Demo 生成' },
+  { key: 'wiki', label: 'Wiki 图谱' },
+  { key: 'skills', label: 'Skills 构建' },
+  { key: 'router', label: '意图路由' },
+]
+
+/** 后台-概览：统计指标卡，明确隔离展示 LLM Token（真实/估算 + 四模块拆解）与 Embedding Token */
 export function AdminOverviewSection() {
   const { notify } = useNotify()
   const [overview, setOverview] = useState<AdminOverview | null>(null)
+  const [tokenSummary, setTokenSummary] = useState<AdminTokenUsageSummary | null>(null)
 
   useEffect(() => {
     adminApi
       .overview()
       .then(setOverview)
       .catch(error => notifyAdminError(error, '概览加载失败', notify))
+    adminApi
+      .tokenUsage()
+      .then(setTokenSummary)
+      .catch(error => notifyAdminError(error, 'Token 模块账单加载失败', notify))
   }, [notify])
 
-  const llmTokens = overview ? (overview.llmTokens ?? overview.totalTokens) : null
-  const embeddingTokens = overview ? (overview.embeddingTokens ?? 0) : null
+  const llmTokens = overview
+    ? (overview.llmTokens ?? overview.totalTokens)
+    : tokenSummary
+      ? tokenSummary.llmTokens
+      : null
+  const embeddingTokens = overview
+    ? (overview.embeddingTokens ?? 0)
+    : tokenSummary
+      ? tokenSummary.embeddingTokens
+      : null
   const hasLlmBreakdown =
     overview &&
     (overview.llmActualTokens !== undefined ||
       overview.llmEstimatedTokens !== undefined ||
       overview.llmPromptTokens !== undefined ||
       overview.llmCompletionTokens !== undefined)
+
+  const moduleRows = useMemo(() => {
+    const byKey = new Map<string, AdminModuleTokenUsage>()
+    for (const item of tokenSummary?.byModule || []) {
+      if (item?.module) {
+        byKey.set(item.module.toLowerCase(), item)
+      }
+    }
+    const rows: Array<{ key: string; label: string; usage: AdminModuleTokenUsage }> =
+      CORE_MODULE_META.map(({ key, label }) => ({
+        key,
+        label,
+        usage: byKey.get(key) ?? {
+          module: key,
+          callCount: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          cachedTokens: 0,
+          actualTokens: 0,
+          estimatedTokens: 0,
+        },
+      }))
+
+    const coreSet = new Set(CORE_MODULE_META.map(m => m.key))
+    for (const [key, usage] of byKey.entries()) {
+      if (!coreSet.has(key)) {
+        rows.push({ key, label: usage.module, usage })
+      }
+    }
+    return rows
+  }, [tokenSummary])
 
   return (
     <div className="space-y-4">
@@ -83,6 +140,49 @@ export function AdminOverviewSection() {
           </p>
         </Card>
       </div>
+
+      {/* 按模块（demo / wiki / skills / router）LLM Token 账单拆解 */}
+      <Card padding="md" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-medium text-[var(--text-secondary)]">
+            LLM 模块用量明细（demo / wiki / skills / router）
+          </p>
+          {tokenSummary && (
+            <span className="text-xs font-mono tabular-nums text-[var(--text-muted)]">
+              累计调用 {formatValue(tokenSummary.callCount, 0)} 次（真实{' '}
+              {formatValue(tokenSummary.actualCalls, 0)} / 估算{' '}
+              {formatValue(tokenSummary.estimatedCalls, 0)}）
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {moduleRows.map(({ key, label, usage }) => (
+            <div
+              key={key}
+              className="p-3 rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--text-primary)]">{label}</span>
+                <span className="text-[11px] font-mono text-[var(--text-muted)]">{key}</span>
+              </div>
+              <p className="text-lg font-semibold tabular-nums text-[var(--text-primary)]">
+                {tokenSummary ? formatValue(usage.totalTokens, 0) : '—'}
+                <span className="ml-1 text-[11px] font-normal text-[var(--text-muted)]">
+                  tokens
+                </span>
+              </p>
+              <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)] tabular-nums pt-1 border-t border-[var(--border-subtle)]">
+                <span>调用 {tokenSummary ? formatValue(usage.callCount, 0) : '—'} 次</span>
+                <span>
+                  实 {formatValue(usage.actualTokens, 0)} / 估{' '}
+                  {formatValue(usage.estimatedTokens, 0)}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
 
       {/* 其余核心指标卡 */}
       <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">

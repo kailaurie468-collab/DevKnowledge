@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'react'
 import { FiCheckCircle, FiEye, FiEyeOff, FiInfo, FiPlus, FiTrash2 } from 'react-icons/fi'
 import { embeddingApi } from '@/api/embedding'
 import { kbApi } from '@/api/kb'
@@ -36,8 +36,8 @@ export function EmbeddingSettings() {
   const [deleting, setDeleting] = useState(false)
   const [tokenUsage, setTokenUsage] = useState<TokenUsage[]>([])
 
-  // 仅选中展示详情，避免浏览时误触发激活
-  const applyConfigToView = useCallback((config: EmbeddingConfig) => {
+  // 仅填充表单供查看/编辑，避免浏览时误触发默认激活切换
+  const applyConfigToForm = useCallback((config: EmbeddingConfig) => {
     setSelectedId(config.id || null)
     setIsNew(false)
     setName(config.name || '')
@@ -63,12 +63,12 @@ export function EmbeddingSettings() {
           (preferredId && list.find(c => c.id === preferredId)) ||
           list.find(c => c.isActive) ||
           list[0]
-        if (target) applyConfigToView(target)
+        if (target) applyConfigToForm(target)
       } catch (err) {
         console.error(err)
       }
     },
-    [applyConfigToView]
+    [applyConfigToForm]
   )
 
   useEffect(() => {
@@ -175,6 +175,28 @@ export function EmbeddingSettings() {
 
   const activeConfig = configs.find(c => c.isActive)
   const selectedConfig = configs.find(c => c.id === selectedId)
+  const hasUnsavedChanges =
+    isNew ||
+    !selectedConfig ||
+    name.trim() !== (selectedConfig.name || '').trim() ||
+    baseUrl.trim() !== (selectedConfig.baseUrl || '').trim() ||
+    modelName.trim() !== (selectedConfig.modelName || 'text-embedding-3-small').trim() ||
+    Boolean(apiKey.trim())
+  const canTestConnection = Boolean(!isNew && selectedConfig?.isActive && !hasUnsavedChanges)
+
+  // 仅展示与当前查看/编辑配置的模型名匹配的知识库
+  const currentConfigModel = (
+    (isNew ? modelName : selectedConfig?.modelName) || ''
+  )
+    .trim()
+    .toLowerCase()
+  const matchedKnowledgeBases = useMemo(() => {
+    if (!currentConfigModel) return []
+    return knowledgeBases.filter(
+      kb => (kb.embeddingModel || '').trim().toLowerCase() === currentConfigModel
+    )
+  }, [currentConfigModel, knowledgeBases])
+
   const maxTokenValue = tokenUsage.reduce((max, d) => Math.max(max, d.tokens), 0)
   const totalTokens = tokenUsage.reduce((sum, d) => sum + d.tokens, 0)
 
@@ -200,7 +222,7 @@ export function EmbeddingSettings() {
           )}
         </div>
         <span className="text-xs text-[var(--text-muted)] tabular-nums">
-          关联 {knowledgeBases.length} 个知识库
+          共 {configs.length} 项配置 · {knowledgeBases.length} 个知识库
         </span>
       </Card>
 
@@ -209,7 +231,7 @@ export function EmbeddingSettings() {
         <Card padding="sm" className="space-y-3">
           <div className="flex items-center justify-between px-1">
             <h2 className="text-sm font-medium text-[var(--text-secondary)]">我的 Embedding</h2>
-            <span className="text-[11px] text-[var(--text-muted)]">点击查看详情</span>
+            <span className="text-[11px] text-[var(--text-muted)]">点击查看或编辑</span>
           </div>
 
           <div className="space-y-1.5">
@@ -227,7 +249,7 @@ export function EmbeddingSettings() {
                 >
                   <button
                     type="button"
-                    onClick={() => applyConfigToView(config)}
+                    onClick={() => applyConfigToForm(config)}
                     className="flex-1 min-w-0 text-left cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-1.5">
@@ -271,18 +293,31 @@ export function EmbeddingSettings() {
           </div>
         </Card>
 
-        {/* 右侧：配置详情 / 新建表单 */}
+        {/* 右侧：配置编辑 / 新建表单 */}
         <Card padding="lg" className="lg:col-span-2 space-y-5">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--border-subtle)]">
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-              {isNew ? '新建配置' : '配置详情'}
-            </h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                {isNew ? '新建配置' : '配置详情'}
+              </h3>
+              {!isNew && selectedConfig && (
+                selectedConfig.isActive ? (
+                  <Badge variant="sage" size="sm" dot pill>
+                    默认使用中
+                  </Badge>
+                ) : (
+                  <Badge variant="neutral" size="sm" pill>
+                    未激活
+                  </Badge>
+                )
+              )}
+            </div>
             {isNew && configs.length > 0 && (
               <button
                 type="button"
                 onClick={() => {
                   const first = configs.find(c => c.isActive) || configs[0]
-                  if (first) applyConfigToView(first)
+                  if (first) applyConfigToForm(first)
                 }}
                 className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
@@ -291,7 +326,7 @@ export function EmbeddingSettings() {
             )}
           </div>
 
-          {isNew ? (
+          {isNew || selectedConfig ? (
             <div className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
@@ -305,6 +340,7 @@ export function EmbeddingSettings() {
                   className={INPUT_CLS}
                 />
               </div>
+
               <div>
                 <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
                   Embedding 模型
@@ -320,6 +356,7 @@ export function EmbeddingSettings() {
                   常见模型：text-embedding-3-small、text-embedding-3-large、text-embedding-ada-002
                 </p>
               </div>
+
               <div>
                 <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
                   API Base URL
@@ -335,16 +372,24 @@ export function EmbeddingSettings() {
                   不含端点路径，例如 https://api.openai.com/v1
                 </p>
               </div>
+
               <div>
-                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                  API Key
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="text-xs font-medium text-[var(--text-secondary)]">
+                    API Key
+                  </label>
+                  {maskedKey && !isNew && (
+                    <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                      当前：{maskedKey}
+                    </span>
+                  )}
+                </div>
                 <div className="relative">
                   <input
                     type={showApiKey ? 'text' : 'password'}
                     value={apiKey}
                     onChange={e => setApiKey(e.target.value)}
-                    placeholder="sk-..."
+                    placeholder={isNew ? 'sk-...' : '留空则保持现有密钥不变'}
                     className={`${INPUT_CLS} pr-9 font-mono`}
                   />
                   <button
@@ -357,52 +402,6 @@ export function EmbeddingSettings() {
                   </button>
                 </div>
               </div>
-              <div className="pt-2">
-                <Button variant="primary" size="md" loading={saving} onClick={handleSave}>
-                  {saving ? '保存中…' : '保存'}
-                </Button>
-              </div>
-            </div>
-          ) : selectedConfig ? (
-            <div className="space-y-5">
-              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <dt className="text-[11px] text-[var(--text-muted)] mb-1">配置名称</dt>
-                  <dd className="text-sm font-medium text-[var(--text-primary)]">
-                    {selectedConfig.name || 'OpenAI Embedding'}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[11px] text-[var(--text-muted)] mb-1">Embedding 模型</dt>
-                  <dd className="text-sm font-mono text-[var(--text-primary)]">
-                    {selectedConfig.modelName || '未指定'}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[11px] text-[var(--text-muted)] mb-1">API Base URL</dt>
-                  <dd className="text-sm font-mono text-[var(--text-primary)] break-all">
-                    {selectedConfig.baseUrl}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[11px] text-[var(--text-muted)] mb-1">API Key</dt>
-                  <dd className="text-sm font-mono text-[var(--text-primary)]">{maskedKey}</dd>
-                </div>
-                <div>
-                  <dt className="text-[11px] text-[var(--text-muted)] mb-1">状态</dt>
-                  <dd>
-                    {selectedConfig.isActive ? (
-                      <Badge variant="sage" size="sm" dot pill>
-                        使用中
-                      </Badge>
-                    ) : (
-                      <Badge variant="neutral" size="sm" pill>
-                        未激活
-                      </Badge>
-                    )}
-                  </dd>
-                </div>
-              </dl>
 
               <div className="flex items-start gap-2.5 p-3 rounded-xl bg-[var(--accent-slate-soft)] border border-[var(--accent-slate-border)] text-xs leading-relaxed">
                 <FiInfo className="w-4 h-4 text-[var(--accent-slate)] shrink-0 mt-0.5" />
@@ -412,43 +411,72 @@ export function EmbeddingSettings() {
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <p className="text-xs font-medium text-[var(--text-secondary)]">关联的知识库</p>
-                {knowledgeBases.length > 0 ? (
-                  <div className="space-y-1.5">
-                    {knowledgeBases.map(kb => (
-                      <div
-                        key={kb.id}
-                        className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border-subtle)]"
-                      >
-                        <span className="text-sm font-medium text-[var(--text-primary)] truncate">
-                          {kb.name}
-                        </span>
-                        <span className="text-xs font-mono text-[var(--text-muted)] shrink-0">
-                          {kb.embeddingModel || '未指定'}
-                        </span>
-                      </div>
-                    ))}
+              {!isNew && selectedConfig && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-[var(--text-secondary)]">
+                      关联的知识库
+                    </p>
+                    <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                      匹配模型 {selectedConfig.modelName || '未指定'} · {matchedKnowledgeBases.length}{' '}
+                      个
+                    </span>
                   </div>
-                ) : (
-                  <p className="text-xs text-[var(--text-muted)]">暂无关联的知识库</p>
-                )}
-              </div>
+                  {matchedKnowledgeBases.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {matchedKnowledgeBases.map(kb => (
+                        <div
+                          key={kb.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border-subtle)]"
+                        >
+                          <span className="text-sm font-medium text-[var(--text-primary)] truncate">
+                            {kb.name}
+                          </span>
+                          <span className="text-xs font-mono text-[var(--text-muted)] shrink-0">
+                            {kb.embeddingModel || '未指定'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[var(--text-muted)]">
+                      暂无使用模型 {selectedConfig.modelName || '未指定'} 的知识库
+                    </p>
+                  )}
+                </div>
+              )}
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <Button variant="secondary" size="md" loading={testing} onClick={handleTest}>
-                  {testing ? '测试中…' : '测试连接'}
-                </Button>
-                {selectedConfig.id && !selectedConfig.isActive && (
+              <div className="pt-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <Button variant="primary" size="md" loading={saving} onClick={handleSave}>
+                    {saving ? '保存中…' : '保存'}
+                  </Button>
                   <Button
                     variant="secondary"
                     size="md"
-                    loading={activatingId === selectedConfig.id}
-                    icon={<FiCheckCircle className="w-4 h-4" />}
-                    onClick={() => handleActivate(selectedConfig.id!)}
+                    loading={testing}
+                    disabled={!canTestConnection}
+                    title={!canTestConnection ? '请先保存并设为默认配置后再测试' : undefined}
+                    onClick={handleTest}
                   >
-                    设为默认
+                    {testing ? '测试中…' : '测试连接'}
                   </Button>
+                  {!isNew && selectedConfig?.id && !selectedConfig.isActive && (
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      loading={activatingId === selectedConfig.id}
+                      icon={<FiCheckCircle className="w-4 h-4" />}
+                      onClick={() => handleActivate(selectedConfig.id!)}
+                    >
+                      设为默认
+                    </Button>
+                  )}
+                </div>
+                {!canTestConnection && (
+                  <p className="text-xs text-[var(--text-muted)]">
+                    请先保存并设为默认配置后再测试
+                  </p>
                 )}
               </div>
 

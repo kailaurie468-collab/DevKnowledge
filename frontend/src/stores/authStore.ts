@@ -76,3 +76,12 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 }))
+
+// 订阅底层 ApiClient 派发的会话过期事件，确保内存登录态与存储同步清理
+if (typeof window !== 'undefined') {
+  window.addEventListener('auth-session-expired', () => {
+    tokenStore.remove('accessToken')
+    tokenStore.remove('refreshToken')
+    useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false })
+  })
+}

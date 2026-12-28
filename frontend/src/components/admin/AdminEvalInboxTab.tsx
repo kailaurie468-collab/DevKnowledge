@@ -9,22 +9,30 @@ import {
   FiPlus,
   FiTrash2,
   FiX,
+  FiZap,
 } from 'react-icons/fi'
 import {
   evalFeedbackApi,
+  routerPrototypeApi,
   type EvalAttributionTag,
   type EvalExpectedSource,
   type EvalInboxItem,
   type EvalInboxPageResponse,
   type EvalInboxStatus,
   type EvalTriageStatus,
+  type RouterIntentTarget,
 } from '@/api/evalFeedback'
 import { CustomSelect } from '@/components/effects/CustomSelect'
 import { Badge, Button, Card, ConfirmDialog, type BadgeVariant } from '@/components/ui'
 import { useNotify } from '@/stores/notify'
+import {
+  AdminRouterPrototypesPanel,
+  ROUTER_TARGET_LABELS,
+  ROUTER_TARGET_OPTIONS,
+} from './AdminRouterPrototypesPanel'
 import { Pager, formatDate, notifyAdminError } from './shared'
 
-const STATUS_TABS: Array<{ value: EvalInboxStatus | undefined; label: string }> = [
+const NEGATIVE_STATUS_TABS: Array<{ value: EvalInboxStatus | undefined; label: string }> = [
   { value: undefined, label: '全部' },
   { value: 'pending', label: '待处理' },
   { value: 'triaged', label: '已归因' },
@@ -32,14 +40,22 @@ const STATUS_TABS: Array<{ value: EvalInboxStatus | undefined; label: string }> 
   { value: 'dismissed', label: '已忽略' },
 ]
 
-const SOURCE_OPTIONS = [
-  { value: '', label: '全部来源' },
+const POSITIVE_STATUS_TABS: Array<{ value: EvalInboxStatus | undefined; label: string }> = [
+  { value: undefined, label: '全部' },
+  { value: 'pending', label: '待收编' },
+  { value: 'triaged', label: '已收编' },
+  { value: 'exported', label: '已导出' },
+  { value: 'dismissed', label: '已归档' },
+]
+
+const NEGATIVE_SOURCE_OPTIONS = [
+  { value: '', label: '全部异常来源' },
+  { value: 'route_clarify_refuse', label: '路由澄清/拒答' },
+  { value: 'route_fallback', label: '路由灰区兜底' },
   { value: 'user_thumbs_down', label: '用户点踩' },
-  { value: 'user_thumbs_up', label: '用户点赞' },
   { value: 'low_rerank', label: '精排低分' },
   { value: 'zero_bm25', label: '关键词零命中' },
   { value: 'tool_loop', label: '工具多轮循环' },
-  { value: 'route_fallback', label: '路由灰区兜底' },
   { value: 'error_terminated', label: '异常终止' },
 ]
 
@@ -61,12 +77,13 @@ const TRIAGE_STATUS_OPTIONS: Array<{ value: EvalTriageStatus; label: string }> =
 ]
 
 const SOURCE_LABELS: Record<string, string> = {
+  route_clarify_refuse: '路由澄清/拒答',
+  route_fallback: '路由灰区兜底',
   user_thumbs_down: '用户点踩',
   user_thumbs_up: '用户点赞',
   low_rerank: '精排低分',
   zero_bm25: '关键词零命中',
   tool_loop: '工具多轮循环',
-  route_fallback: '路由灰区兜底',
   error_terminated: '异常终止',
 }
 
@@ -92,7 +109,24 @@ const EXPORT_FILENAME = 'golden-regression-export.jsonl'
 const FIELD_CLS =
   'w-full px-3 py-2 rounded-lg text-xs bg-[var(--surface-card)] border border-[var(--border-default)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-primary)]/15 transition-colors'
 
-function statusMeta(status: string): { label: string; variant: BadgeVariant } {
+function statusMeta(
+  status: string,
+  isPositive = false
+): { label: string; variant: BadgeVariant } {
+  if (isPositive) {
+    switch (status) {
+      case 'pending':
+        return { label: '待收编', variant: 'slate' }
+      case 'triaged':
+        return { label: '已收编', variant: 'sage' }
+      case 'exported':
+        return { label: '已导出', variant: 'sage' }
+      case 'dismissed':
+        return { label: '已归档', variant: 'neutral' }
+      default:
+        return { label: status, variant: 'neutral' }
+    }
+  }
   switch (status) {
     case 'pending':
       return { label: '待处理', variant: 'amber' }
@@ -110,7 +144,13 @@ function statusMeta(status: string): { label: string; variant: BadgeVariant } {
 function sourceVariant(sourceType: string): BadgeVariant {
   if (sourceType === 'user_thumbs_down' || sourceType === 'error_terminated') return 'danger'
   if (sourceType === 'user_thumbs_up') return 'sage'
-  if (sourceType === 'low_rerank' || sourceType === 'zero_bm25') return 'amber'
+  if (
+    sourceType === 'route_clarify_refuse' ||
+    sourceType === 'low_rerank' ||
+    sourceType === 'zero_bm25'
+  ) {
+    return 'amber'
+  }
   return 'slate'
 }
 
@@ -153,28 +193,56 @@ interface TriageDraft {
   expectedSources: EvalExpectedSource[]
 }
 
+interface PromoteDraft {
+  target: RouterIntentTarget
+  utterance: string
+  note: string
+}
+
+function createPromoteDraftFromItem(item: EvalInboxItem): PromoteDraft {
+  const promotedTarget =
+    typeof item.metricsJson?.promotedTarget === 'string'
+      ? (item.metricsJson.promotedTarget as RouterIntentTarget)
+      : undefined
+  return {
+    target: promotedTarget || 'direct_llm',
+    utterance: (item.anonymizedQuery || '').trim().slice(0, 240),
+    note: '',
+  }
+}
+
 function isExportEligible(item: EvalInboxItem): boolean {
   if (item.status === 'dismissed') return false
   if (item.consentForEval) return true
-  return item.status === 'triaged' && Boolean(item.attributionTag?.trim())
+  const readyStatus = item.status === 'triaged' || item.status === 'exported'
+  if (!readyStatus) return false
+  if (item.sourceType === 'user_thumbs_up') return true
+  return Boolean(item.attributionTag?.trim())
 }
 
 function createDraftFromItem(item: EvalInboxItem): TriageDraft {
+  const isPositive = item.sourceType === 'user_thumbs_up'
   const initialStatus: EvalTriageStatus =
     item.status === 'pending' || item.status === 'triaged' || item.status === 'dismissed'
       ? item.status
       : 'triaged'
   return {
-    attributionTag: (item.attributionTag as EvalAttributionTag | undefined) || '',
+    attributionTag: isPositive ? '' : (item.attributionTag as EvalAttributionTag | undefined) || '',
     status: initialStatus,
-    referenceAnswer: item.referenceAnswer || '',
+    referenceAnswer: item.referenceAnswer || (isPositive ? item.anonymizedAnswer || '' : ''),
     expectedSources: normalizeInitialSources(item.expectedSourcesJson),
   }
 }
 
-/** 后台-评测收件箱：状态/来源筛选、分页、归因打标抽屉与 JSONL 导出预览 */
+/** 后台-评测收件箱：拆分异常待归因队列、正向点赞样本库与动态路由原型库 */
 export function AdminEvalInboxTab() {
   const { notify } = useNotify()
+
+  const [subView, setSubView] = useState<'inbox' | 'positive' | 'prototypes'>('inbox')
+  const [negativeTotalCount, setNegativeTotalCount] = useState<number | null>(null)
+  const [positiveTotalCount, setPositiveTotalCount] = useState<number | null>(null)
+  const [dynamicPrototypeCount, setDynamicPrototypeCount] = useState<number | null>(null)
+  const [prototypeRefreshSeq, setPrototypeRefreshSeq] = useState(0)
 
   const [pageData, setPageData] = useState<EvalInboxPageResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -184,7 +252,9 @@ export function AdminEvalInboxTab() {
 
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [drafts, setDrafts] = useState<Record<string, TriageDraft>>({})
+  const [promoteDrafts, setPromoteDrafts] = useState<Record<string, PromoteDraft>>({})
   const [savingId, setSavingId] = useState<string | null>(null)
+  const [promotingId, setPromotingId] = useState<string | null>(null)
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [exporting, setExporting] = useState(false)
@@ -194,26 +264,84 @@ export function AdminEvalInboxTab() {
   const [deleteTarget, setDeleteTarget] = useState<EvalInboxItem | null>(null)
   const [deleting, setDeleting] = useState(false)
 
+  const isPositiveView = subView === 'positive'
+
   const loadInbox = useCallback(async () => {
+    if (subView === 'prototypes') return
     setLoading(true)
     try {
-      const data = await evalFeedbackApi.getAdminInbox({
-        status: statusFilter,
-        sourceType: sourceFilter || undefined,
-        page: pageNum,
-        size: 20,
-      })
+      const data = await evalFeedbackApi.getAdminInbox(
+        subView === 'positive'
+          ? {
+              status: statusFilter,
+              sourceType: 'user_thumbs_up',
+              page: pageNum,
+              size: 20,
+            }
+          : {
+              status: statusFilter,
+              sourceType: sourceFilter || undefined,
+              excludePositive: true,
+              page: pageNum,
+              size: 20,
+            }
+      )
       setPageData(data)
+      if (!statusFilter && !sourceFilter) {
+        if (subView === 'positive') {
+          setPositiveTotalCount(data.total)
+        } else {
+          setNegativeTotalCount(data.total)
+        }
+      }
     } catch (error) {
       notifyAdminError(error, '评测收件箱加载失败', notify)
     } finally {
       setLoading(false)
     }
-  }, [notify, pageNum, sourceFilter, statusFilter])
+  }, [notify, pageNum, sourceFilter, statusFilter, subView])
 
   useEffect(() => {
     void loadInbox()
   }, [loadInbox])
+
+  useEffect(() => {
+    let active = true
+    evalFeedbackApi
+      .getAdminInbox({ sourceType: 'user_thumbs_up', page: 1, size: 1 })
+      .then(res => {
+        if (active) setPositiveTotalCount(res.total)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const switchSubView = (nextView: 'inbox' | 'positive' | 'prototypes') => {
+    if (nextView === subView) return
+    setSubView(nextView)
+    setStatusFilter(undefined)
+    setSourceFilter('')
+    setPageNum(1)
+    setExpandedId(null)
+    setSelectedIds(new Set())
+  }
+
+  useEffect(() => {
+    let active = true
+    routerPrototypeApi
+      .getOverview()
+      .then(res => {
+        if (active) setDynamicPrototypeCount(res.dynamicPrototypes.length)
+      })
+      .catch(() => {
+        // 静默忽略计数拉取失败，切到原型子视图时会展示完整错误提示
+      })
+    return () => {
+      active = false
+    }
+  }, [prototypeRefreshSeq])
 
   // Esc 关闭导出预览弹窗
   useEffect(() => {
@@ -250,7 +378,78 @@ export function AdminEvalInboxTab() {
       ...prev,
       [item.id]: prev[item.id] ?? createDraftFromItem(item),
     }))
+    setPromoteDrafts(prev => ({
+      ...prev,
+      [item.id]: prev[item.id] ?? createPromoteDraftFromItem(item),
+    }))
     setExpandedId(item.id)
+  }
+
+  const updatePromoteDraft = (id: string, patch: Partial<PromoteDraft>) => {
+    setPromoteDrafts(prev => {
+      const current = prev[id]
+      if (!current) return prev
+      return { ...prev, [id]: { ...current, ...patch } }
+    })
+  }
+
+  const handlePromoteToPrototype = async (item: EvalInboxItem) => {
+    const draft = promoteDrafts[item.id] ?? createPromoteDraftFromItem(item)
+    const utterance = draft.utterance.trim()
+    if (utterance.length < 4) {
+      notify('原型语料至少需要 4 个字符', 'warning')
+      return
+    }
+    setPromotingId(item.id)
+    try {
+      const created = await routerPrototypeApi.create({
+        target: draft.target,
+        utterance,
+        sourceInboxId: item.id,
+        ...(draft.note.trim() ? { note: draft.note.trim() } : {}),
+      })
+      setPageData(prev => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          items: prev.items.map(row => {
+            if (row.id !== item.id) return row
+            const nextStatus: EvalInboxStatus = row.status === 'pending' ? 'triaged' : row.status
+            return {
+              ...row,
+              attributionTag: row.attributionTag || 'routing',
+              status: nextStatus,
+              metricsJson: {
+                ...(row.metricsJson || {}),
+                promotedPrototypeId: created.id,
+                promotedTarget: created.target,
+                promotedUtterance: created.utterance,
+              },
+            }
+          }),
+        }
+      })
+      setDrafts(prev => {
+        const cur = prev[item.id] ?? createDraftFromItem(item)
+        return {
+          ...prev,
+          [item.id]: {
+            ...cur,
+            attributionTag: cur.attributionTag || 'routing',
+            status: cur.status === 'pending' ? 'triaged' : cur.status,
+          },
+        }
+      })
+      setPrototypeRefreshSeq(seq => seq + 1)
+      notify(
+        `已采纳为「${ROUTER_TARGET_LABELS[created.target] || created.target}」动态原型并热生效`,
+        'success'
+      )
+    } catch (error) {
+      notifyAdminError(error, '采纳为路由原型失败', notify)
+    } finally {
+      setPromotingId(null)
+    }
   }
 
   const updateDraft = (id: string, patch: Partial<TriageDraft>) => {
@@ -307,8 +506,10 @@ export function AdminEvalInboxTab() {
     })
   }
 
-  const handleSaveTriage = async (item: EvalInboxItem) => {
+  const handleSaveTriage = async (item: EvalInboxItem, overrideStatus?: EvalTriageStatus) => {
+    const isPositive = item.sourceType === 'user_thumbs_up'
     const draft = drafts[item.id] ?? createDraftFromItem(item)
+    const nextStatus = overrideStatus ?? draft.status
     setSavingId(item.id)
     try {
       const cleanedSources = draft.expectedSources
@@ -321,8 +522,8 @@ export function AdminEvalInboxTab() {
         .filter(src => Boolean(src.filename))
 
       const updated = await evalFeedbackApi.triageInboxItem(item.id, {
-        attributionTag: draft.attributionTag,
-        status: draft.status,
+        ...(isPositive ? {} : { attributionTag: draft.attributionTag }),
+        status: nextStatus,
         referenceAnswer: draft.referenceAnswer.trim(),
         expectedSources: cleanedSources,
       })
@@ -335,9 +536,16 @@ export function AdminEvalInboxTab() {
         }
       })
       setDrafts(prev => ({ ...prev, [item.id]: createDraftFromItem(updated) }))
-      notify('归因标注已保存', 'success')
+      notify(
+        isPositive
+          ? nextStatus === 'dismissed'
+            ? '已归档该条点赞样本'
+            : '已收编为回归正样本，可直接导出 JSONL'
+          : '归因标注已保存',
+        'success'
+      )
     } catch (error) {
-      notifyAdminError(error, '保存归因失败', notify)
+      notifyAdminError(error, isPositive ? '保存正样本失败' : '保存归因失败', notify)
     } finally {
       setSavingId(null)
     }
@@ -382,10 +590,11 @@ export function AdminEvalInboxTab() {
         notify('暂无可导出的样本，请先完成归因标注或确认用户已授权', 'warning')
         return
       }
-      triggerJsonlDownload(result.jsonl, EXPORT_FILENAME)
+      const exportFilename = result.filename || EXPORT_FILENAME
+      triggerJsonlDownload(result.jsonl, exportFilename)
       setExportPreview({ jsonl: result.jsonl, count: result.exportedCount })
       setSelectedIds(new Set())
-      notify(`已导出 ${result.exportedCount} 条样本至 ${EXPORT_FILENAME}`, 'success')
+      notify(`已导出 ${result.exportedCount} 条样本至 ${exportFilename}`, 'success')
       await loadInbox()
     } catch (error) {
       notifyAdminError(error, '导出 JSONL 失败', notify)
@@ -407,81 +616,130 @@ export function AdminEvalInboxTab() {
 
   return (
     <Card padding="none" className="overflow-hidden">
-      {/* 顶部工具栏：状态切换 + 来源筛选 + 一键导出 */}
+      {/* 顶部工具栏：子视图切换（异常待归因 / 正向点赞样本 / 动态路由原型库）+ 筛选与导出 */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">评测收件箱</h2>
-            {pageData && (
-              <Badge variant="neutral" size="sm">
-                {pageData.total} 条
-              </Badge>
-            )}
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
+            <button
+              type="button"
+              onClick={() => switchSubView('inbox')}
+              className={[
+                'px-2.5 py-1 rounded-md text-xs transition-all duration-150 cursor-pointer whitespace-nowrap',
+                subView === 'inbox'
+                  ? 'bg-[var(--surface-card)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-card)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              异常与点踩{negativeTotalCount !== null ? ` (${negativeTotalCount})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => switchSubView('positive')}
+              className={[
+                'px-2.5 py-1 rounded-md text-xs transition-all duration-150 cursor-pointer whitespace-nowrap',
+                subView === 'positive'
+                  ? 'bg-[var(--surface-card)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-card)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              正向点赞样本{positiveTotalCount !== null ? ` (${positiveTotalCount})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => switchSubView('prototypes')}
+              className={[
+                'px-2.5 py-1 rounded-md text-xs transition-all duration-150 cursor-pointer whitespace-nowrap',
+                subView === 'prototypes'
+                  ? 'bg-[var(--surface-card)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-card)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              动态路由原型库{dynamicPrototypeCount !== null ? ` (${dynamicPrototypeCount})` : ''}
+            </button>
           </div>
 
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
-            {STATUS_TABS.map(tab => {
-              const active = statusFilter === tab.value
-              return (
-                <button
-                  key={tab.value ?? 'all'}
-                  type="button"
-                  onClick={() => {
-                    setStatusFilter(tab.value)
+          {subView !== 'prototypes' && (
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]">
+              {(isPositiveView ? POSITIVE_STATUS_TABS : NEGATIVE_STATUS_TABS).map(tab => {
+                const active = statusFilter === tab.value
+                return (
+                  <button
+                    key={tab.value ?? 'all'}
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter(tab.value)
+                      setPageNum(1)
+                    }}
+                    className={[
+                      'px-2.5 py-1 rounded-md text-xs transition-all duration-150 cursor-pointer whitespace-nowrap',
+                      active
+                        ? 'bg-[var(--surface-card)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-card)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                    ].join(' ')}
+                  >
+                    {tab.label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {subView !== 'prototypes' && (
+          <div className="flex flex-wrap items-center gap-2">
+            {!isPositiveView && (
+              <div className="w-40">
+                <CustomSelect
+                  value={sourceFilter}
+                  onChange={val => {
+                    setSourceFilter(val)
                     setPageNum(1)
                   }}
-                  className={[
-                    'px-2.5 py-1 rounded-md text-xs transition-all duration-150 cursor-pointer whitespace-nowrap',
-                    active
-                      ? 'bg-[var(--surface-card)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-card)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  ].join(' ')}
-                >
-                  {tab.label}
-                </button>
-              )
-            })}
-          </div>
-        </div>
+                  placeholder="全部异常来源"
+                  options={NEGATIVE_SOURCE_OPTIONS}
+                />
+              </div>
+            )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="w-36">
-            <CustomSelect
-              value={sourceFilter}
-              onChange={val => {
-                setSourceFilter(val)
-                setPageNum(1)
-              }}
-              placeholder="全部来源"
-              options={SOURCE_OPTIONS}
-            />
-          </div>
+            {exportableItemsOnPage.length > 0 && (
+              <Button variant="ghost" size="sm" onClick={handleSelectAllExportable}>
+                {exportableItemsOnPage.every(item => selectedIds.has(item.id))
+                  ? '取消全选'
+                  : `全选可导出 (${exportableItemsOnPage.length})`}
+              </Button>
+            )}
 
-          {exportableItemsOnPage.length > 0 && (
-            <Button variant="ghost" size="sm" onClick={handleSelectAllExportable}>
-              {exportableItemsOnPage.every(item => selectedIds.has(item.id))
-                ? '取消全选'
-                : `全选可导出 (${exportableItemsOnPage.length})`}
+            <Button
+              variant="primary"
+              size="sm"
+              loading={exporting}
+              icon={<FiDownload className="w-3.5 h-3.5" />}
+              onClick={handleExport}
+            >
+              {selectedIds.size > 0 ? `导出已选 (${selectedIds.size})` : '一键导出 JSONL'}
             </Button>
-          )}
-
-          <Button
-            variant="primary"
-            size="sm"
-            loading={exporting}
-            icon={<FiDownload className="w-3.5 h-3.5" />}
-            onClick={handleExport}
-          >
-            {selectedIds.size > 0 ? `导出已选 (${selectedIds.size})` : '一键导出 JSONL'}
-          </Button>
-        </div>
+          </div>
+        )}
       </div>
 
-      {/* 导出合规规则极简说明条 */}
+      {subView === 'prototypes' ? (
+        <AdminRouterPrototypesPanel
+          refreshSignal={prototypeRefreshSeq}
+          onChanged={count => setDynamicPrototypeCount(count)}
+        />
+      ) : (
+        <>
+          {/* 导出合规规则极简说明条 */}
       <div className="px-5 py-2 border-b border-[var(--border-subtle)] bg-[var(--surface-subtle)]/35 text-[11.5px] text-[var(--text-secondary)] flex flex-wrap items-center justify-between gap-2">
-        <span>
-          隐私导出护栏：仅<strong>用户已授权评测</strong>或<strong>管理员已归因（选择归因标签并将状态设为「已归因」）</strong>的脱敏记录可导出为 JSONL。
-        </span>
+        {isPositiveView ? (
+          <span>
+            正向样本说明：用户点赞无需故障归因；核对脱敏内容后点击<strong>「收编为回归正样本」</strong>即可纳入防退化 JSONL 导出。
+          </span>
+        ) : (
+          <span>
+            隐私导出护栏：仅<strong>用户已授权评测</strong>或<strong>管理员已归因（选择归因标签并将状态设为「已归因」）</strong>的脱敏记录可导出为 JSONL。
+          </span>
+        )}
         {items.length > 0 && (
           <span className="font-mono tabular-nums text-[var(--text-muted)]">
             本页可导出 {exportableItemsOnPage.length} / {items.length}
@@ -492,22 +750,39 @@ export function AdminEvalInboxTab() {
       {/* 列表主体 */}
       {items.length === 0 && !loading ? (
         <div className="py-12 px-6 text-center space-y-1.5">
-          <p className="text-sm font-medium text-[var(--text-primary)]">暂无符合条件的评测样本</p>
+          <p className="text-sm font-medium text-[var(--text-primary)]">
+            {isPositiveView ? '暂无用户点赞样本' : '暂无符合条件的异常评测样本'}
+          </p>
           <p className="text-xs text-[var(--text-muted)]">
-            当用户在 Demo 工作台提交点踩反馈或系统捕获弱信号后，脱敏记录会出现在这里。
+            {isPositiveView
+              ? '当用户在多轮对话或 Demo 页面为高质量回答点赞后，脱敏记录会汇集在这里供收编。'
+              : '当用户提交点踩反馈或系统捕获路由/检索异常弱信号后，脱敏记录会出现在这里。'}
           </p>
         </div>
       ) : (
         <div className="divide-y divide-[var(--border-subtle)]">
           {items.map(item => {
-            const st = statusMeta(item.status)
+            const isPositive = item.sourceType === 'user_thumbs_up'
+            const st = statusMeta(item.status, isPositive)
             const exportable = isExportEligible(item)
             const isExpanded = expandedId === item.id
             const draft = drafts[item.id] ?? createDraftFromItem(item)
+            const promoteDraft = promoteDrafts[item.id] ?? createPromoteDraftFromItem(item)
             const isSaving = savingId === item.id
+            const isPromoting = promotingId === item.id
             const userComment =
               typeof item.metricsJson?.userComment === 'string'
                 ? item.metricsJson.userComment
+                : ''
+            const routeTier =
+              typeof item.metricsJson?.routeTier === 'string' ? item.metricsJson.routeTier : ''
+            const l1Engine =
+              typeof item.metricsJson?.l1Engine === 'string' ? item.metricsJson.l1Engine : ''
+            const routeReason =
+              typeof item.metricsJson?.routeReason === 'string' ? item.metricsJson.routeReason : ''
+            const promotedTarget =
+              typeof item.metricsJson?.promotedTarget === 'string'
+                ? item.metricsJson.promotedTarget
                 : ''
 
             return (
@@ -522,7 +797,9 @@ export function AdminEvalInboxTab() {
                     title={
                       exportable
                         ? '勾选纳入本次 JSONL 导出'
-                        : '该记录未获用户授权且未归因，请先展开选择归因标签并将状态设为「已归因」'
+                        : isPositive
+                          ? '请先展开确认脱敏内容并点击「收编为回归正样本」后再导出'
+                          : '该记录未获用户授权且未归因，请先展开选择归因标签并将状态设为「已归因」'
                     }
                     aria-label={`选择样本 ${item.id}`}
                     className="mt-1 w-3.5 h-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
@@ -537,18 +814,27 @@ export function AdminEvalInboxTab() {
                         {st.label}
                       </Badge>
                       {item.status !== 'dismissed' && item.status !== 'exported' && (
-                        <Badge variant={exportable ? 'sage' : 'amber'} size="sm">
-                          {exportable ? '可导出' : '需先归因后导出'}
+                        <Badge variant={exportable ? 'sage' : isPositive ? 'neutral' : 'amber'} size="sm">
+                          {exportable
+                            ? '可导出'
+                            : isPositive
+                              ? '收编后可导出'
+                              : '需先归因后导出'}
                         </Badge>
                       )}
-                      {item.userReason && (
+                      {!isPositive && item.userReason && (
                         <Badge variant="neutral" size="sm">
                           用户反馈：{REASON_LABELS[item.userReason] || item.userReason}
                         </Badge>
                       )}
-                      {item.attributionTag && (
+                      {!isPositive && item.attributionTag && (
                         <Badge variant="slate" size="sm">
                           归因：{ATTRIBUTION_LABELS[item.attributionTag] || item.attributionTag}
+                        </Badge>
+                      )}
+                      {promotedTarget && (
+                        <Badge variant="sage" size="sm">
+                          已采纳原型：{ROUTER_TARGET_LABELS[promotedTarget] || promotedTarget}
                         </Badge>
                       )}
                       {item.consentForEval && (
@@ -584,7 +870,13 @@ export function AdminEvalInboxTab() {
                           )
                         }
                       >
-                        {isExpanded ? '收起归因面板' : '归因打标 / 详情'}
+                        {isPositive
+                          ? isExpanded
+                            ? '收起详情'
+                            : '查看 / 收编正样本'
+                          : isExpanded
+                            ? '收起归因面板'
+                            : '归因打标 / 详情'}
                       </Button>
 
                       <button
@@ -619,43 +911,101 @@ export function AdminEvalInboxTab() {
                       </div>
                     </div>
 
-                    {/* 归因标签与流转状态 */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                          归因标签
-                        </label>
-                        <CustomSelect
-                          value={draft.attributionTag}
-                          onChange={val => {
-                            const nextTag = val as EvalAttributionTag | ''
-                            updateDraft(item.id, {
-                              attributionTag: nextTag,
-                              // 选中归因标签时若仍为 pending，自动流转为 triaged 减少漏选导致导出失败
-                              ...(nextTag && draft.status === 'pending'
-                                ? { status: 'triaged' as EvalTriageStatus }
-                                : {}),
-                            })
-                          }}
-                          placeholder="选择归因分类"
-                          options={ATTRIBUTION_OPTIONS}
-                        />
+                    {/* 路由诊断与一键采纳为动态原型（热生效） */}
+                    {(routeTier ||
+                      routeReason ||
+                      item.sourceType === 'route_clarify_refuse' ||
+                      item.sourceType === 'route_fallback' ||
+                      draft.attributionTag === 'routing') && (
+                      <div className="p-3 rounded-lg bg-[var(--surface-card)] border border-[var(--border-default)] space-y-2.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-[var(--text-primary)]">
+                            采纳为动态路由原型（保存后立即热生效，无需重启）
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[var(--text-muted)]">
+                            {routeTier && <span>{routeTier}</span>}
+                            {l1Engine && <span>· {l1Engine}</span>}
+                          </div>
+                        </div>
+
+                        {routeReason && (
+                          <p className="text-[11.5px] text-[var(--text-secondary)] bg-[var(--surface-subtle)]/55 rounded-md px-2.5 py-1.5">
+                            命中原因：{routeReason}
+                          </p>
+                        )}
+
+                        <div className="grid grid-cols-1 md:grid-cols-[200px_1fr_auto] gap-2 items-center">
+                          <CustomSelect
+                            value={promoteDraft.target}
+                            onChange={val =>
+                              updatePromoteDraft(item.id, {
+                                target: val as RouterIntentTarget,
+                              })
+                            }
+                            options={ROUTER_TARGET_OPTIONS}
+                          />
+                          <input
+                            type="text"
+                            value={promoteDraft.utterance}
+                            onChange={e =>
+                              updatePromoteDraft(item.id, { utterance: e.target.value })
+                            }
+                            maxLength={240}
+                            placeholder="可编辑/泛化后再采纳为该意图的原型语料…"
+                            className={FIELD_CLS}
+                          />
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={isPromoting}
+                            icon={<FiZap className="w-3.5 h-3.5" />}
+                            onClick={() => void handlePromoteToPrototype(item)}
+                          >
+                            {promotedTarget ? '再增一条原型' : '采纳并热生效'}
+                          </Button>
+                        </div>
                       </div>
-                      <div>
-                        <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                          流转状态
-                        </label>
-                        <CustomSelect
-                          value={draft.status}
-                          onChange={val =>
-                            updateDraft(item.id, {
-                              status: val as EvalTriageStatus,
-                            })
-                          }
-                          options={TRIAGE_STATUS_OPTIONS}
-                        />
+                    )}
+
+                    {/* 归因标签与流转状态（正向点赞样本非故障，隐藏故障归因表单） */}
+                    {!isPositive && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                            归因标签
+                          </label>
+                          <CustomSelect
+                            value={draft.attributionTag}
+                            onChange={val => {
+                              const nextTag = val as EvalAttributionTag | ''
+                              updateDraft(item.id, {
+                                attributionTag: nextTag,
+                                // 选中归因标签时若仍为 pending，自动流转为 triaged 减少漏选导致导出失败
+                                ...(nextTag && draft.status === 'pending'
+                                  ? { status: 'triaged' as EvalTriageStatus }
+                                  : {}),
+                              })
+                            }}
+                            placeholder="选择归因分类"
+                            options={ATTRIBUTION_OPTIONS}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                            流转状态
+                          </label>
+                          <CustomSelect
+                            value={draft.status}
+                            onChange={val =>
+                              updateDraft(item.id, {
+                                status: val as EvalTriageStatus,
+                              })
+                            }
+                            options={TRIAGE_STATUS_OPTIONS}
+                          />
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {/* 期望来源文档列表 */}
                     <div className="space-y-2">
@@ -748,7 +1098,9 @@ export function AdminEvalInboxTab() {
                     {/* 参考答案 */}
                     <div>
                       <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                        参考答案（保存时自动脱敏）
+                        {isPositive
+                          ? '参考答案（已默认预填高赞脱敏回答，可按需微调）'
+                          : '参考答案（保存时自动脱敏）'}
                       </label>
                       <textarea
                         rows={3}
@@ -756,7 +1108,11 @@ export function AdminEvalInboxTab() {
                         onChange={e =>
                           updateDraft(item.id, { referenceAnswer: e.target.value })
                         }
-                        placeholder="填写标准参考答案，便于回归评测比对…"
+                        placeholder={
+                          isPositive
+                            ? '可微调高赞原回答作为防退化回归标准答案…'
+                            : '填写标准参考答案，便于回归评测比对…'
+                        }
                         className={`${FIELD_CLS} resize-y`}
                       />
                     </div>
@@ -769,14 +1125,39 @@ export function AdminEvalInboxTab() {
                       >
                         收起
                       </Button>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        loading={isSaving}
-                        onClick={() => void handleSaveTriage(item)}
-                      >
-                        保存归因
-                      </Button>
+                      {isPositive ? (
+                        <>
+                          {item.status !== 'dismissed' && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={isSaving}
+                              onClick={() => void handleSaveTriage(item, 'dismissed')}
+                            >
+                              归档忽略
+                            </Button>
+                          )}
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            loading={isSaving}
+                            onClick={() => void handleSaveTriage(item, 'triaged')}
+                          >
+                            {item.status === 'triaged' || item.status === 'exported'
+                              ? '更新正样本'
+                              : '收编为回归正样本'}
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          loading={isSaving}
+                          onClick={() => void handleSaveTriage(item)}
+                        >
+                          保存归因
+                        </Button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -788,6 +1169,8 @@ export function AdminEvalInboxTab() {
 
       {pageData && pageData.totalPages > 0 && (
         <Pager pageInfo={pageData} loading={loading} onPage={setPageNum} />
+      )}
+        </>
       )}
 
       {/* 导出 JSONL 预览/复制弹窗 */}

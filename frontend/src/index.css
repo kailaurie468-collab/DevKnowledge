@@ -32,10 +32,10 @@
   --border-default: #e6e3da;
   --border-strong: #d3cec0;
 
-  /* 文本（温暖炭黑与暖灰阶梯） */
+  /* 文本（温暖炭黑与暖灰阶梯，muted 加深约 8% 达标 WCAG AA） */
   --text-primary: #1f1e1b;
   --text-secondary: #6b675f;
-  --text-muted: #8f8a80;
+  --text-muted: #726d64;
   --text-inverse: #faf9f5;
 
   /* 主强调色（低饱和赤陶暖棕） */
@@ -101,7 +101,7 @@
 
   --text-primary: #ece9e1;
   --text-secondary: #aca79c;
-  --text-muted: #7f7a70;
+  --text-muted: #928d83;
   --text-inverse: #1a1917;
 
   --accent-primary: #d97a5a;
@@ -467,6 +467,17 @@ samp,
   margin-right: 0.45rem;
 }
 
+.prose-editorial .katex {
+  font-size: 1.02em;
+}
+
+.prose-editorial .katex-display {
+  margin: 0.75rem 0;
+  padding: 0.25rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
 /* ==========================================================================
    首页技术展示区轻量动效（纯 CSS，亮/暗主题通用，支持减少动态偏好）
    ========================================================================== */
@@ -583,5 +594,758 @@ samp,
   .animate-home-float,
   .home-sheen-bar {
     animation: none !important;
+  }
+}
+
+/* ==========================================================================
+   独立展示首页（/）— 暖纸墨线视觉系统（Warm Paper & Crisp Ink, .lp-*）
+   参考极简编辑出版风与手绘墨水线条美学，亮/暗双主题精致适配
+   ========================================================================== */
+
+.lp-root {
+  --lp-paper: #fbfaf7;
+  --lp-art: #fbfaf7;
+  --lp-card: #ffffff;
+  --lp-ink: #111111;
+  --lp-ink-inv: #fbfaf7;
+  --lp-ink-2: #3b3a36;
+  --lp-muted: #6b6a66;
+  --lp-subtle: #f0eee8;
+  --lp-line: #e6e3da;
+  --lp-line-strong: #d2cfc6;
+  --lp-blue: #0a84ff;
+  --lp-blue-deep: #0066cc;
+  --lp-blue-soft: rgba(10, 132, 255, 0.1);
+  --lp-blue-glow: rgba(10, 132, 255, 0.12);
+  --lp-blue-border: rgba(10, 132, 255, 0.38);
+  --lp-dot-red: #d95040;
+  --lp-dot-amber: #cc8b18;
+  --lp-dot-green: #2c8a56;
+  --lp-header-bg: rgba(251, 250, 247, 0.86);
+
+  --lp-font-serif: "EB Garamond", "Newsreader", "Source Serif 4", "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+  --lp-font-sans: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --lp-font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, "Noto Sans Mono CJK SC", monospace;
+
+  min-height: 100vh;
+  background-color: var(--lp-paper);
+  color: var(--lp-ink);
+  font-family: var(--lp-font-sans);
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+
+.dark .lp-root {
+  --lp-paper: #161513;
+  --lp-art: #191714;
+  --lp-card: #201e1b;
+  --lp-ink: #ece9e1;
+  --lp-ink-inv: #161513;
+  --lp-ink-2: #cbc6bb;
+  --lp-muted: #a8a399;
+  --lp-subtle: #282521;
+  --lp-line: #2e2b26;
+  --lp-line-strong: #46423a;
+  --lp-blue: #3b9eff;
+  --lp-blue-deep: #1b6fc4;
+  --lp-blue-soft: rgba(59, 158, 255, 0.14);
+  --lp-blue-glow: rgba(59, 158, 255, 0.1);
+  --lp-blue-border: rgba(59, 158, 255, 0.42);
+  --lp-dot-red: #f06e60;
+  --lp-dot-amber: #e2b14a;
+  --lp-dot-green: #5dc283;
+  --lp-header-bg: rgba(22, 21, 19, 0.86);
+}
+
+.lp-root ::selection {
+  background: var(--lp-blue-soft);
+  color: var(--lp-ink);
+}
+
+.lp-serif {
+  font-family: var(--lp-font-serif);
+}
+
+.lp-mono {
+  font-family: var(--lp-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.lp-container {
+  width: 100%;
+  max-width: 1080px;
+  margin: 0 auto;
+  padding-inline: 20px;
+}
+
+@media (min-width: 640px) {
+  .lp-container {
+    padding-inline: 28px;
+  }
+}
+
+.lp-section {
+  padding-top: 64px;
+}
+
+@media (min-width: 768px) {
+  .lp-section {
+    padding-top: 104px;
+  }
+}
+
+/* 56px 粘性毛玻璃顶栏 */
+.lp-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: 56px;
+  background: var(--lp-header-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--lp-line);
+}
+
+/* 干脆胶囊按钮（实心墨黑 / 描边透明） */
+.lp-btn-ink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 9999px;
+  background: var(--lp-ink);
+  color: var(--lp-ink-inv);
+  border: 2px solid var(--lp-ink);
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  transition: transform 160ms var(--ease-editorial), opacity 160ms ease;
+  cursor: pointer;
+}
+
+.lp-btn-ink:hover {
+  opacity: 0.88;
+  transform: translateY(-1px);
+}
+
+.lp-btn-ink:active {
+  transform: translateY(0) scale(0.985);
+}
+
+.lp-btn-ink:focus-visible {
+  outline: 2px solid var(--lp-blue);
+  outline-offset: 2px;
+}
+
+.lp-btn-outline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--lp-ink);
+  border: 1.5px solid var(--lp-ink);
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  transition: background-color 150ms ease, transform 160ms var(--ease-editorial);
+  cursor: pointer;
+}
+
+.lp-btn-outline:hover {
+  background: var(--lp-subtle);
+  transform: translateY(-1px);
+}
+
+.lp-btn-outline:active {
+  transform: translateY(0) scale(0.985);
+}
+
+.lp-btn-outline:focus-visible {
+  outline: 2px solid var(--lp-blue);
+  outline-offset: 2px;
+}
+
+/* 调侃金句签条 */
+.lp-note-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px 14px;
+  max-width: 100%;
+  padding: 9px 12px 9px 18px;
+  border-radius: 9999px;
+  background: var(--lp-card);
+  border: 1.5px dashed var(--lp-line-strong);
+  transition: border-color 180ms ease;
+}
+
+@media (max-width: 639px) {
+  .lp-note-strip {
+    border-radius: 18px;
+    padding: 12px 16px;
+  }
+}
+
+.lp-note-strip:hover {
+  border-color: var(--lp-ink);
+}
+
+.lp-fun-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 9999px;
+  background: var(--lp-subtle);
+  border: 1.5px solid var(--lp-line-strong);
+  color: var(--lp-ink);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 140ms var(--ease-editorial);
+  cursor: pointer;
+}
+
+.lp-fun-btn:hover:not(:disabled) {
+  background: var(--lp-ink);
+  border-color: var(--lp-ink);
+  color: var(--lp-ink-inv);
+}
+
+.lp-fun-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.lp-fun-btn[data-clicked='true'] {
+  background: var(--lp-blue-soft);
+  border-color: var(--lp-blue);
+  color: var(--lp-blue);
+  cursor: default;
+}
+
+.lp-fun-btn:disabled {
+  opacity: 0.9;
+  cursor: default;
+}
+
+.lp-fun-btn:focus-visible {
+  outline: 2px solid var(--lp-blue);
+  outline-offset: 2px;
+}
+
+/* 墨线卡片 & 128px 嵌入式微缩画框 */
+.lp-bento-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  border: 2px solid var(--lp-ink);
+  background: var(--lp-card);
+  padding: 14px 14px 18px;
+  transition: transform 200ms var(--ease-editorial), border-color 180ms ease;
+  text-decoration: none;
+  color: inherit;
+}
+
+.lp-bento-card:hover {
+  transform: translateY(-3px);
+}
+
+.lp-bento-card:focus-visible {
+  outline: 2px solid var(--lp-blue);
+  outline-offset: 3px;
+}
+
+.lp-art {
+  position: relative;
+  height: 128px;
+  width: 100%;
+  border-radius: 12px;
+  background: var(--lp-art);
+  border: 1.5px solid var(--lp-line);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 倾斜虚线标签云 */
+.lp-dashed-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  border: 1.5px dashed var(--lp-line-strong);
+  background: var(--lp-card);
+  color: var(--lp-ink);
+  font-family: var(--lp-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: transform 240ms var(--ease-editorial), border-color 200ms ease, color 200ms ease;
+}
+
+.lp-dashed-chip--blue {
+  border-color: var(--lp-blue);
+  color: var(--lp-blue);
+  background: var(--lp-blue-soft);
+}
+
+.lp-bento-card:hover .lp-dashed-chip--a {
+  transform: rotate(-4.5deg) translateY(-2px);
+}
+
+.lp-bento-card:hover .lp-dashed-chip--b {
+  transform: rotate(3.5deg) translateY(-2px);
+}
+
+.lp-bento-card:hover .lp-dashed-chip--c {
+  transform: rotate(-2deg) translateY(1px);
+}
+
+/* 叠层通知卡状态点 */
+.lp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   手绘墨水交互传送门（Hero 核心 SVG + 3D rotateY 推门 + 蓝光代码雨）
+   ========================================================================== */
+
+.lp-portal-trigger {
+  position: relative;
+  display: block;
+  width: min(86vw, 400px);
+  aspect-ratio: 400 / 340;
+  margin: 0 auto;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.lp-portal-trigger:focus-visible {
+  outline: 2px dashed var(--lp-blue);
+  outline-offset: 8px;
+  border-radius: 24px;
+}
+
+/* 门洞内的蓝光透视窗口（严格对齐 SVG 门洞内框坐标：x=130..270, y=64..266） */
+.lp-portal-aperture {
+  position: absolute;
+  left: 32.5%;
+  top: 18.82%;
+  width: 35%;
+  height: 59.41%;
+  border-radius: 50% 50% 2px 2px / 34.65% 34.65% 2px 2px;
+  overflow: hidden;
+  perspective: 920px;
+  background: linear-gradient(
+    180deg,
+    var(--lp-blue-deep) 0%,
+    var(--lp-blue) 52%,
+    color-mix(in srgb, var(--lp-blue) 78%, #ffffff) 100%
+  );
+}
+
+.dark .lp-portal-aperture {
+  background: linear-gradient(
+    180deg,
+    #0e3e78 0%,
+    var(--lp-blue-deep) 48%,
+    var(--lp-blue) 100%
+  );
+}
+
+/* 门内柔和纵深光线 */
+.lp-portal-glow {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 50% 35%, rgba(255, 255, 255, 0.36) 0%, transparent 62%);
+  opacity: 0.4;
+  transition: opacity 480ms var(--ease-editorial);
+  pointer-events: none;
+}
+
+.lp-portal-trigger.is-open .lp-portal-glow {
+  opacity: 1;
+}
+
+/* 门内等宽技术字符雨 */
+@keyframes lp-rain-fall {
+  from {
+    transform: translateY(-50%);
+  }
+  to {
+    transform: translateY(0%);
+  }
+}
+
+.lp-portal-rain {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 0 6px;
+  opacity: 0.32;
+  transition: opacity 420ms var(--ease-editorial);
+  pointer-events: none;
+  mask-image: linear-gradient(to bottom, transparent, #000 18%, #000 84%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 18%, #000 84%, transparent);
+}
+
+.lp-portal-trigger.is-open .lp-portal-rain {
+  opacity: 0.92;
+}
+
+.lp-rain-col {
+  display: block;
+  justify-self: center;
+  align-self: start;
+  height: max-content;
+  font-family: var(--lp-font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.92);
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  white-space: nowrap;
+  animation: lp-rain-fall var(--rain-duration, 10s) linear infinite;
+  animation-delay: var(--rain-delay, 0s);
+  animation-play-state: paused;
+}
+
+.lp-rain-col > span {
+  display: inline;
+  padding-inline-end: 10px;
+}
+
+.lp-portal-trigger.is-open .lp-rain-col {
+  animation-play-state: running;
+}
+
+/* 门扉 3D 推开面板（左铰链，正角度向门内景推入避免裁切） */
+.lp-portal-door {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  transform: rotateY(0deg);
+  transform-style: preserve-3d;
+  transition: transform 680ms cubic-bezier(0.22, 1, 0.36, 1);
+  border-radius: 50% 50% 2px 2px / 34.65% 34.65% 2px 2px;
+  background: var(--lp-paper);
+  border: 2.4px solid var(--lp-ink);
+  box-shadow: inset -3px 0 0 rgba(17, 17, 17, 0.06);
+  backface-visibility: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 22px 10px 14px;
+}
+
+@media (min-width: 480px) {
+  .lp-portal-door {
+    padding: 28px 14px 20px;
+  }
+}
+
+.dark .lp-portal-door {
+  box-shadow: inset -3px 0 0 rgba(236, 233, 225, 0.08);
+}
+
+.lp-portal-trigger.is-open .lp-portal-door {
+  transform: rotateY(68deg);
+}
+
+/* 门板上的微妙虚线徽框与把手 */
+.lp-door-panel-line {
+  width: 72%;
+  flex: 1;
+  margin-top: 10px;
+  margin-bottom: 10px;
+  border-radius: 36px 36px 3px 3px;
+  border: 1.4px dashed var(--lp-line-strong);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.lp-door-knob {
+  position: absolute;
+  right: 12px;
+  top: 56%;
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background: var(--lp-ink);
+  box-shadow: 0 0 0 2px var(--lp-paper);
+}
+
+/* ==========================================================================
+   Section 2：左侧 5 步堆叠链路 Tab + 右侧底部淡出粗墨框预览窗
+   ========================================================================== */
+
+.lp-showcase-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 32px;
+  align-items: start;
+}
+
+@media (min-width: 900px) {
+  .lp-showcase-grid {
+    grid-template-columns: minmax(0, 1fr) 412px;
+    gap: 48px;
+  }
+}
+
+.lp-tab-item {
+  position: relative;
+  width: 100%;
+  text-align: left;
+  border-radius: 16px;
+  padding: 13px 17px;
+  background: var(--lp-art);
+  border: 1.5px solid var(--lp-line-strong);
+  color: var(--lp-muted);
+  transition:
+    background-color 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease,
+    transform 180ms var(--ease-editorial);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.lp-tab-item:hover:not([aria-selected="true"]) {
+  border-color: var(--lp-ink);
+  color: var(--lp-ink-2);
+}
+
+.lp-tab-item[aria-selected="true"] {
+  background: var(--lp-card);
+  border: 2px solid var(--lp-ink);
+  color: var(--lp-ink);
+}
+
+.lp-tab-item:focus-visible {
+  outline: 2px solid var(--lp-blue);
+  outline-offset: 2px;
+}
+
+@keyframes lp-tab-progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.lp-tab-progress-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2.5px;
+  width: 100%;
+  background: var(--lp-blue);
+  transform-origin: left center;
+  animation: lp-tab-progress 5.6s linear forwards;
+}
+
+.lp-tab-progress-bar.is-paused {
+  animation-play-state: paused;
+}
+
+/* 右侧粗墨框底部淡出视窗 */
+.lp-preview-frame {
+  position: relative;
+  width: 100%;
+  max-width: 424px;
+  margin-inline: auto;
+  border-radius: 34px 34px 0 0;
+  border: 3px solid var(--lp-ink);
+  border-bottom: 0;
+  background: var(--lp-card);
+  padding: 20px 20px 88px;
+  min-height: 516px;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 76px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 76px), transparent 100%);
+}
+
+@keyframes lp-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.lp-panel-enter {
+  animation: lp-panel-in 260ms var(--ease-editorial) both;
+}
+
+.lp-dashed-divider {
+  border: 0;
+  border-top: 1.5px dashed var(--lp-line-strong);
+  margin: 0;
+}
+
+/* ==========================================================================
+   Section 3：全宽边缘渐隐技术栈跑马灯
+   ========================================================================== */
+
+@keyframes lp-marquee-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+.lp-marquee-band {
+  border-top: 1.5px solid var(--lp-line);
+  border-bottom: 1.5px solid var(--lp-line);
+  padding: 22px 0;
+  overflow: hidden;
+  mask-image: linear-gradient(to right, transparent 0%, #000 11%, #000 89%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 11%, #000 89%, transparent 100%);
+}
+
+.lp-marquee-track {
+  display: flex;
+  align-items: center;
+  width: max-content;
+  animation: lp-marquee-scroll 38s linear infinite;
+}
+
+.lp-marquee-band:hover .lp-marquee-track {
+  animation-play-state: paused;
+}
+
+/* ==========================================================================
+   Section 4：编辑风全宽墨线手风琴（纯 CSS grid-template-rows 过渡）
+   ========================================================================== */
+
+.lp-faq-list {
+  border-top: 1.5px solid var(--lp-line-strong);
+}
+
+.lp-faq-item {
+  border-bottom: 1.5px solid var(--lp-line-strong);
+}
+
+.lp-faq-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 22px 4px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--lp-ink);
+  cursor: pointer;
+  transition: color 150ms ease;
+}
+
+.lp-faq-trigger:hover {
+  color: var(--lp-ink-2);
+}
+
+.lp-faq-trigger:focus-visible {
+  outline: 2px solid var(--lp-blue);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+.lp-faq-plus {
+  font-family: var(--lp-font-mono);
+  font-size: 22px;
+  line-height: 1;
+  font-weight: 400;
+  color: var(--lp-ink);
+  flex-shrink: 0;
+  transition: transform 240ms var(--ease-editorial), color 180ms ease;
+  display: inline-block;
+}
+
+.lp-faq-item[data-open="true"] .lp-faq-plus {
+  transform: rotate(45deg);
+  color: var(--lp-blue);
+}
+
+.lp-faq-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 280ms var(--ease-editorial);
+}
+
+.lp-faq-item[data-open="true"] .lp-faq-panel {
+  grid-template-rows: 1fr;
+}
+
+.lp-faq-panel-inner {
+  overflow: hidden;
+}
+
+/* ==========================================================================
+   Section 5：柔光居中 Closing CTA
+   ========================================================================== */
+
+.lp-closing-glow {
+  position: relative;
+  isolation: isolate;
+}
+
+.lp-closing-glow::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 44%;
+  transform: translate(-50%, -50%);
+  width: min(92vw, 680px);
+  height: 360px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, var(--lp-blue-glow) 0%, transparent 70%);
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* 尊重系统减少动态效果偏好 */
+@media (prefers-reduced-motion: reduce) {
+  .lp-rain-col,
+  .lp-tab-progress-bar,
+  .lp-panel-enter,
+  .lp-marquee-track {
+    animation: none !important;
+  }
+
+  .lp-portal-door,
+  .lp-portal-glow,
+  .lp-portal-rain,
+  .lp-faq-panel,
+  .lp-faq-plus,
+  .lp-bento-card,
+  .lp-dashed-chip,
+  .lp-btn-ink,
+  .lp-btn-outline {
+    transition: none !important;
   }
 }

@@ -3,14 +3,6 @@ export interface ApiResponse<T> {
   message?: string
 }
 
-export interface PageResponse<T> {
-  content: T[]
-  totalElements: number
-  totalPages: number
-  size: number
-  number: number
-}
-
 // Auth
 export interface LoginRequest {
   email: string
@@ -77,22 +69,38 @@ export interface GenerateDemoRequest {
   topK?: number
   retrievalSource?: 'none' | 'rag' | 'wiki' | 'auto'
   skillId?: string
+  /** 显式开启全库精读 CAG（仅 0 < totalTokens <= 48000 时可用，默认 false） */
+  cagMode?: boolean
 }
 
-/** Demo 生成过程中的检索溯源条目（RAG 分块或 Wiki 页面） */
+export type DemoSourceType = 'rag' | 'wiki' | 'knowledge_link'
+
+/** Demo 生成过程中的检索溯源条目（RAG 分块、Wiki 页面或框架知识链接） */
 export interface DemoSourceItem {
-  sourceType: 'rag' | 'wiki'
+  sourceType: DemoSourceType
   title: string
   snippet: string
   score?: number
+  /** 独立通道分值（P2-T04 四分值解耦） */
+  bm25Score?: number
+  vectorScore?: number
+  rrfScore?: number
+  rerankScore?: number
+  scoreChannel?: 'RERANK' | 'VECTOR' | 'BM25' | 'RRF' | string
+  /** 章节面包屑路径（如 android-viewmodel.md > SavedStateHandle） */
+  headingPath?: string
+  sectionId?: string
+  nodeId?: string
   /** Wiki 页面路径（用于跳转 /wiki?path=...） */
   pagePath?: string
-  /** Wiki 实体/概念/来源分类 */
+  /** Wiki 实体/概念/来源分类 或 知识链接所属框架 */
   category?: string
   /** RAG 文档文件名 */
   filename?: string
+  /** 外部知识链接 URL（仅 http/https） */
+  url?: string
   /** 兼容后端可能返回的 type 字段 */
-  type?: 'rag' | 'wiki'
+  type?: DemoSourceType
 }
 
 export interface Demo {
@@ -178,6 +186,33 @@ export interface SkillSuggestion {
 }
 
 // Knowledge Base
+export interface KbTocNode {
+  nodeId: string
+  parentNodeId?: string | null
+  headingLevel?: number
+  title: string
+  headingPath?: string
+  sectionOrder?: number
+  tokenCount?: number
+  hasCode?: boolean
+  children?: KbTocNode[]
+}
+
+export interface KbSectionDetail {
+  id?: string
+  kbId?: string
+  docId?: string
+  nodeId: string
+  parentNodeId?: string | null
+  headingLevel?: number
+  title?: string
+  headingPath?: string
+  sectionOrder?: number
+  tokenCount?: number
+  hasCode?: boolean
+  content: string
+}
+
 export interface KnowledgeBase {
   id: string
   name: string
@@ -185,6 +220,10 @@ export interface KnowledgeBase {
   documentCount?: number
   embeddingModel?: string
   sortOrder?: number
+  /** 全库已就绪文档总 Token 数（用于 CAG <=48K 门控与体量提示） */
+  totalTokens?: number
+  /** 知识库内容版本哈希（变更时刷新，用于缓存失效与展示） */
+  versionHash?: string
   createdAt: string
   updatedAt: string
 }
@@ -200,6 +239,8 @@ export interface KbDocument {
   errorMessage?: string
   warningMessage?: string
   chunkCount?: number
+  totalTokens?: number
+  tocTree?: KbTocNode[]
   createdAt: string
 }
 
@@ -217,7 +258,18 @@ export interface KbChunkSearchResult {
   chunkIndex: number
   content: string
   score: number
+  sectionId?: string
+  nodeId?: string
+  headingPath?: string
+  bm25Score?: number
+  vectorScore?: number
+  rrfScore?: number
+  rerankScore?: number
+  scoreChannel?: string
 }
+
+/** Wiki 实体派生状态（严格只显不藏） */
+export type WikiEntityStatus = 'active' | 'deprecated' | 'conflicting'
 
 // AI Config
 export interface AiConfig {
@@ -227,6 +279,8 @@ export interface AiConfig {
   apiKeyMasked: string
   baseUrl: string
   model: string
+  /** 该配置下绑定的全部模型 ID 列表（始终包含当前 model） */
+  models?: string[]
   maxTokens: number
   isActive?: boolean
 }
@@ -238,7 +292,17 @@ export interface AiConfigRequest {
   apiKey: string
   baseUrl: string
   model: string
+  models?: string[]
   maxTokens?: number
+}
+
+export interface AiConfigTestResult {
+  success: boolean
+  message: string
+  usageReported?: boolean | null
+  kvCacheFieldSupported?: boolean | null
+  kvCacheFieldName?: string | null
+  kvCacheHint?: string | null
 }
 
 export interface ProviderInfo {
@@ -329,6 +393,8 @@ export interface RagMetric {
   mergedCount?: number
   /** 是否经过 Reranker 精排（V22 起记录） */
   rerankUsed?: boolean
+  /** 本次检索最高 Rerank 得分（V26 起记录） */
+  maxRerankScore?: number
   retrievalMs: number
   toolCallCount: number
   createdAt: string

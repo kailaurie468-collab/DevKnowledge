@@ -1,10 +1,40 @@
 import { useState, type FormEvent } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { FiArrowLeft, FiEye, FiEyeOff } from 'react-icons/fi'
 import { useAuthStore } from '@/stores/authStore'
 import { useNotify } from '@/stores/notify'
 import { ThemeToggle } from '@/components/effects/ThemeToggle'
 import { Button } from '@/components/ui/Button'
+
+/** 解析并校验登录成功后的站内回跳路径，阻断外部协议与 // 开放重定向 */
+export function resolvePostLoginRedirect(
+  stateFrom: unknown,
+  redirectParam: string | null
+): string {
+  let candidate = ''
+  if (typeof stateFrom === 'string') {
+    candidate = stateFrom.trim()
+  } else if (stateFrom && typeof stateFrom === 'object') {
+    const loc = stateFrom as { pathname?: unknown; search?: unknown; hash?: unknown }
+    if (typeof loc.pathname === 'string') {
+      const search = typeof loc.search === 'string' ? loc.search : ''
+      const hash = typeof loc.hash === 'string' ? loc.hash : ''
+      candidate = `${loc.pathname}${search}${hash}`.trim()
+    }
+  }
+  if (!candidate && typeof redirectParam === 'string') {
+    candidate = redirectParam.trim()
+  }
+  if (
+    candidate.startsWith('/') &&
+    !candidate.startsWith('//') &&
+    !candidate.startsWith('/\\') &&
+    !candidate.startsWith('/login')
+  ) {
+    return candidate
+  }
+  return '/workspace'
+}
 
 export function LoginPage() {
   const [email, setEmail] = useState('')
@@ -15,8 +45,15 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
   const navigate = useNavigate()
+  const location = useLocation()
+  const [searchParams] = useSearchParams()
   const { login, register } = useAuthStore()
   const { notify } = useNotify()
+
+  const redirectTarget = resolvePostLoginRedirect(
+    (location.state as { from?: unknown } | null)?.from,
+    searchParams.get('redirect')
+  )
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -27,7 +64,7 @@ export function LoginPage() {
       } else {
         await login(email, password, remember)
       }
-      navigate('/workspace')
+      navigate(redirectTarget, { replace: true })
     } catch (err) {
       notify(err instanceof Error ? err.message : '发生错误', 'error')
     } finally {

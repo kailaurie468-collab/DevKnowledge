@@ -1,12 +1,14 @@
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
-import { Layout } from '@/components/layout/Layout'
 import { NotifyProvider } from '@/stores/notify'
 import { ClientErrorReporter } from '@/components/ClientErrorReporter'
 // 确保在直接访问 /login 等独立路由时也能尽早初始化亮/暗主题 class
 import '@/stores/themeStore'
 
-// 路由级按需懒加载，显著降低首屏 JS 体积（并隔离 WikiGraph3D / three 依赖）
+// 壳布局与全路由按需懒加载：访问 / 或 /login 时无需下载 Sidebar / Header / GuidedTour / driver.js
+const Layout = lazy(() =>
+  import('@/components/layout/Layout').then((m) => ({ default: m.Layout }))
+)
 const LandingPage = lazy(() =>
   import('@/pages/LandingPage').then((m) => ({ default: m.LandingPage }))
 )
@@ -15,6 +17,9 @@ const KnowledgePage = lazy(() =>
   import('@/pages/KnowledgePage').then((m) => ({ default: m.KnowledgePage }))
 )
 const DemoPage = lazy(() => import('@/pages/DemoPage').then((m) => ({ default: m.DemoPage })))
+const ConversationPage = lazy(() =>
+  import('@/pages/ConversationPage').then((m) => ({ default: m.ConversationPage }))
+)
 const SkillsPage = lazy(() =>
   import('@/pages/SkillsPage').then((m) => ({ default: m.SkillsPage }))
 )
@@ -66,6 +71,7 @@ export default function App() {
                 <Route path="/workspace" element={<HomePage />} />
                 <Route path="/knowledge" element={<KnowledgePage />} />
                 <Route path="/demos" element={<DemoPage />} />
+                <Route path="/conversations" element={<ConversationPage />} />
                 <Route path="/skills" element={<SkillsPage />} />
                 <Route path="/kb" element={<KbPage />} />
                 <Route path="/wiki" element={<WikiPage />} />

@@ -1,4 +1,5 @@
 import { api } from './client'
+import type { WikiEntityStatus } from '@/types/api'
 import type {
   WikiUploadResponse,
   WikiIndexEntry,
@@ -6,6 +7,13 @@ import type {
   WikiLintResult,
   WikiFailedDocument,
 } from '@/types/wiki'
+
+/** 扩展 PG 单主 Wiki 派生元信息（不修改 types/wiki.ts） */
+export type WikiPageEntry = WikiIndexEntry & {
+  versionTag?: string
+  status?: WikiEntityStatus | string
+  stale?: boolean
+}
 
 export const wikiApi = {
   /**
@@ -30,7 +38,7 @@ export const wikiApi = {
    * 获取页面列表
    */
   getPages: (category?: string) => {
-    return api.get<WikiIndexEntry[]>(
+    return api.get<WikiPageEntry[]>(
       '/wiki/pages',
       category ? { category } : undefined
     )
@@ -65,7 +73,13 @@ export const wikiApi = {
   lint: () => api.post<WikiLintResult>('/wiki/lint'),
 
   /**
-   * 从知识库导入已就绪文档到 Wiki（后端校验归属并读取库内正文，不透传正文参数）
+   * 显式将知识库文档编译入 Wiki（POST /api/wiki/compile/{kbDocId}）
+   */
+  compileFromKb: (kbDocId: string) =>
+    api.post<WikiUploadResponse>(`/wiki/compile/${encodeURIComponent(kbDocId)}`),
+
+  /**
+   * 从知识库导入已就绪文档到 Wiki（兼容旧别名端点）
    */
   importFromKb: (kbDocId: string) =>
     api.post<WikiUploadResponse>(`/wiki/import/${encodeURIComponent(kbDocId)}`),

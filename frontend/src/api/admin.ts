@@ -101,8 +101,35 @@ export interface AdminPageResponse<T> {
   hasPrevious: boolean
 }
 
+export interface AdminModuleTokenUsage {
+  module: string
+  callCount: number
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  cachedTokens: number
+  actualTokens: number
+  estimatedTokens: number
+}
+
+export interface AdminTokenUsageSummary {
+  totalTokens: number
+  llmTokens: number
+  promptTokens: number
+  completionTokens: number
+  cachedTokens: number
+  actualTokens: number
+  estimatedTokens: number
+  callCount: number
+  actualCalls: number
+  estimatedCalls: number
+  embeddingTokens: number
+  byModule: AdminModuleTokenUsage[]
+}
+
 export const adminApi = {
   overview: () => api.get<AdminOverview>('/admin/overview'),
+  tokenUsage: () => api.get<AdminTokenUsageSummary>('/admin/token-usage'),
   traces: (page = 1, size = 20, options?: { filter?: TraceFilter; keyword?: string; slowMs?: number }) =>
     api.get<AdminPageResponse<AdminRequestTrace>>('/admin/traces', {
       page: String(page),

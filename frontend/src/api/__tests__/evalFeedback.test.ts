@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { buildEvalFeedbackPayload, evalFeedbackApi } from '@/api/evalFeedback'
+import { buildEvalFeedbackPayload, evalFeedbackApi, routerPrototypeApi } from '@/api/evalFeedback'
 import { api } from '@/api/client'
 
 describe('evalFeedback API 契约与表单组装', () => {
@@ -123,5 +123,43 @@ describe('evalFeedback API 契约与表单组装', () => {
       exportedCount: 2,
       filename: 'golden-prod-badcases.jsonl',
     })
+  })
+
+  it('routerPrototypeApi 准确调用动态路由原型概览、新增、启停与删除端点', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValueOnce({
+      builtInCounts: { direct_llm: 23 },
+      activeCounts: { direct_llm: 24 },
+      dynamicPrototypes: [],
+      cachedEmbeddingModels: 1,
+    })
+    await routerPrototypeApi.getOverview('direct_llm')
+    expect(getSpy).toHaveBeenCalledWith('/admin/router-prototypes', { target: 'direct_llm' })
+
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({
+      id: 'proto-1',
+      target: 'direct_llm',
+      utterance: '解释一下前缀提示词缓存复用原理',
+      enabled: true,
+      sourceInboxId: 'inbox-1',
+      createdAt: '2026-12-28T00:00:00Z',
+    })
+    await routerPrototypeApi.create({
+      target: 'direct_llm',
+      utterance: '解释一下前缀提示词缓存复用原理',
+      sourceInboxId: 'inbox-1',
+    })
+    expect(postSpy).toHaveBeenCalledWith('/admin/router-prototypes', {
+      target: 'direct_llm',
+      utterance: '解释一下前缀提示词缓存复用原理',
+      sourceInboxId: 'inbox-1',
+    })
+
+    const patchSpy = vi.spyOn(api, 'patch').mockResolvedValueOnce({ id: 'proto-1', enabled: false })
+    await routerPrototypeApi.toggle('proto-1', false)
+    expect(patchSpy).toHaveBeenCalledWith('/admin/router-prototypes/proto-1', { enabled: false })
+
+    const deleteSpy = vi.spyOn(api, 'delete').mockResolvedValueOnce(undefined)
+    await routerPrototypeApi.remove('proto-1')
+    expect(deleteSpy).toHaveBeenCalledWith('/admin/router-prototypes/proto-1')
   })
 })

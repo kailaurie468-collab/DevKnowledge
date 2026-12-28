@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Navigate, NavLink, Route, Routes } from 'react-router-dom'
+import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import { AdminEvalInboxTab } from '@/components/admin/AdminEvalInboxTab'
 import { AdminFeedbackSection } from '@/components/admin/AdminFeedbackSection'
 import { AdminOverviewSection } from '@/components/admin/AdminOverviewSection'
@@ -22,6 +22,7 @@ const ADMIN_TABS = [
  * 后端邮箱白名单仍作为最终强鉴权，收到 403 同样由壳层单次提示并弹回工作台。
  */
 export function AdminPage() {
+  const location = useLocation()
   const { isAuthenticated, user, isLoading, loadProfile } = useAuthStore()
   const { notify } = useNotify()
   const [accessDenied, setAccessDenied] = useState(false)
@@ -51,7 +52,7 @@ export function AdminPage() {
   }, [isForbidden, notify])
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace />
+    return <Navigate to="/login" state={{ from: location.pathname + location.search }} replace />
   }
 
   if (isForbidden) {

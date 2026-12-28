@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError } from '@/api/client'
 import { useDemoStore } from '@/stores/demoStore'
 import { reportClientError } from '@/utils/errorReporting'
-import type { DemoSourceItem } from '@/types/api'
+import type { DemoSourceItem, DemoSourceType } from '@/types/api'
 
 export interface SSEChunk {
   event: string
@@ -32,7 +32,39 @@ const EMPTY_SOURCES: DemoSourceItem[] = []
 /** 模块级保存跨页存活的 Demo 流 AbortController，避免 DemoPage 重挂载后 cancel 失效 */
 let activeDemoController: AbortController | null = null
 
-/** 容错解析后端下发的 event: sources JSON 列表，兼容 sourceType 与 type 字段 */
+/** 仅放行 http / https 外链协议，拦截 javascript: / data: 等伪协议 */
+export function sanitizeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return trimmed
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+/** 从 metadata 控制帧解析后端成功落库的 demoId */
+export function extractMetadataDemoId(raw: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      const demoId = (parsed as { demoId?: unknown }).demoId
+      if (typeof demoId === 'string' && demoId.trim()) {
+        return demoId.trim()
+      }
+    }
+  } catch {
+    // 非 JSON 控制帧（如 [DONE]），忽略即可
+  }
+  return null
+}
+
+/** 容错解析后端下发的 event: sources JSON 列表，保留 knowledge_link 类型与安全 http/https 外链 */
 export function parseSourcesChunk(raw: string): DemoSourceItem[] | null {
   try {
     const parsed: unknown = JSON.parse(raw)
@@ -44,23 +76,69 @@ export function parseSourcesChunk(raw: string): DemoSourceItem[] | null {
       const rawType = record.sourceType ?? record.type
       const pagePath = typeof record.pagePath === 'string' ? record.pagePath : undefined
       const filename = typeof record.filename === 'string' ? record.filename : undefined
-      const sourceType: 'rag' | 'wiki' =
-        rawType === 'wiki' || rawType === 'rag'
-          ? rawType
-          : pagePath
-            ? 'wiki'
-            : 'rag'
+      const url = sanitizeHttpUrl(record.url)
+
+      let sourceType: DemoSourceType
+      if (rawType === 'wiki' || rawType === 'rag' || rawType === 'knowledge_link') {
+        sourceType = rawType
+      } else if (rawType === 'wiki_graph') {
+        sourceType = 'wiki'
+      } else if (rawType === 'kb_rag' || rawType === 'exact_kb_lexical') {
+        sourceType = 'rag'
+      } else if (pagePath) {
+        sourceType = 'wiki'
+      } else if (url) {
+        sourceType = 'knowledge_link'
+      } else {
+        sourceType = 'rag'
+      }
+
       const title =
         typeof record.title === 'string' && record.title.trim()
           ? record.title
-          : filename || pagePath || '参考来源'
+          : filename || pagePath || url || '参考来源'
       const snippet =
         typeof record.snippet === 'string'
           ? record.snippet
           : typeof record.summary === 'string'
             ? record.summary
             : ''
-      const score = typeof record.score === 'number' ? record.score : undefined
+      const score =
+        typeof record.score === 'number' && Number.isFinite(record.score)
+          ? record.score
+          : undefined
+      const bm25Score =
+        typeof record.bm25Score === 'number' && Number.isFinite(record.bm25Score)
+          ? record.bm25Score
+          : undefined
+      const vectorScore =
+        typeof record.vectorScore === 'number' && Number.isFinite(record.vectorScore)
+          ? record.vectorScore
+          : undefined
+      const rrfScore =
+        typeof record.rrfScore === 'number' && Number.isFinite(record.rrfScore)
+          ? record.rrfScore
+          : undefined
+      const rerankScore =
+        typeof record.rerankScore === 'number' && Number.isFinite(record.rerankScore)
+          ? record.rerankScore
+          : undefined
+      const scoreChannel =
+        typeof record.scoreChannel === 'string' && record.scoreChannel.trim()
+          ? record.scoreChannel
+          : undefined
+      const headingPath =
+        typeof record.headingPath === 'string' && record.headingPath.trim()
+          ? record.headingPath
+          : undefined
+      const sectionId =
+        typeof record.sectionId === 'string' && record.sectionId.trim()
+          ? record.sectionId
+          : undefined
+      const nodeId =
+        typeof record.nodeId === 'string' && record.nodeId.trim()
+          ? record.nodeId
+          : undefined
       const category = typeof record.category === 'string' ? record.category : undefined
       items.push({
         sourceType,
@@ -68,9 +146,18 @@ export function parseSourcesChunk(raw: string): DemoSourceItem[] | null {
         title,
         snippet,
         score,
+        ...(bm25Score !== undefined ? { bm25Score } : {}),
+        ...(vectorScore !== undefined ? { vectorScore } : {}),
+        ...(rrfScore !== undefined ? { rrfScore } : {}),
+        ...(rerankScore !== undefined ? { rerankScore } : {}),
+        ...(scoreChannel ? { scoreChannel } : {}),
+        ...(headingPath ? { headingPath } : {}),
+        ...(sectionId ? { sectionId } : {}),
+        ...(nodeId ? { nodeId } : {}),
         pagePath,
         category,
         filename,
+        ...(url ? { url } : {}),
       })
     }
     return items
@@ -83,14 +170,35 @@ function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError'
 }
 
+function isTextChunk(event: string): boolean {
+  return event === 'text' || event === 'message'
+}
+
 /**
- * 全局 Demo SSE Hook（使用 useDemoStore，跨页切走不中断且保留输出/事件/溯源）
+ * 合并连续相邻的 thought 增量事件，避免思考模型（如 deepseek-v4-flash / reasoner）
+ * 数千次 token 级 thought 帧引发 O(N²) 数组浅拷贝与前端渲染卡顿。
+ */
+export function appendCoalescedEvent(events: SSEChunk[], chunk: SSEChunk): SSEChunk[] {
+  if (chunk.event === 'thought' && events.length > 0) {
+    const last = events[events.length - 1]
+    if (last.event === 'thought') {
+      const next = events.slice(0, -1)
+      next.push({ event: 'thought', data: last.data + chunk.data })
+      return next
+    }
+  }
+  return [...events, chunk]
+}
+
+/**
+ * 全局 Demo SSE Hook（使用 useDemoStore，跨页切走不中断且保留输出/事件/溯源/demoId）
  */
 function useDemoScopedSSE(enabled: boolean) {
   const isStreaming = useDemoStore((s) => (enabled ? s.isStreaming : false))
   const output = useDemoStore((s) => (enabled ? s.output : ''))
   const events = useDemoStore((s) => (enabled ? s.events : EMPTY_EVENTS))
   const sources = useDemoStore((s) => (enabled ? s.sources : EMPTY_SOURCES))
+  const lastEventIsText = useDemoStore((s) => (enabled ? s.lastEventIsText : false))
 
   // 记录当前组件挂载态：卸载时只停止触发页面回调（防泄漏），不误杀跨页 Demo 流
   const mountedRef = useRef(true)
@@ -124,16 +232,24 @@ function useDemoScopedSSE(enabled: boolean) {
       for await (const chunk of generatorFn(controller.signal)) {
         if (controller.signal.aborted) break
 
-        if (chunk.event === 'text' || chunk.event === 'message') {
+        if (isTextChunk(chunk.event)) {
+          // 文本增量只追加到 output 并标记末事件为文本，不再全量浅拷贝 events 数组（消除 O(N^2)）
           useDemoStore.getState().appendOutput(chunk.data)
-        } else if (chunk.event === 'sources') {
-          const parsedSources = parseSourcesChunk(chunk.data)
-          if (parsedSources) {
-            useDemoStore.getState().setSources(parsedSources)
+        } else {
+          if (chunk.event === 'sources') {
+            const parsedSources = parseSourcesChunk(chunk.data)
+            if (parsedSources) {
+              useDemoStore.getState().setSources(parsedSources)
+            }
+          } else if (chunk.event === 'metadata' || chunk.event === 'done') {
+            const demoId = extractMetadataDemoId(chunk.data)
+            if (demoId) {
+              useDemoStore.getState().setLatestGeneratedDemoId(demoId)
+            }
           }
+          useDemoStore.getState().addEvent(chunk)
         }
 
-        useDemoStore.getState().addEvent(chunk)
         if (mountedRef.current) {
           onChunk?.(chunk)
         }
@@ -188,7 +304,7 @@ function useDemoScopedSSE(enabled: boolean) {
     useDemoStore.getState().reset()
   }, [])
 
-  return { isStreaming, output, events, sources, stream, cancel, reset }
+  return { isStreaming, output, events, sources, lastEventIsText, stream, cancel, reset }
 }
 
 /**
@@ -199,9 +315,11 @@ export function useLocalSSE() {
   const [output, setOutput] = useState('')
   const [events, setEvents] = useState<SSEChunk[]>([])
   const [sources, setSources] = useState<DemoSourceItem[]>([])
+  const [lastEventIsText, setLastEventIsText] = useState(false)
 
   const abortRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
+  const lastEventIsTextRef = useRef(false)
 
   useEffect(() => {
     mountedRef.current = true
@@ -228,6 +346,8 @@ export function useLocalSSE() {
     abortRef.current = controller
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
 
+    lastEventIsTextRef.current = false
+    setLastEventIsText(false)
     setOutput('')
     setEvents([])
     setSources([])
@@ -237,16 +357,26 @@ export function useLocalSSE() {
       for await (const chunk of generatorFn(controller.signal)) {
         if (controller.signal.aborted || !mountedRef.current) break
 
-        if (chunk.event === 'text' || chunk.event === 'message') {
+        if (isTextChunk(chunk.event)) {
           setOutput((prev) => prev + chunk.data)
-        } else if (chunk.event === 'sources') {
-          const parsedSources = parseSourcesChunk(chunk.data)
-          if (parsedSources) {
-            setSources(parsedSources)
+          if (!lastEventIsTextRef.current) {
+            lastEventIsTextRef.current = true
+            setLastEventIsText(true)
           }
+        } else {
+          if (lastEventIsTextRef.current) {
+            lastEventIsTextRef.current = false
+            setLastEventIsText(false)
+          }
+          if (chunk.event === 'sources') {
+            const parsedSources = parseSourcesChunk(chunk.data)
+            if (parsedSources) {
+              setSources(parsedSources)
+            }
+          }
+          setEvents((prev) => appendCoalescedEvent(prev, chunk))
         }
 
-        setEvents((prev) => [...prev, chunk])
         onChunk?.(chunk)
       }
 
@@ -301,6 +431,8 @@ export function useLocalSSE() {
       abortRef.current = null
     }
     if (mountedRef.current) {
+      lastEventIsTextRef.current = false
+      setLastEventIsText(false)
       setIsStreaming(false)
       setOutput('')
       setEvents([])
@@ -308,7 +440,7 @@ export function useLocalSSE() {
     }
   }, [])
 
-  return { isStreaming, output, events, sources, stream, cancel, reset }
+  return { isStreaming, output, events, sources, lastEventIsText, stream, cancel, reset }
 }
 
 /**

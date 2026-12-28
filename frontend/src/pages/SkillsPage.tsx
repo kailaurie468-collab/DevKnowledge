@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   FiAlertTriangle,
   FiArrowUpRight,
@@ -40,6 +40,16 @@ import type {
 
 type SkillsTab = 'mine' | 'extract' | 'suggested'
 
+const SKILL_EXTRACT_DRAFT_KEY = 'devknowledge.skills.extractDraft'
+
+function readSkillExtractDraft(): string {
+  try {
+    return sessionStorage.getItem(SKILL_EXTRACT_DRAFT_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
 const EXTRACT_CATEGORY_OPTIONS = [
   { value: '', label: '自动推断分类' },
   ...SKILL_CATEGORIES.map((cat) => ({
@@ -71,6 +81,8 @@ export function SkillsPage() {
   const { isAuthenticated } = useAuthStore()
   const { notify } = useNotify()
   const navigate = useNavigate()
+  const location = useLocation()
+  const loginReturnFrom = location.pathname + location.search
 
   const [tab, setTab] = useState<SkillsTab>('mine')
 
@@ -88,7 +100,7 @@ export function SkillsPage() {
   const [deleting, setDeleting] = useState(false)
 
   // 「AI 提取」隔离流（严格使用 useLocalSSE，不干扰 DemoPage）
-  const [description, setDescription] = useState('')
+  const [description, setDescription] = useState<string>(() => readSkillExtractDraft())
   const [extractCategory, setExtractCategory] = useState('')
   const [savedSkillId, setSavedSkillId] = useState<string | null>(null)
   const [extractWarning, setExtractWarning] = useState<string | null>(null)
@@ -264,6 +276,20 @@ export function SkillsPage() {
   // AI 流式提取 Skill（监听 saved / warning / error / done）
   const handleExtract = async () => {
     if (!description.trim() || isStreaming) return
+    if (!isAuthenticated) {
+      try {
+        sessionStorage.setItem(SKILL_EXTRACT_DRAFT_KEY, description)
+      } catch {
+        // 忽略存储异常
+      }
+      notify('请先登录后再提取 Skill，当前描述已为你保留', 'info')
+      return
+    }
+    try {
+      sessionStorage.removeItem(SKILL_EXTRACT_DRAFT_KEY)
+    } catch {
+      // 忽略存储异常
+    }
     reset()
     setSavedSkillId(null)
     setExtractWarning(null)
@@ -336,7 +362,7 @@ export function SkillsPage() {
   // 智能推荐操作
   const handleRefreshSuggestions = async () => {
     if (!isAuthenticated) {
-      navigate('/login')
+      navigate('/login', { state: { from: loginReturnFrom } })
       return
     }
     setRefreshing(true)
@@ -353,7 +379,7 @@ export function SkillsPage() {
 
   const handleAcceptSuggestion = async (id: string) => {
     if (!isAuthenticated) {
-      navigate('/login')
+      navigate('/login', { state: { from: loginReturnFrom } })
       return
     }
     try {
@@ -373,7 +399,7 @@ export function SkillsPage() {
 
   const handleDismissSuggestion = async (id: string) => {
     if (!isAuthenticated) {
-      navigate('/login')
+      navigate('/login', { state: { from: loginReturnFrom } })
       return
     }
     try {
@@ -387,7 +413,7 @@ export function SkillsPage() {
 
   const handleUpdateSuggestion = async (id: string, data: Partial<SkillSuggestion>) => {
     if (!isAuthenticated) {
-      navigate('/login')
+      navigate('/login', { state: { from: loginReturnFrom } })
       return
     }
     try {
@@ -438,7 +464,7 @@ export function SkillsPage() {
           onClick={() => {
             if (!isAuthenticated) {
               notify('请先登录后再创建 Skill', 'info')
-              navigate('/login')
+              navigate('/login', { state: { from: loginReturnFrom } })
               return
             }
             setCreateModalOpen(true)
@@ -515,7 +541,11 @@ export function SkillsPage() {
                 你可以手动编排工程步骤或使用 AI 提取工作流，并在 Demo 生成时随时挂载复用。
               </p>
               <div className="pt-1">
-                <Button variant="primary" size="md" onClick={() => navigate('/login')}>
+                <Button
+                  variant="primary"
+                  size="md"
+                  onClick={() => navigate('/login', { state: { from: loginReturnFrom } })}
+                >
                   前往登录
                 </Button>
               </div>
@@ -697,6 +727,30 @@ export function SkillsPage() {
                 描述你反复执行的一类研发流程，AI 会将其拆解为可复用的结构化步骤并自动保存到「我的 Skills」（与 Demo 生成流完全隔离）。
               </p>
             </div>
+
+            {!isAuthenticated && (
+              <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-xs text-[var(--accent-amber)]">
+                <span>
+                  提取并保存 Skill 需先登录；你在此填写的描述会自动保留，登录后直接返回继续。
+                </span>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    try {
+                      if (description.trim()) {
+                        sessionStorage.setItem(SKILL_EXTRACT_DRAFT_KEY, description)
+                      }
+                    } catch {
+                      // 忽略存储异常
+                    }
+                    navigate('/login', { state: { from: loginReturnFrom } })
+                  }}
+                >
+                  前往登录
+                </Button>
+              </div>
+            )}
 
             <textarea
               value={description}
@@ -888,7 +942,11 @@ export function SkillsPage() {
               <span className="text-sm text-[var(--text-secondary)]">
                 登录后可刷新并采纳推荐模板到「我的 Skills」。
               </span>
-              <Button variant="primary" size="sm" onClick={() => navigate('/login')}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => navigate('/login', { state: { from: loginReturnFrom } })}
+              >
                 去登录
               </Button>
             </Card>

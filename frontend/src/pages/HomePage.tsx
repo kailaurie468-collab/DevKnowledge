@@ -379,7 +379,7 @@ export function HomePage() {
                 {recentDemos.map((demo) => (
                   <Link
                     key={demo.id}
-                    to="/demos"
+                    to={`/demos?demoId=${encodeURIComponent(demo.id)}`}
                     className="flex items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0 group"
                   >
                     <span className="text-[13.5px] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] truncate transition-colors">
@@ -413,7 +413,7 @@ export function HomePage() {
                 {recentKbs.map((kb) => (
                   <Link
                     key={kb.id}
-                    to="/kb"
+                    to={`/kb?kbId=${encodeURIComponent(kb.id)}`}
                     className="flex items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0 group"
                   >
                     <span className="text-[13.5px] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] truncate transition-colors">

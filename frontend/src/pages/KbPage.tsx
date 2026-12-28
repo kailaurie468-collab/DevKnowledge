@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { Link } from 'react-router-dom'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import {
   DndContext,
   closestCenter,
@@ -19,11 +19,17 @@ import { CSS } from '@dnd-kit/utilities'
 import {
   FiAlertTriangle,
   FiArrowRight,
+  FiCheck,
+  FiChevronDown,
+  FiChevronRight,
+  FiCode,
+  FiCopy,
   FiDatabase,
   FiEye,
   FiEyeOff,
   FiFileText,
   FiGitBranch,
+  FiList,
   FiPlus,
   FiRotateCw,
   FiSearch,
@@ -38,11 +44,21 @@ import { useAuthStore } from '@/stores/authStore'
 import { useNotify } from '@/stores/notify'
 import { SearchBar } from '@/components/knowledge/SearchBar'
 import { CustomSelect } from '@/components/effects/CustomSelect'
-import { Badge, Button, Card, ConfirmDialog, type BadgeVariant } from '@/components/ui'
+import { CAG_MAX_TOKENS, formatTokenCount } from '@/components/conversation/SessionConfigBar'
+import {
+  Badge,
+  Button,
+  Card,
+  ConfirmDialog,
+  MarkdownView,
+  type BadgeVariant,
+} from '@/components/ui'
 import type {
   KnowledgeBase,
   KbDocument,
   KbChunkSearchResult,
+  KbTocNode,
+  KbSectionDetail,
   EmbeddingConfig,
 } from '@/types/api'
 
@@ -76,6 +92,217 @@ function formatFileSize(bytes?: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function estimateCompileTokens(doc: KbDocument): { tokens: number; isEstimated: boolean } {
+  if (typeof doc.totalTokens === 'number' && doc.totalTokens > 0) {
+    return { tokens: doc.totalTokens, isEstimated: false }
+  }
+  const bytes = doc.fileSize || 0
+  return { tokens: Math.max(200, Math.round(bytes / 3)), isEstimated: true }
+}
+
+/** 递归渲染 AST 目录树节点 */
+function TocNodeList({
+  nodes,
+  depth = 0,
+  activeNodeId,
+  onSelectNode,
+}: {
+  nodes: KbTocNode[]
+  depth?: number
+  activeNodeId?: string | null
+  onSelectNode: (node: KbTocNode) => void
+}) {
+  return (
+    <ul className="space-y-0.5">
+      {nodes.map((node) => {
+        const level = node.headingLevel ?? depth + 1
+        const isActive = activeNodeId === node.nodeId
+        const indentPx = Math.min(depth * 14, 56)
+        return (
+          <li key={node.nodeId}>
+            <button
+              type="button"
+              onClick={() => onSelectNode(node)}
+              style={{ paddingLeft: `${8 + indentPx}px` }}
+              className={`w-full flex items-center justify-between gap-2 pr-2.5 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer ${
+                isActive
+                  ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] font-medium'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[10px] font-mono text-[var(--text-muted)] shrink-0">
+                  H{level}
+                </span>
+                <span className="truncate">{node.title}</span>
+                {node.hasCode && (
+                  <FiCode
+                    className="w-3 h-3 text-[var(--accent-slate)] shrink-0"
+                    title="含代码块"
+                  />
+                )}
+              </span>
+              {typeof node.tokenCount === 'number' && node.tokenCount > 0 && (
+                <span className="text-[10.5px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                  {formatTokenCount(node.tokenCount)}
+                </span>
+              )}
+            </button>
+            {Array.isArray(node.children) && node.children.length > 0 && (
+              <TocNodeList
+                nodes={node.children}
+                depth={depth + 1}
+                activeNodeId={activeNodeId}
+                onSelectNode={onSelectNode}
+              />
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+/** 右侧滑出父章节精读抽屉 */
+function SectionPreviewDrawer({
+  open,
+  loading,
+  docFilename,
+  nodeTitle,
+  headingPath,
+  nodeId,
+  detail,
+  error,
+  onClose,
+}: {
+  open: boolean
+  loading: boolean
+  docFilename: string
+  nodeTitle: string
+  headingPath?: string
+  nodeId: string
+  detail: KbSectionDetail | null
+  error: string | null
+  onClose: () => void
+}) {
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!open) return
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [open, onClose])
+
+  if (!open) return null
+
+  const displayPath = detail?.headingPath || headingPath || `${docFilename} > ${nodeTitle}`
+  const displayTitle = detail?.title || nodeTitle
+
+  const handleCopy = async () => {
+    if (!detail?.content) return
+    try {
+      await navigator.clipboard.writeText(detail.content)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    } catch {
+      // 忽略剪贴板权限受限
+    }
+  }
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[215] flex justify-end bg-black/35 dark:bg-black/55 backdrop-blur-[1px]"
+      role="presentation"
+      onMouseDown={onClose}
+    >
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label={`章节精读：${displayTitle}`}
+        onMouseDown={(e) => e.stopPropagation()}
+        className="w-full max-w-[680px] h-full bg-[var(--surface-card)] border-l border-[var(--border-default)] shadow-[var(--shadow-popover)] flex flex-col overflow-hidden text-[var(--text-primary)] animate-editorial-in"
+      >
+        <header className="shrink-0 px-5 py-4 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)] space-y-2">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <p className="text-[11px] font-mono text-[var(--text-muted)] break-all">
+                {displayPath}
+              </p>
+              <h2 className="font-editorial text-lg font-semibold text-[var(--text-primary)]">
+                {displayTitle}
+              </h2>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {detail?.content && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void handleCopy()}
+                  icon={
+                    copied ? (
+                      <FiCheck className="w-3.5 h-3.5 text-[var(--accent-sage)]" />
+                    ) : (
+                      <FiCopy className="w-3.5 h-3.5" />
+                    )
+                  }
+                >
+                  {copied ? '已复制' : '复制'}
+                </Button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭章节精读"
+                className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors cursor-pointer"
+              >
+                <FiX className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <Badge variant="neutral" size="sm" className="font-mono">
+              {nodeId}
+            </Badge>
+            {typeof detail?.tokenCount === 'number' && detail.tokenCount > 0 && (
+              <Badge variant="sage" size="sm" className="font-mono">
+                {formatTokenCount(detail.tokenCount)}
+              </Badge>
+            )}
+            {detail?.hasCode && (
+              <Badge variant="slate" size="sm">
+                含代码块
+              </Badge>
+            )}
+          </div>
+        </header>
+
+        <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5">
+          {loading ? (
+            <div className="py-12 space-y-3 animate-pulse">
+              <div className="h-4 w-1/2 rounded bg-[var(--surface-subtle)]" />
+              <div className="h-4 w-full rounded bg-[var(--surface-subtle)]" />
+              <div className="h-4 w-5/6 rounded bg-[var(--surface-subtle)]" />
+            </div>
+          ) : error ? (
+            <div className="p-4 rounded-xl bg-[var(--accent-danger-soft)] border border-[var(--accent-danger-border)] text-sm text-[var(--accent-danger)]">
+              {error}
+            </div>
+          ) : detail?.content ? (
+            <MarkdownView content={detail.content} />
+          ) : (
+            <p className="text-sm text-[var(--text-muted)]">该章节暂无正文内容</p>
+          )}
+        </div>
+      </aside>
+    </div>,
+    document.body
+  )
 }
 
 /** 轻量纸感弹窗容器（Esc / 点击遮罩关闭） */
@@ -226,8 +453,38 @@ function SortableKbItem({
         {kb.description && (
           <p className="text-xs text-[var(--text-secondary)] truncate mt-0.5">{kb.description}</p>
         )}
+        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+          {typeof kb.totalTokens === 'number' && (
+            <span
+              title={
+                kb.totalTokens > CAG_MAX_TOKENS
+                  ? '体量超过 48K Tokens 上限，请使用混合检索'
+                  : kb.totalTokens > 0
+                    ? '满足 ≤48K Tokens 全库精读条件'
+                    : '暂无已就绪文本'
+              }
+              className={`text-[10.5px] font-mono tabular-nums ${
+                kb.totalTokens > CAG_MAX_TOKENS
+                  ? 'text-[var(--accent-amber)]'
+                  : kb.totalTokens > 0
+                    ? 'text-[var(--accent-sage)]'
+                    : 'text-[var(--text-muted)]'
+              }`}
+            >
+              {formatTokenCount(kb.totalTokens)}
+            </span>
+          )}
+          {kb.versionHash && (
+            <span
+              title={`版本哈希：${kb.versionHash}`}
+              className="text-[10px] font-mono text-[var(--text-muted)] truncate"
+            >
+              #{kb.versionHash.slice(0, 8)}
+            </span>
+          )}
+        </div>
         {kb.embeddingModel && (
-          <p className="text-[11px] font-mono text-[var(--text-muted)] truncate mt-1">
+          <p className="text-[11px] font-mono text-[var(--text-muted)] truncate mt-0.5">
             {kb.embeddingModel}
           </p>
         )}
@@ -251,6 +508,8 @@ function SortableKbItem({
 export function KbPage() {
   const { isAuthenticated } = useAuthStore()
   const { notify } = useNotify()
+  const location = useLocation()
+  const [searchParams, setSearchParams] = useSearchParams()
 
   const [kbs, setKbs] = useState<KnowledgeBase[]>([])
   const [kbLoading, setKbLoading] = useState(false)
@@ -273,9 +532,26 @@ export function KbPage() {
   const [isDragOver, setIsDragOver] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  // 导入 Wiki 状态（按文档 id 追踪 loading）
+  // 编译入 Wiki 状态（按文档 id 追踪 loading，并带 Token 预估确认弹窗）
   const [importingDocIds, setImportingDocIds] = useState<Set<string>>(new Set())
   const [lastImportedName, setLastImportedName] = useState<string | null>(null)
+  const [compileDocTarget, setCompileDocTarget] = useState<KbDocument | null>(null)
+
+  // AST 目录树与章节精读抽屉状态
+  const [expandedTocDocIds, setExpandedTocDocIds] = useState<Set<string>>(new Set())
+  const [tocByDocId, setTocByDocId] = useState<Record<string, KbTocNode[]>>({})
+  const [tocLoadingDocIds, setTocLoadingDocIds] = useState<Set<string>>(new Set())
+  const [tocErrors, setTocErrors] = useState<Record<string, string>>({})
+  const [sectionDrawer, setSectionDrawer] = useState<{
+    open: boolean
+    loading: boolean
+    docFilename: string
+    nodeTitle: string
+    headingPath?: string
+    nodeId: string
+    detail: KbSectionDetail | null
+    error: string | null
+  } | null>(null)
 
   // 新建知识库与 Embedding 配置弹窗
   const [showCreate, setShowCreate] = useState(false)
@@ -302,21 +578,25 @@ export function KbPage() {
   const [embedApiKey, setEmbedApiKey] = useState('')
   const [showEmbedKey, setShowEmbedKey] = useState(false)
   const [embedModel, setEmbedModel] = useState('text-embedding-3-small')
-  const [embedTesting, setEmbedTesting] = useState(false)
-  const [embedTestResult, setEmbedTestResult] = useState<{
-    success: boolean
-    message: string
-  } | null>(null)
   const [embedSaving, setEmbedSaving] = useState(false)
 
   const hasAutoSelectedRef = useRef(false)
+  const consumedQueryKbIdRef = useRef('')
+  const activeKbIdRef = useRef<string | null>(null)
+  const docLoadSeqRef = useRef(0)
 
   const loadKbs = useCallback(async () => {
     setKbLoading(true)
     try {
       const list = await kbApi.getKbs()
       setKbs(list)
-      if (!hasAutoSelectedRef.current && list.length > 0) {
+      const queryKbId = new URLSearchParams(window.location.search).get('kbId')?.trim() || ''
+      const queryMatched = queryKbId ? list.find(item => item.id === queryKbId) : undefined
+      if (queryMatched && consumedQueryKbIdRef.current !== queryKbId) {
+        consumedQueryKbIdRef.current = queryKbId
+        hasAutoSelectedRef.current = true
+        setSelectedKb(queryMatched)
+      } else if (!hasAutoSelectedRef.current && list.length > 0) {
         hasAutoSelectedRef.current = true
         setSelectedKb(list[0])
       } else {
@@ -332,6 +612,22 @@ export function KbPage() {
       setKbLoading(false)
     }
   }, [notify])
+
+  // 支持从工作台首页 /kb?kbId=... 直达指定知识库
+  useEffect(() => {
+    const queryKbId = searchParams.get('kbId')?.trim() || ''
+    if (!queryKbId) {
+      consumedQueryKbIdRef.current = ''
+      return
+    }
+    if (kbs.length === 0 || consumedQueryKbIdRef.current === queryKbId) return
+    const matched = kbs.find(item => item.id === queryKbId)
+    if (matched) {
+      consumedQueryKbIdRef.current = queryKbId
+      hasAutoSelectedRef.current = true
+      setSelectedKb(matched)
+    }
+  }, [kbs, searchParams])
 
   const loadEmbeddingConfigs = useCallback(() => {
     embeddingApi
@@ -350,17 +646,22 @@ export function KbPage() {
 
   const loadDocuments = useCallback(
     async (kbId: string, silent = false) => {
+      const reqSeq = ++docLoadSeqRef.current
       if (!silent) setDocsLoading(true)
       try {
         const list = await kbApi.getDocuments(kbId)
+        if (activeKbIdRef.current !== kbId || reqSeq !== docLoadSeqRef.current) return
         setDocuments(list)
       } catch (err) {
+        if (activeKbIdRef.current !== kbId || reqSeq !== docLoadSeqRef.current) return
         if (!silent) {
           console.error(err)
           notify('文档列表加载失败', 'error')
         }
       } finally {
-        if (!silent) setDocsLoading(false)
+        if (!silent && activeKbIdRef.current === kbId && reqSeq === docLoadSeqRef.current) {
+          setDocsLoading(false)
+        }
       }
     },
     [notify]
@@ -373,8 +674,11 @@ export function KbPage() {
     }
   }, [isAuthenticated, loadKbs, loadEmbeddingConfigs])
 
+  const selectedKbId = selectedKb?.id ?? null
+
   useEffect(() => {
-    if (selectedKb) {
+    activeKbIdRef.current = selectedKbId
+    if (selectedKbId) {
       setDocFilter('all')
       setSearchQueryText('')
       setSearchResults([])
@@ -382,33 +686,48 @@ export function KbPage() {
       setHasSearched(false)
       setLastImportedName(null)
       setLastReindexCount(null)
-      loadDocuments(selectedKb.id)
+      setExpandedTocDocIds(new Set())
+      setTocByDocId({})
+      setTocLoadingDocIds(new Set())
+      setTocErrors({})
+      setSectionDrawer(null)
+      setCompileDocTarget(null)
+      void loadDocuments(selectedKbId)
     } else {
+      docLoadSeqRef.current += 1
       setDocuments([])
+      setDocsLoading(false)
     }
-  }, [selectedKb?.id, loadDocuments])
+  }, [selectedKbId, loadDocuments])
 
-  // 轮询：存在 processing / embedding 文档时每 3 秒静默刷新
+  const hasPendingDocs = useMemo(
+    () => documents.some(d => d.status === 'processing' || d.status === 'embedding'),
+    [documents]
+  )
+
+  // 轮询：存在 processing / embedding 文档时每 3 秒静默刷新，附带 cancelled 与 kbId 竞态守卫
   useEffect(() => {
-    if (!selectedKb) return
-    const hasPending = documents.some(d => d.status === 'processing' || d.status === 'embedding')
-    if (!hasPending) return
+    if (!selectedKbId || !hasPendingDocs) return
+    let cancelled = false
+    const pollingKbId = selectedKbId
 
     const timer = setInterval(() => {
       kbApi
-        .getDocuments(selectedKb.id)
+        .getDocuments(pollingKbId)
         .then(latest => {
+          if (cancelled || activeKbIdRef.current !== pollingKbId) return
           setDocuments(latest)
-          const stillPending = latest.some(
-            d => d.status === 'processing' || d.status === 'embedding'
-          )
-          if (!stillPending) clearInterval(timer)
         })
-        .catch(() => clearInterval(timer))
+        .catch(() => {
+          if (!cancelled) clearInterval(timer)
+        })
     }, 3000)
 
-    return () => clearInterval(timer)
-  }, [selectedKb, documents])
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [selectedKbId, hasPendingDocs])
 
   const filteredKbs = useMemo(() => {
     const q = kbFilter.trim().toLowerCase()
@@ -446,22 +765,6 @@ export function KbPage() {
     setShowCreate(true)
   }
 
-  const handleEmbedTest = async () => {
-    setEmbedTesting(true)
-    setEmbedTestResult(null)
-    try {
-      const res = await embeddingApi.testConfig()
-      setEmbedTestResult(res)
-    } catch (err) {
-      setEmbedTestResult({
-        success: false,
-        message: err instanceof Error ? err.message : '测试失败',
-      })
-    } finally {
-      setEmbedTesting(false)
-    }
-  }
-
   const handleEmbedSave = async () => {
     if (!embedName.trim()) {
       notify('请输入配置名称', 'error')
@@ -488,10 +791,12 @@ export function KbPage() {
         baseUrl: embedBaseUrl.trim(),
         modelName: embedModel.trim(),
       })
-      notify('Embedding 配置已保存', 'success')
+      if (saved.id && !saved.isActive) {
+        await embeddingApi.switchConfig(saved.id)
+      }
+      notify('Embedding 配置已保存并设为默认', 'success')
       setShowEmbeddingConfig(false)
       setEmbedApiKey('')
-      setEmbedTestResult(null)
       if (saved.id) setSelectedEmbedId(saved.id)
       loadEmbeddingConfigs()
       setShowCreate(true)
@@ -514,6 +819,11 @@ export function KbPage() {
     setCreating(true)
     try {
       const selectedConfig = embeddingConfigs.find(c => c.id === selectedEmbedId)
+      // 若用户选中了非当前默认激活的 Embedding 配置，建库前先同步激活以保证后端使用所选凭证
+      if (selectedConfig?.id && !selectedConfig.isActive) {
+        await embeddingApi.switchConfig(selectedConfig.id)
+        loadEmbeddingConfigs()
+      }
       const resolvedModel =
         newEmbeddingModel.trim() || selectedConfig?.modelName?.trim() || undefined
       const created = await kbApi.createKb({
@@ -697,29 +1007,119 @@ export function KbPage() {
     }
   }
 
-  // 导入文档到 Wiki（闭环 W2：调用 wikiApi.importFromKb，后端验权读库）
-  const handleImportToWiki = async (doc: KbDocument) => {
+  // 显式编译文档入 Wiki（调用 POST /api/wiki/compile/{kbDocId}，前置 Token 预估确认防 BYOK 静默扣费）
+  const handleCompileToWiki = async (doc: KbDocument) => {
+    setCompileDocTarget(null)
     setImportingDocIds(prev => {
       const next = new Set(prev)
       next.add(doc.id)
       return next
     })
     try {
-      const res = await wikiApi.importFromKb(doc.id)
+      const res = await wikiApi.compileFromKb(doc.id)
       if (res.status === 'error') {
-        notify(res.message || `「${doc.filename}」导入 Wiki 失败`, 'error')
+        notify(res.message || `「${doc.filename}」编译入 Wiki 失败`, 'error')
       } else {
         setLastImportedName(doc.filename)
-        notify(res.message || `已将「${doc.filename}」导入 Wiki`, 'success')
+        notify(res.message || `已将「${doc.filename}」编译入 Wiki`, 'success')
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : '导入 Wiki 失败', 'error')
+      notify(err instanceof Error ? err.message : '编译入 Wiki 失败', 'error')
     } finally {
       setImportingDocIds(prev => {
         const next = new Set(prev)
         next.delete(doc.id)
         return next
       })
+    }
+  }
+
+  // 展开/收起文档 AST 目录树（优先复用文档自带 tocTree，否则按需请求 /toc）
+  const handleToggleDocToc = async (doc: KbDocument) => {
+    if (!selectedKb) return
+    const isOpen = expandedTocDocIds.has(doc.id)
+    if (isOpen) {
+      setExpandedTocDocIds(prev => {
+        const next = new Set(prev)
+        next.delete(doc.id)
+        return next
+      })
+      return
+    }
+
+    setExpandedTocDocIds(prev => {
+      const next = new Set(prev)
+      next.add(doc.id)
+      return next
+    })
+
+    if (Array.isArray(doc.tocTree) && doc.tocTree.length > 0) {
+      setTocByDocId(prev => ({ ...prev, [doc.id]: doc.tocTree! }))
+      return
+    }
+    if (Object.prototype.hasOwnProperty.call(tocByDocId, doc.id)) {
+      return
+    }
+
+    setTocLoadingDocIds(prev => {
+      const next = new Set(prev)
+      next.add(doc.id)
+      return next
+    })
+    setTocErrors(prev => {
+      const next = { ...prev }
+      delete next[doc.id]
+      return next
+    })
+
+    try {
+      const nodes = await kbApi.getDocumentToc(selectedKb.id, doc.id)
+      setTocByDocId(prev => ({ ...prev, [doc.id]: nodes }))
+    } catch (err) {
+      setTocErrors(prev => ({
+        ...prev,
+        [doc.id]: err instanceof Error ? err.message : '目录树加载失败',
+      }))
+    } finally {
+      setTocLoadingDocIds(prev => {
+        const next = new Set(prev)
+        next.delete(doc.id)
+        return next
+      })
+    }
+  }
+
+  // 点击章节节点，请求完整父章节正文并在侧边抽屉精读
+  const handleOpenSection = async (doc: KbDocument, node: KbTocNode) => {
+    if (!selectedKb) return
+    setSectionDrawer({
+      open: true,
+      loading: true,
+      docFilename: doc.filename,
+      nodeTitle: node.title,
+      headingPath: node.headingPath,
+      nodeId: node.nodeId,
+      detail: null,
+      error: null,
+    })
+
+    try {
+      const detail = await kbApi.getSection(selectedKb.id, doc.id, node.nodeId)
+      setSectionDrawer(prev =>
+        prev && prev.nodeId === node.nodeId
+          ? { ...prev, loading: false, detail, error: null }
+          : prev
+      )
+    } catch (err) {
+      setSectionDrawer(prev =>
+        prev && prev.nodeId === node.nodeId
+          ? {
+              ...prev,
+              loading: false,
+              error: err instanceof Error ? err.message : '章节内容加载失败',
+            }
+          : prev
+      )
     }
   }
 
@@ -793,7 +1193,11 @@ export function KbPage() {
               请先登录后管理个人知识库文档、RAG 向量化与 Wiki 导入
             </p>
           </div>
-          <Link to="/login" className="inline-block">
+          <Link
+            to="/login"
+            state={{ from: location.pathname + location.search }}
+            className="inline-block"
+          >
             <Button variant="primary" size="md">
               前往登录
             </Button>
@@ -892,7 +1296,14 @@ export function KbPage() {
                         active={selectedKb?.id === kb.id}
                         checked={selectedIds.has(kb.id)}
                         dragDisabled={Boolean(kbFilter.trim())}
-                        onSelect={() => setSelectedKb(kb)}
+                        onSelect={() => {
+                          setSelectedKb(kb)
+                          if (searchParams.has('kbId')) {
+                            const next = new URLSearchParams(searchParams)
+                            next.delete('kbId')
+                            setSearchParams(next, { replace: true })
+                          }
+                        }}
                         onDelete={() => setDeleteTargetId(kb.id)}
                         onToggleCheck={() => toggleSelect(kb.id)}
                       />
@@ -945,6 +1356,41 @@ export function KbPage() {
                       <Badge variant="neutral" size="sm">
                         {documents.length} 篇文档
                       </Badge>
+                      {typeof selectedKb.totalTokens === 'number' && (
+                        <>
+                          <Badge variant="neutral" size="sm" className="font-mono">
+                            {formatTokenCount(selectedKb.totalTokens)}
+                          </Badge>
+                          {selectedKb.totalTokens > 0 && selectedKb.totalTokens <= CAG_MAX_TOKENS && (
+                            <Badge
+                              variant="sage"
+                              size="sm"
+                              title="当前知识库满足 ≤48K Tokens 全库精读 CAG 条件"
+                            >
+                              可全库精读
+                            </Badge>
+                          )}
+                          {selectedKb.totalTokens > CAG_MAX_TOKENS && (
+                            <Badge
+                              variant="amber"
+                              size="sm"
+                              title="当前知识库体量超过 48K Tokens 上限，请使用混合检索"
+                            >
+                              超 48K 上限
+                            </Badge>
+                          )}
+                        </>
+                      )}
+                      {selectedKb.versionHash && (
+                        <Badge
+                          variant="neutral"
+                          size="sm"
+                          className="font-mono"
+                          title={`知识库版本哈希：${selectedKb.versionHash}`}
+                        >
+                          #{selectedKb.versionHash.slice(0, 8)}
+                        </Badge>
+                      )}
                       {selectedKb.embeddingModel && (
                         <Badge variant="slate" size="sm" className="font-mono">
                           {selectedKb.embeddingModel}
@@ -1071,11 +1517,11 @@ export function KbPage() {
                   </div>
                 )}
 
-                {/* 成功导入 Wiki 后的快捷跳转条 */}
+                {/* 成功编译入 Wiki 后的快捷跳转条 */}
                 {lastImportedName && (
                   <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[var(--accent-sage-soft)] border border-[var(--accent-sage-border)] text-xs">
                     <span className="text-[var(--text-primary)]">
-                      文档「<strong className="font-medium">{lastImportedName}</strong>」已提交导入
+                      文档「<strong className="font-medium">{lastImportedName}</strong>」已提交编译入
                       Wiki 知识图谱
                     </span>
                     <div className="flex items-center gap-3">
@@ -1168,8 +1614,8 @@ export function KbPage() {
                               key={chunk.id}
                               className="p-3 rounded-lg bg-[var(--surface-card)] border border-[var(--border-subtle)]"
                             >
-                              <div className="flex items-center justify-between gap-2 mb-1.5">
-                                <div className="flex items-center gap-2 min-w-0">
+                              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
                                   <span className="text-xs font-medium text-[var(--text-primary)] truncate">
                                     {chunk.filename}
                                   </span>
@@ -1177,10 +1623,37 @@ export function KbPage() {
                                     片段 #{chunk.chunkIndex + 1}
                                   </Badge>
                                 </div>
-                                <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
-                                  得分 {Number.isFinite(chunk.score) ? chunk.score.toFixed(3) : '—'}
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  {typeof chunk.rerankScore === 'number' && (
+                                    <span className="text-[11px] font-mono tabular-nums text-[var(--accent-primary)]">
+                                      Rerank {chunk.rerankScore.toFixed(3)}
+                                    </span>
+                                  )}
+                                  {typeof chunk.vectorScore === 'number' && (
+                                    <span className="text-[11px] font-mono tabular-nums text-[var(--accent-sage)]">
+                                      Vector {chunk.vectorScore.toFixed(3)}
+                                    </span>
+                                  )}
+                                  {typeof chunk.bm25Score === 'number' && (
+                                    <span className="text-[11px] font-mono tabular-nums text-[var(--accent-slate)]">
+                                      BM25 {chunk.bm25Score.toFixed(3)}
+                                    </span>
+                                  )}
+                                  {typeof chunk.rerankScore !== 'number' &&
+                                    typeof chunk.vectorScore !== 'number' &&
+                                    typeof chunk.bm25Score !== 'number' && (
+                                      <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
+                                        {chunk.scoreChannel ? `${chunk.scoreChannel} ` : 'BM25 '}
+                                        {Number.isFinite(chunk.score) ? chunk.score.toFixed(3) : '—'}
+                                      </span>
+                                    )}
+                                </div>
                               </div>
+                              {chunk.headingPath && (
+                                <p className="text-[11px] font-mono text-[var(--text-muted)] mb-1 truncate">
+                                  {chunk.headingPath}
+                                </p>
+                              )}
                               <p className="text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap line-clamp-5">
                                 {chunk.content?.slice(0, 500) || '（无正文预览）'}
                               </p>
@@ -1270,85 +1743,146 @@ export function KbPage() {
                       const meta = getDocStatusMeta(doc)
                       const isImporting = importingDocIds.has(doc.id)
                       const sizeLabel = formatFileSize(doc.fileSize)
+                      const isTocOpen = expandedTocDocIds.has(doc.id)
+                      const isTocLoading = tocLoadingDocIds.has(doc.id)
+                      const tocNodes = tocByDocId[doc.id] || doc.tocTree || []
+                      const tocError = tocErrors[doc.id]
                       return (
                         <li
                           key={doc.id}
-                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5 hover:bg-[var(--surface-subtle)]/50 transition-colors duration-150"
+                          className="px-4 py-3.5 hover:bg-[var(--surface-subtle)]/50 transition-colors duration-150 space-y-2.5"
                         >
-                          <div className="flex items-start gap-3 min-w-0">
-                            <div className="w-8 h-8 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-secondary)] shrink-0 mt-0.5">
-                              <FiFileText className="w-4 h-4" />
-                            </div>
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="text-sm font-medium text-[var(--text-primary)] break-all">
-                                  {doc.filename}
-                                </span>
-                                <Badge variant={meta.variant} size="sm" dot pill>
-                                  {meta.label}
-                                </Badge>
-                                {doc.chunkCount != null && doc.chunkCount > 0 && (
-                                  <span className="text-xs text-[var(--text-muted)] tabular-nums">
-                                    {doc.chunkCount} 分块
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-start gap-3 min-w-0">
+                              <div className="w-8 h-8 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-secondary)] shrink-0 mt-0.5">
+                                <FiFileText className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-sm font-medium text-[var(--text-primary)] break-all">
+                                    {doc.filename}
                                   </span>
+                                  <Badge variant={meta.variant} size="sm" dot pill>
+                                    {meta.label}
+                                  </Badge>
+                                  {doc.chunkCount != null && doc.chunkCount > 0 && (
+                                    <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                                      {doc.chunkCount} 分块
+                                    </span>
+                                  )}
+                                  {typeof doc.totalTokens === 'number' && doc.totalTokens > 0 && (
+                                    <span className="text-xs font-mono text-[var(--text-muted)] tabular-nums">
+                                      {formatTokenCount(doc.totalTokens)}
+                                    </span>
+                                  )}
+                                  <Badge variant="neutral" size="sm">
+                                    {doc.fileType}
+                                  </Badge>
+                                  {sizeLabel && (
+                                    <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                                      {sizeLabel}
+                                    </span>
+                                  )}
+                                </div>
+                                {doc.status === 'error' && doc.errorMessage && (
+                                  <p
+                                    className="mt-1 text-xs text-[var(--accent-danger)] break-words"
+                                    title={doc.errorMessage}
+                                  >
+                                    错误原因：{doc.errorMessage}
+                                  </p>
                                 )}
-                                <Badge variant="neutral" size="sm">
-                                  {doc.fileType}
-                                </Badge>
-                                {sizeLabel && (
-                                  <span className="text-xs text-[var(--text-muted)] tabular-nums">
-                                    {sizeLabel}
-                                  </span>
+                                {doc.warningMessage && (
+                                  <p className="mt-1 text-xs text-[var(--accent-amber)] break-words">
+                                    提示：{doc.warningMessage}
+                                  </p>
                                 )}
                               </div>
-                              {doc.status === 'error' && doc.errorMessage && (
-                                <p
-                                  className="mt-1 text-xs text-[var(--accent-danger)] break-words"
-                                  title={doc.errorMessage}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0 sm:pl-2">
+                              {doc.status === 'ready' && (
+                                <>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => void handleToggleDocToc(doc)}
+                                    icon={
+                                      isTocOpen ? (
+                                        <FiChevronDown className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <FiChevronRight className="w-3.5 h-3.5" />
+                                      )
+                                    }
+                                  >
+                                    目录树
+                                  </Button>
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    loading={isImporting}
+                                    icon={<FiGitBranch className="w-3.5 h-3.5" />}
+                                    onClick={() => setCompileDocTarget(doc)}
+                                  >
+                                    {isImporting ? '编译中…' : '编译入 Wiki'}
+                                  </Button>
+                                </>
+                              )}
+                              {doc.status === 'error' && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  icon={<FiRotateCw className="w-3.5 h-3.5" />}
+                                  onClick={() => handleRetry(doc.id)}
                                 >
-                                  错误原因：{doc.errorMessage}
-                                </p>
+                                  重试
+                                </Button>
                               )}
-                              {doc.warningMessage && (
-                                <p className="mt-1 text-xs text-[var(--accent-amber)] break-words">
-                                  提示：{doc.warningMessage}
-                                </p>
-                              )}
+                              <button
+                                type="button"
+                                onClick={() => setDeleteDocTarget(doc)}
+                                title="删除文档"
+                                aria-label={`删除文档 ${doc.filename}`}
+                                className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] transition-colors duration-150 cursor-pointer"
+                              >
+                                <FiTrash2 className="w-4 h-4" />
+                              </button>
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-2 shrink-0 sm:pl-2">
-                            {doc.status === 'ready' && (
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                loading={isImporting}
-                                icon={<FiGitBranch className="w-3.5 h-3.5" />}
-                                onClick={() => handleImportToWiki(doc)}
-                              >
-                                {isImporting ? '导入中…' : '导入 Wiki'}
-                              </Button>
-                            )}
-                            {doc.status === 'error' && (
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                icon={<FiRotateCw className="w-3.5 h-3.5" />}
-                                onClick={() => handleRetry(doc.id)}
-                              >
-                                重试
-                              </Button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setDeleteDocTarget(doc)}
-                              title="删除文档"
-                              aria-label={`删除文档 ${doc.filename}`}
-                              className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] transition-colors duration-150 cursor-pointer"
-                            >
-                              <FiTrash2 className="w-4 h-4" />
-                            </button>
-                          </div>
+                          {/* 展开的 AST 目录树预览 */}
+                          {isTocOpen && (
+                            <div className="ml-0 sm:ml-11 rounded-xl bg-[var(--surface-elevated)] border border-[var(--border-subtle)] p-3 space-y-2">
+                              <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                                <span className="inline-flex items-center gap-1.5 font-medium">
+                                  <FiList className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                                  <span>AST 章节目录树</span>
+                                </span>
+                                <span className="text-[11px] text-[var(--text-muted)]">
+                                  点击章节精读完整父块内容
+                                </span>
+                              </div>
+                              {isTocLoading ? (
+                                <p className="text-xs text-[var(--text-muted)] py-2">
+                                  正在加载目录树…
+                                </p>
+                              ) : tocError ? (
+                                <p className="text-xs text-[var(--accent-danger)] py-1">
+                                  {tocError}
+                                </p>
+                              ) : tocNodes.length > 0 ? (
+                                <TocNodeList
+                                  nodes={tocNodes}
+                                  activeNodeId={sectionDrawer?.open ? sectionDrawer.nodeId : null}
+                                  onSelectNode={(node) => void handleOpenSection(doc, node)}
+                                />
+                              ) : (
+                                <p className="text-xs text-[var(--text-muted)] py-1">
+                                  暂无可用章节目录（存量文档重新解析后将自动生成 AST 目录树）
+                                </p>
+                              )}
+                            </div>
+                          )}
                         </li>
                       )
                     })}
@@ -1594,27 +2128,19 @@ export function KbPage() {
             </div>
           </div>
 
-          {embedTestResult && (
-            <div
-              className={`p-3 rounded-lg border text-xs leading-relaxed ${
-                embedTestResult.success
-                  ? 'bg-[var(--accent-sage-soft)] border-[var(--accent-sage-border)] text-[var(--accent-sage)]'
-                  : 'bg-[var(--accent-danger-soft)] border-[var(--accent-danger-border)] text-[var(--accent-danger)]'
-              }`}
-            >
-              {embedTestResult.message}
-            </div>
-          )}
+          <p className="text-xs text-[var(--text-muted)]">
+            请先保存并设为默认配置后再测试（保存后可在「设置 → Embedding」测试连接）
+          </p>
 
-          <div className="pt-2 flex flex-wrap items-center justify-end gap-2">
+          <div className="pt-1 flex flex-wrap items-center justify-end gap-2">
             <Button variant="ghost" size="md" onClick={() => setShowEmbeddingConfig(false)}>
               取消
             </Button>
             <Button
               variant="secondary"
               size="md"
-              loading={embedTesting}
-              onClick={handleEmbedTest}
+              disabled
+              title="请先保存并设为默认配置后再测试"
             >
               测试连接
             </Button>
@@ -1670,6 +2196,44 @@ export function KbPage() {
         onCancel={() => setShowBatchDeleteConfirm(false)}
       />
 
+      {/* 编译入 Wiki（Token 预估确认弹窗，避免 BYOK 静默扣费） */}
+      <ConfirmDialog
+        open={Boolean(compileDocTarget)}
+        title="确认编译入 Wiki 知识图谱？"
+        description={
+          compileDocTarget ? (
+            (() => {
+              const est = estimateCompileTokens(compileDocTarget)
+              return (
+                <div className="space-y-2">
+                  <p>
+                    将把文档「
+                    <span className="font-medium text-[var(--text-primary)]">
+                      {compileDocTarget.filename}
+                    </span>
+                    」编译并合并入 PG 单主 Wiki 实体与关系图谱。
+                  </p>
+                  <p className="text-xs px-3 py-2 rounded-lg bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-[var(--accent-amber)]">
+                    预估源文档体量：
+                    <strong className="font-mono font-semibold">
+                      {est.isEstimated ? `约 ${formatTokenCount(est.tokens)}（估算）` : formatTokenCount(est.tokens)}
+                    </strong>
+                    。编译会调用你配置的 LLM 抽取并合并实体，请确认后继续以防静默计费。
+                  </p>
+                </div>
+              )
+            })()
+          ) : undefined
+        }
+        confirmText="确认编译"
+        cancelText="取消"
+        variant="primary"
+        onConfirm={() => {
+          if (compileDocTarget) void handleCompileToWiki(compileDocTarget)
+        }}
+        onCancel={() => setCompileDocTarget(null)}
+      />
+
       {/* 删除单篇文档确认 */}
       <ConfirmDialog
         open={Boolean(deleteDocTarget)}
@@ -1680,7 +2244,7 @@ export function KbPage() {
             <span className="font-medium text-[var(--text-primary)]">
               {deleteDocTarget?.filename}
             </span>
-            」吗？对应的切片与向量索引也将一并移除。
+            」吗？对应的切片与向量索引也将一并移除，关联 Wiki 实体将标记为待重编。
           </>
         }
         confirmText="确认删除"
@@ -1688,6 +2252,19 @@ export function KbPage() {
         loading={deleting}
         onConfirm={confirmDeleteDoc}
         onCancel={() => setDeleteDocTarget(null)}
+      />
+
+      {/* 父章节精读抽屉 */}
+      <SectionPreviewDrawer
+        open={Boolean(sectionDrawer?.open)}
+        loading={Boolean(sectionDrawer?.loading)}
+        docFilename={sectionDrawer?.docFilename || ''}
+        nodeTitle={sectionDrawer?.nodeTitle || ''}
+        headingPath={sectionDrawer?.headingPath}
+        nodeId={sectionDrawer?.nodeId || ''}
+        detail={sectionDrawer?.detail || null}
+        error={sectionDrawer?.error || null}
+        onClose={() => setSectionDrawer(null)}
       />
     </div>
   )

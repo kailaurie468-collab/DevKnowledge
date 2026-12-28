@@ -7,7 +7,10 @@ import {
 } from 'react'
 import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
 import rehypeSanitize, { defaultSchema, type Options as SanitizeSchema } from 'rehype-sanitize'
+import 'katex/dist/katex.min.css'
 import { FiAlignLeft, FiCheck, FiChevronDown, FiChevronUp, FiCopy } from 'react-icons/fi'
 import { tokenizeCodeLines, type CodeTokenType } from './codeHighlight'
 
@@ -36,6 +39,13 @@ const ALLOWED_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
  */
 export const MARKDOWN_SANITIZE_SCHEMA: SanitizeSchema = {
   ...defaultSchema,
+  attributes: {
+    ...defaultSchema.attributes,
+    code: [
+      ...(defaultSchema.attributes?.code ?? []),
+      ['className', 'language-math', 'math-inline', 'math-display'],
+    ],
+  },
   protocols: {
     ...defaultSchema.protocols,
     href: ['http', 'https', 'mailto'],
@@ -147,6 +157,139 @@ export function parseFrontmatter(raw: string): {
 }
 
 /**
+ * 仅在围栏代码块之外，修复大模型常见的两类 Markdown 格式瑕疵：
+ * 1) 标题 # 后漏写空格或误用全角空格（如 `###标题` 或全角空格）；
+ * 2) 行内/块级 LaTeX 括号定界符 \(...\) 与 \[...\] 转为 remark-math 识别的 $...$ 与 $$...$$。
+ */
+export function preprocessMarkdownCompat(markdown: string): string {
+  if (!markdown) return markdown
+  const fenceSegments = markdown.split(/(^|\n)(```[\s\S]*?```|~~~[\s\S]*?~~~)/g)
+
+  return fenceSegments
+    .map((segment, index) => {
+      if (index % 3 === 2) return segment
+
+      // 行首 ATX 标题兼容：修复全角/不间断空格，以及 ##~###### 后漏空格（如 ###核心原理、###1. 简介）
+      const fixedHeadings = segment
+        .replace(/^([ \t]{0,3})(#{1,6})[\u3000\u00A0]+/gm, '$1$2 ')
+        .replace(/^([ \t]{0,3})(#{2,6})([^\s#])/gm, '$1$2 $3')
+
+      if (!fixedHeadings.includes('\\(') && !fixedHeadings.includes('\\[')) {
+        return fixedHeadings
+      }
+
+      const inlineSegments = fixedHeadings.split(/(`+[^`]*?`+)/g)
+      return inlineSegments
+        .map((part, inlineIdx) => {
+          if (inlineIdx % 2 === 1) return part
+          // 块级 \[ ... \] -> $$ ... $$
+          const withDisplay = part.replace(/\\\[([\s\S]+?)\\\]/g, (_m, expr: string) => {
+            const inner = expr.trim()
+            return inner ? `\n$$\n${inner}\n$$\n` : _m
+          })
+          // 行内 \( ... \) -> $...$
+          return withDisplay.replace(/\\\(([^\\\n]|\\[^)])+?\\\)/g, (full) => {
+            const inner = full.slice(2, -2).trim()
+            return inner ? `$${inner}$` : full
+          })
+        })
+        .join('')
+    })
+    .join('')
+}
+
+/** 保持对外导出兼容 */
+export const preprocessLatexDelimiters = preprocessMarkdownCompat
+
+interface MdastNode {
+  type: string
+  value?: string
+  children?: MdastNode[]
+}
+
+const CJK_OR_PUNCT_RE =
+  /[\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF“”‘’「」『』《》【】（）()[\]"']/
+
+/**
+ * 轻量 remark AST 插件：修复 CommonMark 在中文字符紧邻标点（如 `做**“前缀”匹配**`、`、**“静态在前，动态在后”**`）
+ * 时无法识别成对 `**...**` 加粗的规范边界问题。
+ * 仅处理普通文本节点，天然跳过代码块、行内代码与数学公式节点，零 XSS 风险。
+ */
+function remarkFixCjkStrong() {
+  const BOLD_FALLBACK_RE = /\*\*([^*\n]+?)\*\*/g
+
+  const transformNode = (node: MdastNode) => {
+    if (!Array.isArray(node.children) || node.children.length === 0) return
+
+    const nextChildren: MdastNode[] = []
+    for (const child of node.children) {
+      if (child.type === 'text' && typeof child.value === 'string' && child.value.includes('**')) {
+        const text = child.value
+        let lastIndex = 0
+        let matchedAny = false
+        BOLD_FALLBACK_RE.lastIndex = 0
+
+        let m: RegExpExecArray | null
+        while ((m = BOLD_FALLBACK_RE.exec(text)) !== null) {
+          const full = m[0]
+          const inner = m[1]
+          const start = m.index
+          const end = start + full.length
+          const prevChar = start > 0 ? text[start - 1] : ''
+          const nextChar = end < text.length ? text[end] : ''
+
+          // 跳过首尾含空白或紧邻第三颗星号的情况，并仅在涉及中文/标点边界时兜底加粗
+          const touchesThirdStar = prevChar === '*' || nextChar === '*'
+          const hasEdgeSpace = /^\s|\s$/.test(inner)
+          const isCjkOrPunctBoundary =
+            CJK_OR_PUNCT_RE.test(inner) ||
+            CJK_OR_PUNCT_RE.test(prevChar) ||
+            CJK_OR_PUNCT_RE.test(nextChar)
+
+          if (touchesThirdStar || hasEdgeSpace || !isCjkOrPunctBoundary) {
+            continue
+          }
+
+          if (start > lastIndex) {
+            nextChildren.push({ type: 'text', value: text.slice(lastIndex, start) })
+          }
+          nextChildren.push({
+            type: 'strong',
+            children: [{ type: 'text', value: inner }],
+          })
+          lastIndex = end
+          matchedAny = true
+        }
+
+        if (matchedAny) {
+          if (lastIndex < text.length) {
+            nextChildren.push({ type: 'text', value: text.slice(lastIndex) })
+          }
+        } else {
+          nextChildren.push(child)
+        }
+      } else {
+        if (
+          child.type !== 'code' &&
+          child.type !== 'inlineCode' &&
+          child.type !== 'math' &&
+          child.type !== 'inlineMath'
+        ) {
+          transformNode(child)
+        }
+        nextChildren.push(child)
+      }
+    }
+
+    node.children = nextChildren
+  }
+
+  return (tree: MdastNode) => {
+    transformNode(tree)
+  }
+}
+
+/**
  * 仅在代码块与行内代码之外，将 [[目标]] / [[目标|展示文本]] 转为受控内部锚点链接
  */
 export function preprocessWikiLinks(markdown: string): string {
@@ -197,8 +340,39 @@ function extractNodeText(node: ReactNode): string {
   return ''
 }
 
+/** 兼容非 HTTPS 自托管环境的剪贴板写入（优先 Clipboard API，降级隐藏 textarea + execCommand） */
+export async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // 继续尝试 textarea execCommand 兜底
+    }
+  }
+  if (typeof document === 'undefined' || !document.body) return false
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.top = '-9999px'
+  textarea.style.left = '-9999px'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  try {
+    textarea.focus()
+    textarea.select()
+    return typeof document.execCommand === 'function' && document.execCommand('copy')
+  } catch {
+    return false
+  } finally {
+    document.body.removeChild(textarea)
+  }
+}
+
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false)
+  const [copyFailed, setCopyFailed] = useState(false)
   const [wrapLines, setWrapLines] = useState(false)
   const [expanded, setExpanded] = useState(false)
 
@@ -207,12 +381,15 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   const isLongCode = lineCount > CODE_COLLAPSE_THRESHOLD_LINES
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(code)
+    const ok = await copyTextWithFallback(code)
+    if (ok) {
+      setCopyFailed(false)
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1600)
-    } catch {
-      // 忽略无剪贴板权限时的错误
+    } else {
+      setCopied(false)
+      setCopyFailed(true)
+      window.setTimeout(() => setCopyFailed(false), 2200)
     }
   }
 
@@ -267,6 +444,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           <button
             type="button"
             onClick={handleCopy}
+            title={copyFailed ? '当前环境无法访问剪贴板，请手动选中代码复制' : undefined}
             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-active)] transition-colors duration-150 cursor-pointer"
           >
             {copied ? (
@@ -274,6 +452,8 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
                 <FiCheck className="w-3.5 h-3.5 text-[var(--accent-sage)]" />
                 <span className="text-[var(--accent-sage)]">已复制</span>
               </>
+            ) : copyFailed ? (
+              <span className="text-[var(--accent-danger)]">复制失败</span>
             ) : (
               <>
                 <FiCopy className="w-3.5 h-3.5" />
@@ -370,13 +550,19 @@ export interface MarkdownViewProps {
   stripFrontmatter?: boolean
 }
 
-const REMARK_PLUGINS: ComponentPropsWithoutRef<typeof ReactMarkdown>['remarkPlugins'] = [remarkGfm]
+const REMARK_PLUGINS: ComponentPropsWithoutRef<typeof ReactMarkdown>['remarkPlugins'] = [
+  remarkGfm,
+  remarkMath,
+  remarkFixCjkStrong,
+]
 const REHYPE_PLUGINS: ComponentPropsWithoutRef<typeof ReactMarkdown>['rehypePlugins'] = [
   [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
+  // 先执行 rehypeSanitize 彻底剥离恶意 HTML，再由 KaTeX 以 trust:false 安全模式渲染数学公式
+  [rehypeKatex, { strict: 'ignore', throwOnError: false, trust: false }],
 ]
 
 /**
- * 安全 Markdown 阅读渲染原语（react-markdown + remark-gfm + rehype-sanitize）
+ * 安全 Markdown 阅读渲染原语（react-markdown + remark-gfm + remark-math + rehype-sanitize + rehype-katex）
  */
 export function MarkdownView({
   content,
@@ -387,7 +573,8 @@ export function MarkdownView({
 }: MarkdownViewProps) {
   const preparedContent = useMemo(() => {
     const raw = stripFrontmatter ? parseFrontmatter(content).body : content
-    return onWikiLinkClick ? preprocessWikiLinks(raw) : raw
+    const withMath = preprocessLatexDelimiters(raw)
+    return onWikiLinkClick ? preprocessWikiLinks(withMath) : withMath
   }, [content, onWikiLinkClick, stripFrontmatter])
 
   const components = useMemo<Components>(

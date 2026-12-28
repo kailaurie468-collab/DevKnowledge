@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { ApiClient, ApiError } from '@/api/client'
+import { ApiClient, ApiError, isPublicPathname } from '@/api/client'
+import { useAuthStore } from '@/stores/authStore'
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
@@ -189,5 +190,118 @@ describe('ApiClient 401 自动 Refresh 队列与扩展方法', () => {
     expect(typeof telemetryBody.environment).toBe('string')
     expect(String(telemetryBody.environment || '').length).toBeGreaterThan(0)
     expect(typeof telemetryBody.durationMs).toBe('number')
+  })
+
+  it('公开页（/、/login、/knowledge）与受保护页路径识别准确，且会话过期同步清理 authStore', async () => {
+    expect(isPublicPathname('/')).toBe(true)
+    expect(isPublicPathname('/login')).toBe(true)
+    expect(isPublicPathname('/knowledge')).toBe(true)
+    expect(isPublicPathname('/knowledge/')).toBe(true)
+    expect(isPublicPathname('/workspace')).toBe(false)
+    expect(isPublicPathname('/kb')).toBe(false)
+    expect(isPublicPathname('/wiki')).toBe(false)
+
+    localStorage.setItem('accessToken', 'expired-access')
+    localStorage.setItem('refreshToken', 'expired-refresh')
+    useAuthStore.setState({
+      user: { id: 'u-1', email: 'test@example.com', displayName: 'Tester' },
+      isAuthenticated: true,
+      isLoading: false,
+    })
+
+    let expiredEventCount = 0
+    const onExpired = () => {
+      expiredEventCount += 1
+    }
+    window.addEventListener('auth-session-expired', onExpired)
+
+    const client = new ApiClient()
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      return jsonResponse({ message: 'Token invalid' }, 401)
+    })
+
+    try {
+      await expect(client.get('/user/profile')).rejects.toMatchObject({ status: 401 })
+      expect(expiredEventCount).toBe(1)
+      expect(useAuthStore.getState().isAuthenticated).toBe(false)
+      expect(useAuthStore.getState().user).toBeNull()
+    } finally {
+      window.removeEventListener('auth-session-expired', onExpired)
+    }
+  })
+
+  it('SSE 流中途静默超过 idleTimeoutMs 时主动中止并抛出超时错误，避免前端永久卡在生成中', async () => {
+    const client = new ApiClient()
+    const encoder = new TextEncoder()
+    let aborted = false
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      init?.signal?.addEventListener('abort', () => {
+        aborted = true
+      })
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: text\ndata: partial\n\n'))
+          // 之后永久静默不发新字节也不 close
+        },
+      })
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      })
+    })
+
+    const received: Array<{ event: string; data: string }> = []
+    await expect(async () => {
+      for await (const chunk of client.stream('/demo-sessions/1/messages', { prompt: 'flux' }, undefined, {
+        idleTimeoutMs: 120,
+      })) {
+        received.push(chunk)
+      }
+    }).rejects.toThrow(/流式连接长时间无响应/)
+
+    expect(received).toEqual([{ event: 'text', data: 'partial' }])
+    expect(aborted).toBe(true)
+  })
+
+  it('SSE 周期性 : ping 心跳注释帧持续喂狗空闲看门狗，直至真实数据与 [DONE] 到达', async () => {
+    const client = new ApiClient()
+    const encoder = new TextEncoder()
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: text\ndata: head-\n\n'))
+          let count = 0
+          const timer = setInterval(() => {
+            count += 1
+            if (count <= 4) {
+              controller.enqueue(encoder.encode(': ping\n\n'))
+            } else {
+              clearInterval(timer)
+              controller.enqueue(encoder.encode('event: text\ndata: tail\n\n'))
+              controller.enqueue(encoder.encode('event: done\ndata: [DONE]\n\n'))
+              controller.close()
+            }
+          }, 45)
+        },
+      })
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      })
+    })
+
+    const received: Array<{ event: string; data: string }> = []
+    for await (const chunk of client.stream('/demo-sessions/1/messages', { prompt: 'flux' }, undefined, {
+      idleTimeoutMs: 130,
+    })) {
+      received.push(chunk)
+    }
+
+    expect(received).toEqual([
+      { event: 'text', data: 'head-' },
+      { event: 'text', data: 'tail' },
+    ])
   })
 })
