@@ -54,5 +54,13 @@ public class Demo {
     /** 使用的模型版本 */
     private String modelVersion;
 
+    /** 关联多轮对话会话 ID（可选，单轮 /demos 生成时为空） */
+    @TableField(typeHandler = UuidTypeHandler.class)
+    private UUID sessionId;
+
+    /** 关联多轮对话助手消息 ID（可选，单轮 /demos 生成时为空） */
+    @TableField(typeHandler = UuidTypeHandler.class)
+    private UUID messageId;
+
     private Instant createdAt;
 }

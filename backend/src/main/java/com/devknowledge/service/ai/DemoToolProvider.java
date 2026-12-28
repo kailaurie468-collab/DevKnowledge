@@ -113,6 +113,26 @@ public class DemoToolProvider {
     }
 
     /**
+     * 获取多轮会话固定顺序的稳定工具声明全集（search_knowledge_links → search_kb）。
+     * 跨轮、跨路由与跨检索模式始终保持 tools JSON 字节恒定，避免增删工具声明破坏上游 KV Cache 前缀。
+     */
+    public List<AiFunction> getStableSessionTools() {
+        return List.of(SEARCH_KNOWLEDGE_LINKS, SEARCH_KB);
+    }
+
+    /**
+     * 构建受控禁用态工具处理器（零 IO、零外呼）：
+     * 在保持上游 tools 声明前缀不变的前提下，为当前轮次不启用的工具提供确定性降级响应，
+     * 兼具 KV Cache 前缀稳定与最小权限隔离（Action Masking 云端等效替代）。
+     */
+    public ToolHandler buildDisabledToolHandler(String reason) {
+        String safeReason = (reason != null && !reason.isBlank())
+                ? reason.trim()
+                : "当前轮次未启用该检索工具，请直接基于对话上下文与自身知识作答。";
+        return argumentsJson -> Mono.just(safeReason);
+    }
+
+    /**
      * 构建用户私有知识库工具（可选，用户选择知识库时才注入）
      */
     public AiFunction getKbTool() {

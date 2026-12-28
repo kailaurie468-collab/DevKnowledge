@@ -1,9 +1,13 @@
 package com.devknowledge.controller;
 
+import com.devknowledge.dto.CodeVerifyRequest;
+import com.devknowledge.dto.CodeVerifyResponse;
 import com.devknowledge.dto.GenerateDemoRequest;
 import com.devknowledge.model.Demo;
+import com.devknowledge.security.IpRateLimiter;
 import com.devknowledge.service.DemoService;
-import lombok.RequiredArgsConstructor;
+import com.devknowledge.service.sandbox.CodeVerificationService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -13,22 +17,44 @@ import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.time.Duration;
 import java.util.UUID;
 
 /**
- * Demo 生成接口
+ * Demo 生成与代码静态校验接口
  * 统一从 ReactiveSecurityContextHolder 读取已认证 userId（未认证返回 401），
- * 前置 AI 配置检查采用响应式 Mono.defer 链，绝不在 WebFlux 事件循环线程同步查库。
+ * 前置 AI 配置检查与代码校验均采用响应式非阻塞链路，绝不在 WebFlux 事件循环线程同步阻塞。
  */
 @RestController
 @RequestMapping("/api/demos")
-@RequiredArgsConstructor
 public class DemoController {
 
+    private static final int MAX_VERIFY_PER_MINUTE = 20;
+    private static final Duration VERIFY_RATE_LIMIT_WINDOW = Duration.ofMinutes(1);
+
     private final DemoService demoService;
+    private final CodeVerificationService codeVerificationService;
+    private final IpRateLimiter ipRateLimiter;
+
+    /**
+     * 兼容既有仅测试 generate/CRUD 端点的单测构造器
+     */
+    public DemoController(DemoService demoService) {
+        this(demoService, null, null);
+    }
+
+    @Autowired
+    public DemoController(DemoService demoService,
+                          @Autowired(required = false) CodeVerificationService codeVerificationService,
+                          @Autowired(required = false) IpRateLimiter ipRateLimiter) {
+        this.demoService = demoService;
+        this.codeVerificationService = codeVerificationService;
+        this.ipRateLimiter = ipRateLimiter;
+    }
 
     /**
      * 流式生成 Demo（响应式前置鉴权与 AI 配置检查）
@@ -44,6 +70,31 @@ public class DemoController {
                             return Mono.just(userId);
                         }))
                 .flatMapMany(userId -> demoService.generateDemo(userId, req));
+    }
+
+    /**
+     * 零 RCE 无外网受控静态代码校验（受 /api/** JWT 鉴权并接入 IpRateLimiter 每分钟 20 次限流）
+     */
+    @PostMapping("/verify")
+    public Mono<ResponseEntity<CodeVerifyResponse>> verifyCode(
+            ServerWebExchange exchange,
+            @RequestBody(required = false) CodeVerifyRequest req) {
+        return Mono.defer(this::resolveCurrentUserId)
+                .flatMap(userId -> {
+                    if (ipRateLimiter != null && exchange != null) {
+                        ipRateLimiter.checkLimit(
+                                "demos:verify",
+                                exchange.getRequest(),
+                                MAX_VERIFY_PER_MINUTE,
+                                VERIFY_RATE_LIMIT_WINDOW);
+                    }
+                    if (codeVerificationService == null) {
+                        return Mono.error(new ResponseStatusException(
+                                HttpStatus.SERVICE_UNAVAILABLE, "代码静态校验服务暂不可用"));
+                    }
+                    return codeVerificationService.verify(req);
+                })
+                .map(ResponseEntity::ok);
     }
 
     @GetMapping

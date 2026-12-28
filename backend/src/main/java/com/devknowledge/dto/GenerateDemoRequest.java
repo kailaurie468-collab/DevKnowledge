@@ -35,6 +35,23 @@ public class GenerateDemoRequest {
     /** 挂载的 Skill ID（可选，验权后将该 Skill 方法论步骤注入 System Prompt） */
     private UUID skillId;
 
+    /** 显式开启全库精读 CAG 模式（默认 false，仅在 0 < totalTokens <= 48000 时可用） */
+    private Boolean cagMode;
+
+    /** 自动代码修复轮次（可选，默认 0，服务端硬限 0..2，超出返回 400） */
+    private Integer repairRound;
+
+    public boolean isCagModeEnabled() {
+        return Boolean.TRUE.equals(cagMode);
+    }
+
+    /**
+     * 解析当前自动修复轮次（缺省默认 0）
+     */
+    public int resolveRepairRound() {
+        return repairRound != null ? repairRound : 0;
+    }
+
     /**
      * 解析有效的检索来源模式（支持 none / rag / wiki / auto），
      * 保持对未传 retrievalSource 旧客户端请求的向后兼容（有 kbId 时默认 rag，否则 none）。

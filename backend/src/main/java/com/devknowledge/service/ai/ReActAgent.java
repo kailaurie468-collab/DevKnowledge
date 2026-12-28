@@ -2,27 +2,36 @@ package com.devknowledge.service.ai;
 
 import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.service.SensitiveDataSanitizer;
+import com.devknowledge.service.TokenCounterService;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.regex.Pattern;
 
 /**
  * ReAct (Reasoning + Acting) Agent 引擎
  * 纯响应式管道编排：
  * 1. 全程无 block()、无裸 subscribe()，下游 cancel 自动沿 Reactor 订阅链实时向上传播并销毁上游连接；
- * 2. 严格捕获畸形 tool_call（缺失/非法/未注册 function name 或非法 JSON 参数），显式发出 ERROR + DONE 终止流；
- * 3. 全会话参数规范化签名去重防死循环，合并单轮消息避免连续同角色消息冲突。
+ * 2. 严格遵循标准 OpenAI tool_calls / role="tool" 协议，单轮多工具支持并发非阻塞执行（concurrency=4，单工具 15s 超时）；
+ *    结果落预分配槽 outcomes[seq]，全部完成后严格按 0..N-1 原序回注 1 assistant(toolCalls) + N role="tool"；
+ * 3. 运行期异常/超时经 onErrorResume 转 isError=true role="tool" 回注自愈（受 consecutiveAllFail < 2 兜底）；
+ *    缺失/非法/未注册函数名及坏 JSON 维持既定 ERROR + DONE 终止流；
+ * 4. 集成 ContextOrchestrator 预算编排与全会话参数规范化签名去重（拦截 A->B->A->B 死循环）。
  */
 @Component
 public class ReActAgent {
@@ -31,21 +40,49 @@ public class ReActAgent {
     private static final int DEFAULT_MAX_ITERATIONS = 5;
     private static final int ABSOLUTE_MAX_ITERATIONS = 8;
     private static final int TOOL_RESULT_PREVIEW_LIMIT = 500;
+    private static final int TOOL_EXECUTION_CONCURRENCY = 4;
+    private static final Duration DEFAULT_TOOL_EXECUTION_TIMEOUT = Duration.ofSeconds(15);
     private static final Pattern FUNCTION_NAME_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{1,64}$");
 
     private final AiProviderFactory aiProviderFactory;
+    private final ContextOrchestrator contextOrchestrator;
+    private final Duration toolExecutionTimeout;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     public ReActAgent(AiProviderFactory aiProviderFactory) {
-        this.aiProviderFactory = aiProviderFactory;
+        this(aiProviderFactory, new ContextOrchestrator(new TokenCounterService()), DEFAULT_TOOL_EXECUTION_TIMEOUT);
     }
+
+    @Autowired
+    public ReActAgent(AiProviderFactory aiProviderFactory, ContextOrchestrator contextOrchestrator) {
+        this(aiProviderFactory, contextOrchestrator, DEFAULT_TOOL_EXECUTION_TIMEOUT);
+    }
+
+    /**
+     * 可指定单工具超时时间的构造器（便于单元测试快速覆盖超时自愈场景）。
+     */
+    public ReActAgent(AiProviderFactory aiProviderFactory,
+                      ContextOrchestrator contextOrchestrator,
+                      Duration toolExecutionTimeout) {
+        this.aiProviderFactory = aiProviderFactory;
+        this.contextOrchestrator = contextOrchestrator != null
+                ? contextOrchestrator
+                : new ContextOrchestrator(new TokenCounterService());
+        this.toolExecutionTimeout = (toolExecutionTimeout != null
+                && !toolExecutionTimeout.isNegative()
+                && !toolExecutionTimeout.isZero())
+                ? toolExecutionTimeout
+                : DEFAULT_TOOL_EXECUTION_TIMEOUT;
+    }
+
+    // ==================== 单轮兼容入口（零破坏既有调用方） ====================
 
     /**
      * 运行 ReAct 循环（使用默认最大轮数）
      */
     public Flux<AiChunk> run(String systemPrompt, String userMessage,
-                              List<AiFunction> tools, Map<String, ToolHandler> handlers,
-                              UserAiConfig config) {
+                             List<AiFunction> tools, Map<String, ToolHandler> handlers,
+                             UserAiConfig config) {
         return run(systemPrompt, userMessage, tools, handlers, config, DEFAULT_MAX_ITERATIONS);
     }
 
@@ -55,8 +92,8 @@ public class ReActAgent {
      * @param maxIterations 最大推理轮数（1-8，超出范围自动修正）
      */
     public Flux<AiChunk> run(String systemPrompt, String userMessage,
-                              List<AiFunction> tools, Map<String, ToolHandler> handlers,
-                              UserAiConfig config, int maxIterations) {
+                             List<AiFunction> tools, Map<String, ToolHandler> handlers,
+                             UserAiConfig config, int maxIterations) {
         return run(systemPrompt, userMessage, tools, handlers, config, maxIterations, null);
     }
 
@@ -67,22 +104,109 @@ public class ReActAgent {
      * @param toolCallCounts 工具调用次数统计 map，传 null 则不追踪
      */
     public Flux<AiChunk> run(String systemPrompt, String userMessage,
-                              List<AiFunction> tools, Map<String, ToolHandler> handlers,
-                              UserAiConfig config, int maxIterations,
-                              Map<String, AtomicInteger> toolCallCounts) {
+                             List<AiFunction> tools, Map<String, ToolHandler> handlers,
+                             UserAiConfig config, int maxIterations,
+                             Map<String, AtomicInteger> toolCallCounts) {
+        return runWithHistory(
+                config,
+                systemPrompt,
+                List.of(),
+                userMessage != null ? userMessage : "",
+                tools,
+                handlers,
+                maxIterations,
+                toolCallCounts,
+                this.contextOrchestrator
+        );
+    }
 
-        int effectiveMax = Math.max(1, Math.min(maxIterations, ABSOLUTE_MAX_ITERATIONS));
+    // ==================== 多轮历史标准入口 ====================
+
+    /**
+     * 带多轮对话历史的 ReAct 推理入口（使用默认 ContextOrchestrator）。
+     */
+    public Flux<AiChunk> runWithHistory(UserAiConfig config,
+                                        String systemPrompt,
+                                        List<AiProviderAdapter.ChatMessage> history,
+                                        String userMessage,
+                                        List<AiFunction> tools,
+                                        Map<String, ToolHandler> handlers,
+                                        int maxRounds) {
+        return runWithHistory(
+                config, systemPrompt, history, userMessage, tools, handlers, maxRounds, null, this.contextOrchestrator);
+    }
+
+    /**
+     * 带多轮对话历史与工具调用次数追踪的 ReAct 推理入口（使用默认 ContextOrchestrator）。
+     */
+    public Flux<AiChunk> runWithHistory(UserAiConfig config,
+                                        String systemPrompt,
+                                        List<AiProviderAdapter.ChatMessage> history,
+                                        String userMessage,
+                                        List<AiFunction> tools,
+                                        Map<String, ToolHandler> handlers,
+                                        int maxRounds,
+                                        Map<String, AtomicInteger> toolCallCounts) {
+        return runWithHistory(
+                config, systemPrompt, history, userMessage, tools, handlers, maxRounds, toolCallCounts, this.contextOrchestrator);
+    }
+
+    /**
+     * 带多轮对话历史、工具调用统计与自定义 ContextOrchestrator 的 ReAct 推理核心入口。
+     */
+    public Flux<AiChunk> runWithHistory(UserAiConfig config,
+                                        String systemPrompt,
+                                        List<AiProviderAdapter.ChatMessage> history,
+                                        String userMessage,
+                                        List<AiFunction> tools,
+                                        Map<String, ToolHandler> handlers,
+                                        int maxRounds,
+                                        Map<String, AtomicInteger> toolCallCounts,
+                                        ContextOrchestrator orchestrator) {
+        return runWithHistory(
+                config, systemPrompt, history, userMessage, tools, handlers,
+                maxRounds, toolCallCounts, orchestrator, null);
+    }
+
+    /**
+     * 带多轮对话历史、工具调用统计、自定义 ContextOrchestrator 及编排结果观测器的 ReAct 推理核心入口。
+     */
+    public Flux<AiChunk> runWithHistory(UserAiConfig config,
+                                        String systemPrompt,
+                                        List<AiProviderAdapter.ChatMessage> history,
+                                        String userMessage,
+                                        List<AiFunction> tools,
+                                        Map<String, ToolHandler> handlers,
+                                        int maxRounds,
+                                        Map<String, AtomicInteger> toolCallCounts,
+                                        ContextOrchestrator orchestrator,
+                                        AtomicReference<ContextOrchestrator.OrchestrationResult> lastOrchestrationRef) {
+
+        int effectiveMax = Math.max(1, Math.min(maxRounds, ABSOLUTE_MAX_ITERATIONS));
+        ContextOrchestrator effectiveOrchestrator = orchestrator != null ? orchestrator : this.contextOrchestrator;
 
         return Flux.defer(() -> {
             if (config == null) {
                 return Flux.just(AiChunk.error("AI 配置不能为空"), AiChunk.done());
             }
 
-            log.info("ReAct Agent 启动，maxIterations={}", effectiveMax);
+            log.info("ReAct Agent 启动，maxRounds={}, historySize={}",
+                    effectiveMax, history != null ? history.size() : 0);
             AiProviderAdapter adapter = aiProviderFactory.getAdapter(config.getProvider());
 
             List<AiProviderAdapter.ChatMessage> messages = Collections.synchronizedList(new ArrayList<>());
-            messages.add(new AiProviderAdapter.ChatMessage("user", userMessage != null ? userMessage : ""));
+            if (history != null && !history.isEmpty()) {
+                for (AiProviderAdapter.ChatMessage h : history) {
+                    if (h != null) {
+                        messages.add(h);
+                    }
+                }
+            }
+            if (userMessage != null) {
+                messages.add(AiProviderAdapter.ChatMessage.user(userMessage));
+            } else if (messages.isEmpty()) {
+                messages.add(AiProviderAdapter.ChatMessage.user(""));
+            }
 
             List<AiFunction> safeTools = tools != null ? tools : List.of();
             Map<String, ToolHandler> safeHandlers = handlers != null ? handlers : Map.of();
@@ -103,7 +227,9 @@ public class ReActAgent {
                     config,
                     seenSignatures,
                     consecutiveAllFail,
-                    toolCallCounts
+                    toolCallCounts,
+                    effectiveOrchestrator,
+                    lastOrchestrationRef
             );
         }).onErrorResume(e -> {
             String rawMsg = e.getMessage();
@@ -120,55 +246,95 @@ public class ReActAgent {
     }
 
     /**
-     * 执行单轮响应式推理（流式输出 -> 边界检查 -> 非阻塞工具执行 -> 按需进入下一轮）
+     * 执行单轮响应式推理（上下文编排 -> 流式输出 -> 边界检查 -> 并发非阻塞工具执行 -> 原序回注 -> 下一轮）
      */
     private Flux<AiChunk> executeRound(int currentRound,
-                                        int maxIterations,
-                                        AiProviderAdapter adapter,
-                                        String systemPrompt,
-                                        List<AiProviderAdapter.ChatMessage> messages,
-                                        List<AiFunction> tools,
-                                        Map<String, ToolHandler> handlers,
-                                        UserAiConfig config,
-                                        Set<String> seenSignatures,
-                                        AtomicInteger consecutiveAllFail,
-                                        Map<String, AtomicInteger> toolCallCounts) {
-        return Flux.defer(() -> {
-            log.info("ReAct 第 {} 轮开始，消息数: {}", currentRound + 1, messages.size());
+                                       int maxIterations,
+                                       AiProviderAdapter adapter,
+                                       String systemPrompt,
+                                       List<AiProviderAdapter.ChatMessage> messages,
+                                       List<AiFunction> tools,
+                                       Map<String, ToolHandler> handlers,
+                                       UserAiConfig config,
+                                       Set<String> seenSignatures,
+                                       AtomicInteger consecutiveAllFail,
+                                       Map<String, AtomicInteger> toolCallCounts,
+                                       ContextOrchestrator orchestrator,
+                                       AtomicReference<ContextOrchestrator.OrchestrationResult> lastOrchestrationRef) {
+        return Flux.deferContextual(ctx -> {
+            // 每轮调用前经 ContextOrchestrator 检查预算，未达 70% 水位保持 Append-Only 原样不改写
+            List<AiProviderAdapter.ChatMessage> rawSnapshot;
+            synchronized (messages) {
+                rawSnapshot = new ArrayList<>(messages);
+            }
+            ContextOrchestrator.OrchestrationResult orchestrated = orchestrator.orchestrate(
+                    systemPrompt, rawSnapshot, tools, config);
+            if (lastOrchestrationRef != null) {
+                lastOrchestrationRef.set(orchestrated);
+            }
+            ContextOrchestrator.recordCaptureIfPresent(ctx, orchestrated);
+            List<AiProviderAdapter.ChatMessage> roundMessagesSnapshot = orchestrated.messages();
+            if (orchestrated.folded() || orchestrated.compacted()) {
+                synchronized (messages) {
+                    messages.clear();
+                    messages.addAll(roundMessagesSnapshot);
+                }
+            }
+
+            log.info("ReAct 第 {} 轮开始，消息数: {}", currentRound + 1, roundMessagesSnapshot.size());
 
             AtomicBoolean hasToolCall = new AtomicBoolean(false);
+            AtomicBoolean sawThought = new AtomicBoolean(false);
+            AtomicInteger toolIndexCounter = new AtomicInteger(0);
             List<AiChunk> toolCallChunks = Collections.synchronizedList(new ArrayList<>());
             StringBuilder roundTextCollector = new StringBuilder();
-
-            List<AiProviderAdapter.ChatMessage> roundMessagesSnapshot = new ArrayList<>(messages);
+            StringBuilder roundThoughtCollector = new StringBuilder();
 
             Flux<AiChunk> streamStep = adapter.streamWithTools(systemPrompt, roundMessagesSnapshot, tools, config)
-                    .concatMap(chunk -> {
+                    .handle((chunk, sink) -> {
                         if (chunk == null) {
-                            return Flux.empty();
+                            return;
                         }
                         if (chunk.getType() == AiChunkType.TOOL_CALL) {
                             hasToolCall.set(true);
-                            AiChunk validated = validateAndNormalizeToolCall(chunk, handlers);
+                            int idx = toolIndexCounter.getAndIncrement();
+                            String fallbackThought = sawThought.get() ? roundThoughtCollector.toString() : null;
+                            AiChunk validated = validateAndNormalizeToolCall(
+                                    chunk, handlers, currentRound, idx, fallbackThought);
                             toolCallChunks.add(validated);
-                            return Flux.just(AiChunk.toolCall(validated.getFunctionName(), validated.getArguments()));
+                            // 下发携带 toolCallId 的标准 tool_call 事件供 SSE 与前端精确配对
+                            sink.next(AiChunk.toolCall(
+                                    validated.getToolCallId(),
+                                    validated.getFunctionName(),
+                                    validated.getArguments(),
+                                    null));
+                            return;
                         }
                         if (chunk.getType() == AiChunkType.TEXT) {
                             if (chunk.getContent() != null) {
                                 roundTextCollector.append(chunk.getContent());
                             }
-                            return Flux.just(chunk);
+                            sink.next(chunk);
+                            return;
                         }
-                        if (chunk.getType() == AiChunkType.THOUGHT || chunk.getType() == AiChunkType.WARNING) {
-                            return Flux.just(chunk);
+                        if (chunk.getType() == AiChunkType.THOUGHT) {
+                            sawThought.set(true);
+                            if (chunk.getContent() != null) {
+                                roundThoughtCollector.append(chunk.getContent());
+                            }
+                            sink.next(chunk);
+                            return;
+                        }
+                        if (chunk.getType() == AiChunkType.WARNING) {
+                            sink.next(chunk);
+                            return;
                         }
                         if (chunk.getType() == AiChunkType.ERROR) {
                             String errMsg = chunk.getContent() != null && !chunk.getContent().isBlank()
                                     ? chunk.getContent()
                                     : "AI 流式响应错误";
-                            return Flux.error(new ReActTerminalException(errMsg));
+                            sink.error(new ReActTerminalException(errMsg));
                         }
-                        return Flux.empty();
                     });
 
             Flux<AiChunk> postRoundStep = Flux.defer(() -> {
@@ -189,10 +355,15 @@ public class ReActAgent {
                     );
                 }
 
-                // 3. 死循环检测（对比全会话历史签名及同轮重复签名）
-                List<String> roundSignatures = new ArrayList<>(toolCallChunks.size());
+                List<AiChunk> validatedBatch;
+                synchronized (toolCallChunks) {
+                    validatedBatch = new ArrayList<>(toolCallChunks);
+                }
+
+                // 3. 死循环检测（对比全会话历史签名及同轮重复签名，拦截 A->B->A->B）
+                List<String> roundSignatures = new ArrayList<>(validatedBatch.size());
                 Set<String> currentRoundSet = new HashSet<>();
-                for (AiChunk tc : toolCallChunks) {
+                for (AiChunk tc : validatedBatch) {
                     String sig = tc.getFunctionName() + ":" + normalizeArgs(tc.getArguments());
                     if (seenSignatures.contains(sig) || !currentRoundSet.add(sig)) {
                         log.warn("检测到重复工具调用死循环: function={}", tc.getFunctionName());
@@ -205,14 +376,20 @@ public class ReActAgent {
                 }
                 seenSignatures.addAll(roundSignatures);
 
-                // 4. 响应式非阻塞依次执行本轮所有工具
-                List<ExecutedToolOutcome> outcomes = Collections.synchronizedList(new ArrayList<>());
+                // 4. 为本轮工具调用编排 seq，并发非阻塞执行（concurrency=4，单工具 15s 超时），结果落预分配槽 outcomes[seq]
+                List<IndexedToolCall> indexed = new ArrayList<>(validatedBatch.size());
+                for (int seq = 0; seq < validatedBatch.size(); seq++) {
+                    indexed.add(new IndexedToolCall(seq, validatedBatch.get(seq)));
+                }
+                AtomicReferenceArray<ExecutedToolOutcome> outcomes = new AtomicReferenceArray<>(indexed.size());
                 AtomicBoolean anySucceeded = new AtomicBoolean(false);
 
-                Flux<AiChunk> toolExecutionFlux = Flux.fromIterable(new ArrayList<>(toolCallChunks))
-                        .concatMap(tc -> executeToolReactive(tc, handlers, toolCallCounts, outcomes, anySucceeded));
+                Flux<AiChunk> toolExecutionFlux = Flux.fromIterable(indexed)
+                        .flatMap(ic -> executeToolReactive(ic, handlers, toolCallCounts, outcomes, anySucceeded),
+                                TOOL_EXECUTION_CONCURRENCY);
 
                 Flux<AiChunk> nextRoundFlux = Flux.defer(() -> {
+                    // 全部工具完成后严格按 0..N-1 原序回注 1 assistant(toolCalls) + N role="tool"
                     appendRoundConversationHistory(messages, roundTextCollector.toString().trim(), outcomes);
 
                     if (!anySucceeded.get()) {
@@ -239,7 +416,9 @@ public class ReActAgent {
                             config,
                             seenSignatures,
                             consecutiveAllFail,
-                            toolCallCounts
+                            toolCallCounts,
+                            orchestrator,
+                            lastOrchestrationRef
                     );
                 });
 
@@ -251,9 +430,15 @@ public class ReActAgent {
     }
 
     /**
-     * 严格校验并标准化 tool_call，拦截缺失/非法/未注册 function name 及损坏 JSON 参数
+     * 严格校验并标准化 tool_call：
+     * 缺失/非法/未注册 function name 及损坏 JSON 参数维持 P0-T06 既定 ERROR + DONE 终止策略；
+     * 缺失 toolCallId 时自动合成 call_{round}_{idx}。
      */
-    private AiChunk validateAndNormalizeToolCall(AiChunk toolCall, Map<String, ToolHandler> handlers) {
+    private AiChunk validateAndNormalizeToolCall(AiChunk toolCall,
+                                                 Map<String, ToolHandler> handlers,
+                                                 int currentRound,
+                                                 int indexInRound,
+                                                 String fallbackThought) {
         String rawName = toolCall.getFunctionName();
         if (rawName == null || rawName.isBlank()) {
             throw new ReActTerminalException("AI 返回了畸形的工具调用：缺少 function name");
@@ -277,84 +462,114 @@ public class ReActAgent {
             throw new ReActTerminalException("工具 " + fnName + " 参数 JSON 解析失败");
         }
 
-        return AiChunk.toolCall(fnName, normalizedArgsJson, toolCall.getReasoningContent());
+        String callId = (toolCall.getToolCallId() != null && !toolCall.getToolCallId().isBlank())
+                ? toolCall.getToolCallId().trim()
+                : ("call_" + currentRound + "_" + indexInRound);
+        String effectiveReasoning = toolCall.getReasoningContent() != null
+                ? toolCall.getReasoningContent()
+                : fallbackThought;
+
+        return AiChunk.toolCall(callId, fnName, normalizedArgsJson, effectiveReasoning);
     }
 
     /**
-     * 响应式执行单个工具，绝不调用 block()
+     * 响应式非阻塞执行单个工具（带 15s 超时保护与 onErrorResume 自愈转 isError=true），绝不调用 block()。
      */
-    private Flux<AiChunk> executeToolReactive(AiChunk toolCall,
-                                               Map<String, ToolHandler> handlers,
-                                               Map<String, AtomicInteger> toolCallCounts,
-                                               List<ExecutedToolOutcome> outcomes,
-                                               AtomicBoolean anySucceeded) {
+    private Mono<AiChunk> executeToolReactive(IndexedToolCall indexedCall,
+                                              Map<String, ToolHandler> handlers,
+                                              Map<String, AtomicInteger> toolCallCounts,
+                                              AtomicReferenceArray<ExecutedToolOutcome> outcomes,
+                                              AtomicBoolean anySucceeded) {
+        AiChunk toolCall = indexedCall.toolCall();
+        String callId = toolCall.getToolCallId();
         String fnName = toolCall.getFunctionName();
         String fnArgs = toolCall.getArguments();
         String reasoning = toolCall.getReasoningContent();
         ToolHandler handler = handlers.get(fnName);
 
-        log.info("响应式执行工具: {}, argsLength={}", fnName, fnArgs != null ? fnArgs.length() : 0);
+        log.info("响应式并发执行工具 [seq={}, id={}]: {}, argsLength={}",
+                indexedCall.seq(), callId, fnName, fnArgs != null ? fnArgs.length() : 0);
 
         return Mono.defer(() -> {
-            Mono<String> execution = handler.execute(fnArgs);
-            return execution != null ? execution : Mono.just("");
-        })
-        .defaultIfEmpty("")
-        .map(result -> {
-            log.info("工具 {} 执行完成，结果长度: {}", fnName, result.length());
-            if (toolCallCounts != null) {
-                toolCallCounts.computeIfAbsent(fnName, k -> new AtomicInteger(0)).incrementAndGet();
-            }
-            if (!result.isBlank()) {
-                anySucceeded.set(true);
-            }
-            outcomes.add(new ExecutedToolOutcome(fnName, result, reasoning, false));
-            return AiChunk.toolResult(fnName, truncatePreview(result));
-        })
-        .onErrorResume(e -> {
-            log.error("工具 {} 执行异常: type={}, message={}",
-                    fnName, e.getClass().getSimpleName(), SensitiveDataSanitizer.sanitize(e.getMessage()));
-            String errMsg = "工具 " + fnName + " 执行失败: "
-                    + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
-            outcomes.add(new ExecutedToolOutcome(fnName, errMsg, reasoning, true));
-            return Mono.just(AiChunk.toolResult(fnName, errMsg));
-        })
-        .flux();
+                    Mono<String> execution = handler.execute(fnArgs);
+                    return execution != null ? execution : Mono.just("");
+                })
+                .timeout(toolExecutionTimeout)
+                .defaultIfEmpty("")
+                .map(result -> {
+                    log.info("工具 {} [{}] 执行完成，结果长度: {}", fnName, callId, result.length());
+                    if (toolCallCounts != null) {
+                        toolCallCounts.computeIfAbsent(fnName, k -> new AtomicInteger(0)).incrementAndGet();
+                    }
+                    if (!result.isBlank()) {
+                        anySucceeded.set(true);
+                    }
+                    outcomes.set(indexedCall.seq(),
+                            new ExecutedToolOutcome(callId, fnName, fnArgs, result, reasoning, false));
+                    return AiChunk.toolResult(callId, fnName, truncatePreview(result), false);
+                })
+                .onErrorResume(e -> {
+                    boolean timedOut = e instanceof TimeoutException;
+                    log.error("工具 {} [{}] 执行{}: type={}, message={}",
+                            fnName, callId, timedOut ? "超时" : "异常",
+                            e.getClass().getSimpleName(), SensitiveDataSanitizer.sanitize(e.getMessage()));
+                    String errMsg = timedOut
+                            ? "工具 " + fnName + " 执行超时（超过 "
+                            + Math.max(1L, toolExecutionTimeout.toSeconds()) + " 秒），请调整参数或换用其他方式重试"
+                            : "工具 " + fnName + " 执行失败: "
+                            + (e.getMessage() != null
+                            ? SensitiveDataSanitizer.sanitize(e.getMessage())
+                            : e.getClass().getSimpleName());
+                    outcomes.set(indexedCall.seq(),
+                            new ExecutedToolOutcome(callId, fnName, fnArgs, errMsg, reasoning, true));
+                    return Mono.just(AiChunk.toolResult(callId, fnName, errMsg, true));
+                });
     }
 
     /**
-     * 将本轮文本输出与全部工具调用合并写入对话历史（每轮仅追加 1 条 assistant + 1 条 user，杜绝连续同角色消息）
+     * 按标准 OpenAI 工具协议严格以 0..N-1 原序回注本轮历史：
+     * 追加 1 条 assistant(toolCalls, reasoningContent) + N 条 role="tool"(toolCallId, content, isError)。
      */
     private void appendRoundConversationHistory(List<AiProviderAdapter.ChatMessage> messages,
-                                                 String roundText,
-                                                 List<ExecutedToolOutcome> outcomes) {
-        if (outcomes.isEmpty()) {
+                                                String roundText,
+                                                AtomicReferenceArray<ExecutedToolOutcome> outcomes) {
+        int len = outcomes.length();
+        if (len == 0) {
             return;
         }
-        String firstReasoning = null;
-        List<String> calledNames = new ArrayList<>(outcomes.size());
-        StringBuilder userFeedback = new StringBuilder();
+        String roundReasoning = null;
+        List<ToolCall> toolCalls = new ArrayList<>(len);
+        List<AiProviderAdapter.ChatMessage> toolMessages = new ArrayList<>(len);
 
-        for (ExecutedToolOutcome outcome : outcomes) {
-            calledNames.add(outcome.fnName());
-            if (firstReasoning == null && outcome.reasoning() != null && !outcome.reasoning().isEmpty()) {
-                firstReasoning = outcome.reasoning();
+        for (int i = 0; i < len; i++) {
+            ExecutedToolOutcome outcome = outcomes.get(i);
+            if (outcome == null) {
+                continue;
             }
-            if (outcome.isError()) {
-                userFeedback.append("工具 ").append(outcome.fnName()).append(" 执行错误:\n")
-                        .append(outcome.content()).append("\n\n");
-            } else {
-                userFeedback.append("工具 ").append(outcome.fnName()).append(" 的返回结果:\n")
-                        .append(outcome.content()).append("\n\n");
+            if (outcome.reasoning() != null) {
+                if (roundReasoning == null || (roundReasoning.isEmpty() && !outcome.reasoning().isEmpty())) {
+                    roundReasoning = outcome.reasoning();
+                }
             }
+            toolCalls.add(new ToolCall(outcome.toolCallId(), outcome.fnName(), outcome.fnArgs()));
+            toolMessages.add(AiProviderAdapter.ChatMessage.tool(
+                    outcome.toolCallId(),
+                    outcome.fnName(),
+                    outcome.content() != null ? outcome.content() : "",
+                    outcome.isError()));
         }
-        userFeedback.append("请基于以上信息继续回答。");
 
-        String toolSummary = "我调用了工具 " + String.join(", ", calledNames) + " 获取参考信息。";
-        String assistantContent = roundText.isEmpty() ? toolSummary : (roundText + "\n" + toolSummary);
+        if (toolCalls.isEmpty()) {
+            return;
+        }
 
-        messages.add(new AiProviderAdapter.ChatMessage("assistant", assistantContent, null, firstReasoning));
-        messages.add(new AiProviderAdapter.ChatMessage("user", userFeedback.toString()));
+        synchronized (messages) {
+            messages.add(AiProviderAdapter.ChatMessage.assistant(
+                    roundText != null ? roundText : "",
+                    roundReasoning,
+                    toolCalls));
+            messages.addAll(toolMessages);
+        }
     }
 
     /**
@@ -420,7 +635,15 @@ public class ReActAgent {
                 : text.substring(0, TOOL_RESULT_PREVIEW_LIMIT) + "...";
     }
 
-    private record ExecutedToolOutcome(String fnName, String content, String reasoning, boolean isError) {}
+    private record IndexedToolCall(int seq, AiChunk toolCall) {}
+
+    private record ExecutedToolOutcome(
+            String toolCallId,
+            String fnName,
+            String fnArgs,
+            String content,
+            String reasoning,
+            boolean isError) {}
 
     private static class ReActTerminalException extends RuntimeException {
         ReActTerminalException(String message) {

@@ -248,13 +248,18 @@ class ReActAgentTest {
                         );
                 assertThat(counts.get("search_kb").get()).isEqualTo(1);
 
-                // 验证消息序列无连续 assistant 冲突
+                // 验证标准 OpenAI 工具协议消息序列：user -> assistant(toolCalls, reasoning) -> role=tool(toolCallId)
                 List<AiProviderAdapter.ChatMessage> history = secondRoundMessages.get();
                 assertThat(history).hasSize(3);
                 assertThat(history.get(0).role()).isEqualTo("user");
                 assertThat(history.get(1).role()).isEqualTo("assistant");
                 assertThat(history.get(1).reasoningContent()).isEqualTo("需要查资料");
-                assertThat(history.get(2).role()).isEqualTo("user");
+                assertThat(history.get(1).toolCalls()).hasSize(1);
+                String expectedCallId = history.get(1).toolCalls().get(0).id();
+                assertThat(expectedCallId).isNotBlank();
+                assertThat(history.get(1).toolCalls().get(0).name()).isEqualTo("search_kb");
+                assertThat(history.get(2).role()).isEqualTo("tool");
+                assertThat(history.get(2).toolCallId()).isEqualTo(expectedCallId);
                 assertThat(history.get(2).content()).contains("响应式流严禁调用 block()");
             } finally {
                 nonBlockingScheduler.dispose();
@@ -495,6 +500,304 @@ class ReActAgentTest {
                     .filter(c -> c.getType() == AiChunkType.TEXT && c.getContent() != null)
                     .map(AiChunk::getContent)
                     .anyMatch(t -> t.contains("检测到重复工具调用"))).isTrue();
+        }
+
+        @Test
+        @DisplayName("A -> B -> A -> B 双工具交替死循环被全会话签名集合拦截")
+        void blocksABABAlternatingLoop() {
+            AtomicInteger round = new AtomicInteger(0);
+            AiProviderAdapter ababAdapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    int r = round.incrementAndGet();
+                    return switch (r) {
+                        case 1 -> Flux.just(AiChunk.toolCall("c1", "tool_a", "{\"k\":\"1\"}", null));
+                        case 2 -> Flux.just(AiChunk.toolCall("c2", "tool_b", "{\"k\":\"2\"}", null));
+                        case 3 -> Flux.just(AiChunk.toolCall("c3", "tool_a", "{\"k\":\"1\"}", null));
+                        default -> Flux.just(AiChunk.toolCall("c4", "tool_b", "{\"k\":\"2\"}", null));
+                    };
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+
+            ReActAgent agent = createAgentWithStubAdapter(ababAdapter);
+            AtomicInteger executions = new AtomicInteger(0);
+            List<AiChunk> chunks = agent.run(
+                            "sys", "test",
+                            List.of(new AiFunction("tool_a", "a", "{}"), new AiFunction("tool_b", "b", "{}")),
+                            Map.of(
+                                    "tool_a", args -> { executions.incrementAndGet(); return Mono.just("res_a"); },
+                                    "tool_b", args -> { executions.incrementAndGet(); return Mono.just("res_b"); }
+                            ),
+                            config, 8)
+                    .collectList()
+                    .block(Duration.ofSeconds(3));
+
+            assertThat(executions.get()).isEqualTo(2);
+            assertThat(round.get()).isEqualTo(3);
+            assertThat(chunks).isNotNull();
+            assertThat(chunks.get(chunks.size() - 1).getType()).isEqualTo(AiChunkType.DONE);
+            assertThat(chunks.stream()
+                    .filter(c -> c.getType() == AiChunkType.TEXT && c.getContent() != null)
+                    .map(AiChunk::getContent)
+                    .anyMatch(t -> t.contains("检测到重复工具调用"))).isTrue();
+        }
+    }
+
+    // ==================== 5. P2-T01 并发多工具原序回注、超时/异常自愈与 runWithHistory ====================
+
+    @Nested
+    @DisplayName("P2-T01 - 并发多工具原序回注、超时自愈与多轮 runWithHistory")
+    class ParallelToolsAndHistoryTests {
+
+        @Test
+        @DisplayName("同轮 3 个工具非阻塞并发执行（慢工具先发后完），SSE 带 toolCallId 且回注严格按 0..2 原序")
+        void executesMultipleToolsConcurrentlyAndReinjectsInOriginalOrder() {
+            AtomicInteger round = new AtomicInteger(0);
+            AtomicReference<List<AiProviderAdapter.ChatMessage>> secondRoundMsgs = new AtomicReference<>();
+
+            AiProviderAdapter multiToolAdapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    int r = round.incrementAndGet();
+                    if (r == 1) {
+                        return Flux.just(
+                                AiChunk.toolCall("call_slow", "tool_slow", "{\"id\":0}", "并行检索"),
+                                AiChunk.toolCall("call_fast", "tool_fast", "{\"id\":1}", "并行检索"),
+                                AiChunk.toolCall("call_mid", "tool_mid", "{\"id\":2}", "并行检索")
+                        );
+                    }
+                    secondRoundMsgs.set(messages);
+                    return Flux.just(AiChunk.text("汇总完成"));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+
+            ReActAgent agent = createAgentWithStubAdapter(multiToolAdapter);
+            AtomicInteger activeConcurrency = new AtomicInteger(0);
+            AtomicInteger peakConcurrency = new AtomicInteger(0);
+
+            ToolHandler slowHandler = a -> Mono.defer(() -> {
+                int active = activeConcurrency.incrementAndGet();
+                peakConcurrency.accumulateAndGet(active, Math::max);
+                return Mono.just("RESULT_0_SLOW")
+                        .delayElement(Duration.ofMillis(220))
+                        .doFinally(sig -> activeConcurrency.decrementAndGet());
+            });
+            ToolHandler fastHandler = a -> Mono.defer(() -> {
+                int active = activeConcurrency.incrementAndGet();
+                peakConcurrency.accumulateAndGet(active, Math::max);
+                return Mono.just("RESULT_1_FAST")
+                        .delayElement(Duration.ofMillis(25))
+                        .doFinally(sig -> activeConcurrency.decrementAndGet());
+            });
+            ToolHandler midHandler = a -> Mono.defer(() -> {
+                int active = activeConcurrency.incrementAndGet();
+                peakConcurrency.accumulateAndGet(active, Math::max);
+                return Mono.just("RESULT_2_MID")
+                        .delayElement(Duration.ofMillis(110))
+                        .doFinally(sig -> activeConcurrency.decrementAndGet());
+            });
+
+            List<AiChunk> chunks = agent.run(
+                            "sys", "并行查询三个来源",
+                            List.of(
+                                    new AiFunction("tool_slow", "s", "{}"),
+                                    new AiFunction("tool_fast", "f", "{}"),
+                                    new AiFunction("tool_mid", "m", "{}")),
+                            Map.of(
+                                    "tool_slow", slowHandler,
+                                    "tool_fast", fastHandler,
+                                    "tool_mid", midHandler),
+                            config, 4)
+                    .collectList()
+                    .block(Duration.ofSeconds(3));
+
+            // 确定性证明 3 个工具确实并发在飞（而非顺序 concatMap），且快工具结果先于慢工具推给 SSE
+            assertThat(peakConcurrency.get()).isGreaterThanOrEqualTo(2);
+            assertThat(chunks).isNotNull();
+
+            // SSE TOOL_CALL 与 TOOL_RESULT 均携带精准 toolCallId，且快工具结果先到先推
+            List<AiChunk> toolCallEvents = chunks.stream().filter(c -> c.getType() == AiChunkType.TOOL_CALL).toList();
+            List<AiChunk> toolResultEvents = chunks.stream().filter(c -> c.getType() == AiChunkType.TOOL_RESULT).toList();
+            assertThat(toolCallEvents).extracting(AiChunk::getToolCallId)
+                    .containsExactly("call_slow", "call_fast", "call_mid");
+            assertThat(toolResultEvents).extracting(AiChunk::getToolCallId)
+                    .containsExactly("call_fast", "call_mid", "call_slow");
+            assertThat(toolResultEvents).allMatch(c -> !c.isError());
+
+            // 回注给第 2 轮模型的历史必须严格按 0..2 原序：1 user + 1 assistant(3 toolCalls) + 3 role="tool"
+            List<AiProviderAdapter.ChatMessage> history = secondRoundMsgs.get();
+            assertThat(history).hasSize(5);
+            assertThat(history.get(1).role()).isEqualTo("assistant");
+            assertThat(history.get(1).toolCalls()).extracting(ToolCall::id)
+                    .containsExactly("call_slow", "call_fast", "call_mid");
+            assertThat(history.get(2).role()).isEqualTo("tool");
+            assertThat(history.get(2).toolCallId()).isEqualTo("call_slow");
+            assertThat(history.get(2).content()).isEqualTo("RESULT_0_SLOW");
+            assertThat(history.get(3).role()).isEqualTo("tool");
+            assertThat(history.get(3).toolCallId()).isEqualTo("call_fast");
+            assertThat(history.get(3).content()).isEqualTo("RESULT_1_FAST");
+            assertThat(history.get(4).role()).isEqualTo("tool");
+            assertThat(history.get(4).toolCallId()).isEqualTo("call_mid");
+            assertThat(history.get(4).content()).isEqualTo("RESULT_2_MID");
+        }
+
+        @Test
+        @DisplayName("工具运行期超时或异常转 isError=true role=tool 回注自愈，不中断同批成功工具；连续两轮全失败硬停")
+        void recoversFromToolTimeoutAndRuntimeErrorAndStopsAfterTwoAllFailRounds() {
+            // 1. 单工具超时 + 单工具成功 -> 转 isError=true 回注后第 2 轮模型成功自愈回答
+            AtomicInteger round = new AtomicInteger(0);
+            AtomicReference<List<AiProviderAdapter.ChatMessage>> secondRoundMsgs = new AtomicReference<>();
+
+            AiProviderAdapter healingAdapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    if (round.incrementAndGet() == 1) {
+                        return Flux.just(
+                                AiChunk.toolCall("call_hang", "slow_tool", "{}", null),
+                                AiChunk.toolCall("call_ok", "ok_tool", "{}", null)
+                        );
+                    }
+                    secondRoundMsgs.set(messages);
+                    return Flux.just(AiChunk.text("已根据成功工具并绕过超时工具完成回答"));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+
+            ReActAgent shortTimeoutAgent = new ReActAgent(
+                    new AiProviderFactory(List.of(healingAdapter)),
+                    new ContextOrchestrator(),
+                    Duration.ofMillis(120));
+
+            List<AiChunk> chunks = shortTimeoutAgent.run(
+                            "sys", "测试自愈",
+                            List.of(new AiFunction("slow_tool", "s", "{}"), new AiFunction("ok_tool", "o", "{}")),
+                            Map.of(
+                                    "slow_tool", a -> Mono.never(),
+                                    "ok_tool", a -> Mono.just("OK_DATA")),
+                            config, 4)
+                    .collectList()
+                    .block(Duration.ofSeconds(3));
+
+            assertThat(chunks).isNotNull();
+            assertThat(chunks.stream().filter(c -> c.getType() == AiChunkType.TOOL_RESULT && c.isError()).count())
+                    .isEqualTo(1);
+            assertThat(chunks.get(chunks.size() - 1).getType()).isEqualTo(AiChunkType.DONE);
+            assertThat(secondRoundMsgs.get().get(2).isError()).isTrue();
+            assertThat(secondRoundMsgs.get().get(2).content()).contains("超时");
+            assertThat(secondRoundMsgs.get().get(3).isError()).isFalse();
+            assertThat(secondRoundMsgs.get().get(3).content()).isEqualTo("OK_DATA");
+
+            // 2. 连续 2 轮全部工具抛异常 -> consecutiveAllFail >= 2 硬停止
+            AtomicInteger failRound = new AtomicInteger(0);
+            AiProviderAdapter allFailAdapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    int r = failRound.incrementAndGet();
+                    return Flux.just(AiChunk.toolCall("cf_" + r, "boom_tool", "{\"try\":" + r + "}", null));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+
+            ReActAgent failAgent = createAgentWithStubAdapter(allFailAdapter);
+            List<AiChunk> failChunks = failAgent.run(
+                            "sys", "连续失败",
+                            List.of(new AiFunction("boom_tool", "b", "{}")),
+                            Map.of("boom_tool", a -> Mono.error(new RuntimeException("DB timeout"))),
+                            config, 5)
+                    .collectList()
+                    .block(Duration.ofSeconds(3));
+
+            assertThat(failRound.get()).isEqualTo(2);
+            assertThat(failChunks).isNotNull();
+            assertThat(failChunks.stream()
+                    .filter(c -> c.getType() == AiChunkType.TEXT && c.getContent() != null)
+                    .map(AiChunk::getContent)
+                    .anyMatch(t -> t.contains("连续多轮工具调用失败"))).isTrue();
+        }
+
+        @Test
+        @DisplayName("runWithHistory 正确拼接多轮历史并接入自定义 ContextOrchestrator")
+        void runWithHistoryPrependsConversationHistory() {
+            AtomicReference<List<AiProviderAdapter.ChatMessage>> received = new AtomicReference<>();
+            AiProviderAdapter captureAdapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    received.set(messages);
+                    return Flux.just(AiChunk.text("已改为 Hilt 注入"));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+
+            ReActAgent agent = createAgentWithStubAdapter(captureAdapter);
+            List<AiProviderAdapter.ChatMessage> priorHistory = List.of(
+                    AiProviderAdapter.ChatMessage.user("写一个 Android ViewModel"),
+                    AiProviderAdapter.ChatMessage.assistant("class MyViewModel : ViewModel()")
+            );
+
+            List<AiChunk> chunks = agent.runWithHistory(
+                            config, "你是 Android 专家", priorHistory, "把它改成 Hilt 注入",
+                            List.of(), Map.of(), 3)
+                    .collectList()
+                    .block(Duration.ofSeconds(3));
+
+            assertThat(chunks).extracting(AiChunk::getType)
+                    .containsExactly(AiChunkType.TEXT, AiChunkType.DONE);
+            assertThat(received.get()).hasSize(3);
+            assertThat(received.get().get(0).content()).isEqualTo("写一个 Android ViewModel");
+            assertThat(received.get().get(1).content()).isEqualTo("class MyViewModel : ViewModel()");
+            assertThat(received.get().get(2).content()).isEqualTo("把它改成 Hilt 注入");
         }
     }
 }
