@@ -1,202 +1,160 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import {
-  FiArrowRight,
-  FiArrowUpRight,
-  FiCode,
-  FiCompass,
-  FiCpu,
-  FiDatabase,
-  FiGitBranch,
-  FiLayers,
-  FiShield,
-  FiSmile,
-  FiTerminal,
-} from 'react-icons/fi'
+import { FiArrowRight, FiArrowUpRight, FiCheck, FiSmile } from 'react-icons/fi'
+import { landingApi } from '@/api/landing'
 import { useAuthStore } from '@/stores/authStore'
 import { ThemeToggle } from '@/components/effects/ThemeToggle'
-import { AgentPipelineShowcase } from '@/components/home/AgentPipelineShowcase'
-import { FrontierTechGrid } from '@/components/home/FrontierTechGrid'
+import { HeroInkPortal, InkPortalMark } from '@/components/home/InkPortalGraphic'
+import { BentoFeaturesSection } from '@/components/home/BentoFeaturesSection'
+import { InteractiveShowcaseSection } from '@/components/home/InteractiveShowcaseSection'
 
-interface NavAnchor {
+const MARQUEE_ITEMS = [
+  'Spring Boot 3.3 WebFlux',
+  'PostgreSQL 16',
+  'pgvector',
+  'Jieba',
+  'ReAct Harness',
+  'Promptfoo',
+  'JTokkit',
+  'React 19',
+  'Tailwind v4',
+  'Three.js',
+  'AES-256-GCM',
+]
+
+interface FaqEntry {
   id: string
-  label: string
+  question: string
+  answer: string
 }
 
-const NAV_ANCHORS: NavAnchor[] = [
-  { id: 'pipeline', label: '核心架构' },
-  { id: 'matrix', label: '技术矩阵' },
-  { id: 'evolution', label: '演进路线' },
-]
-
-const HERO_SPECS = [
+const FAQ_ENTRIES: FaqEntry[] = [
   {
-    code: '01',
-    title: 'Multi-Stage Router',
-    desc: '寒暄直答、查文档才翻库、写代码再调工具，避免盲目检索消耗 Token',
-    icon: FiCpu,
+    id: 'pg16-single-db',
+    question: '为什么只用一个 PostgreSQL 16 单库，同时扛下全文和向量检索？',
+    answer:
+      '百万切片以内的知识库完全不需要再养一套独立向量库或 Elasticsearch。单库方案同时拥有 ACID 事务、级联删除和关系型 JOIN，配合 pg_trgm、预分词 simple 倒排索引和 pgvector HNSW，个人或中小团队自托管少维护两个有状态容器，排障也直白得多。',
   },
   {
-    code: '02',
-    title: 'Single-DB PG16',
-    desc: '单个 PostgreSQL 16 同时扛下全文检索与 pgvector 向量存储，架构极简',
-    icon: FiDatabase,
+    id: 'three-stage-router',
+    question: 'L0 规则、L1 语义和 L3 轻量模型三级路由怎么配合？',
+    answer:
+      '先过 L0 规则（显式模式开关、Slash 命令、精确报错正则），毫秒级直接拦截；没命中再走 L1 Embedding 原型簇与置信差判定；只有落在灰区的模糊提问才升级给 L3 Fast 模型输出严格结构化路由。70 题中英混合基准实测 Top-1 准确率 100%，前两层直接拦截 92.86%，既省 Token 也避免寒暄硬查库。',
   },
   {
-    code: '03',
-    title: 'Reactive WebFlux',
-    desc: '全链路 SSE 实时流式输出，点停止或断连立刻取消上游生成，绝不空转',
-    icon: FiTerminal,
+    id: 'rag-vs-wiki',
+    question: 'RAG 混合检索和 LLM Wiki 双链图谱各管什么，为什么要并存？',
+    answer:
+      'RAG 擅长从原始切片里精准捞出一段 API 说明或报错代码；LLM Wiki 则把散落在多篇文档里的概念抽成结构化实体和双向链接，适合顺藤摸瓜看清整体脉络。工作台支持按需求切换检索源，或者直接从知识库文档一键抽取并导入 Wiki 图谱。',
   },
   {
-    code: '04',
-    title: 'AES-256-GCM BYOK',
-    desc: '自带 API Key 全程加密存库、接口严格脱敏，密钥始终握在自己手里',
-    icon: FiShield,
-  },
-]
-
-const EVOLUTION_PHASES = [
-  {
-    phase: 'Phase 0',
-    title: '安全底盘与响应式流控',
-    tag: '已上线 · 基建加固',
-    tone: 'var(--accent-sage)',
-    soft: 'var(--accent-sage-soft)',
-    border: 'var(--accent-sage-border)',
-    desc: '夯实生产级底线：单库承载全文与向量检索、BYOK 密钥全程加密入库、前端点击停止即时取消上游模型流，杜绝后台空转消耗。',
-    points: [
-      'PostgreSQL 16 单库统一管理全文索引与 pgvector 向量存储',
-      'API Key 采用 AES-256-GCM 加密落盘，前后端返回严格脱敏',
-      '阻塞型 DB 访问隔离至 boundedElastic，保障并发流式不阻塞',
-    ],
+    id: 'eval-feedback-loop',
+    question: '离线真题评测和线上用户点踩收件箱怎么形成闭环？',
+    answer:
+      '离线侧备有 40 题冷启动基线（golden-v1）和覆盖 14 篇文档的 160 题黄金集（golden-v2），配合 Promptfoo 与代码语法校验盯紧回归；线上侧把用户点踩与低分检索等弱信号脱敏写入评测收件箱，管理员归因后可导出 JSONL 并入回归集，与冻结的静态基准池严格隔离。',
   },
   {
-    phase: 'Phase 1',
-    title: '多级路由、自动化评测与成本可观测',
-    tag: '进行中 · 质量度量',
-    tone: 'var(--accent-primary)',
-    soft: 'var(--accent-primary-soft)',
-    border: 'var(--accent-primary-border)',
-    desc: '告别凭感觉调优：建立带标准答案的回归真题集与编译器自动校验，叠加轻量意图分流与真实 Token 计量，每次改动都有客观对比。',
-    points: [
-      '多级意图路由前置分流，简单寒暄跳过检索直出响应，降低延迟与成本',
-      '召回率用标准真题集量化、代码交给编译器自动校验，防止改动回归',
-      '真实采集 LLM 与 Embedding Token 消耗，用量与成本透明可查',
-    ],
+    id: 'byok-and-cancel',
+    question: '自带 API Key 安全吗？点击「停止生成」后端真的会停吗？',
+    answer:
+      '用户的 API Key 走独立主密钥 AES-256-GCM 加密存库，接口返回一律脱敏，出站 Base URL 经防 SSRF 校验。生成链路基于 Spring WebFlux 纯响应式管道，前端点停止或断开连接时 cancel 信号会直接传播到上游 WebClient 请求，不再后台空转烧额度，也不会写入残缺记录。',
   },
   {
-    phase: 'Phase 2–3',
-    title: '多轮对话、在线沙箱与 MCP 接入',
-    tag: '规划中 · 能力演进',
-    tone: 'var(--accent-slate)',
-    soft: 'var(--accent-slate-soft)',
-    border: 'var(--accent-slate-border)',
-    desc: '围绕开发者日常工作流持续扩展：让 Demo 生成支持多轮追问修改与在线预览运行，并开放标准 MCP 协议无缝接入常用 IDE。',
-    points: [
-      '支持多轮上下文追问迭代代码，报错可直接修复无需重述需求',
-      '内置在线预览沙箱，生成的 Demo 支持即时运行验证与效果观察',
-      '开放 MCP Server 协议，在 Cursor / Claude 等客户端直接检索本站知识库',
-    ],
+    id: 'phase-status',
+    question: 'Phase 0 / 1 / 2 已经上线了什么，Phase 3 又打算怎么做？',
+    answer:
+      'Phase 0（安全底盘、加密 BYOK、IDOR/SSRF 防护、流式取消传播）、Phase 1（多级意图路由、中文双通道检索、JTokkit 真实账单、160 题真题集、离线校准与反馈收件箱）与 Phase 2（标准 ReAct 工具协议与上下文编排、多轮对话与指代消解、AST 父子章节拆表与显式 CAG、四分值解耦与 PG 单主 Wiki、响应式 Redis 工具类、Sandpack 实时预览与零 RCE 编译校验自修复）均已上线；Phase 3 规划双向 MCP 协议、HITL 审批断点、CoALA 四层记忆、OTel + Phoenix 观测与 ACP 自动优化闭环。注：云端异构 LLM Judge 实调需配置外部 Judge API Key 后触发。',
   },
 ]
 
-const QUICK_WORKSPACE_LINKS = [
+const QUICK_MODULE_LINKS = [
   { to: '/demos', label: 'AI Demo 生成' },
+  { to: '/conversations', label: '多轮对话' },
   { to: '/knowledge', label: '知识检索' },
   { to: '/kb', label: '知识库 RAG' },
   { to: '/wiki', label: 'Wiki 3D 图谱' },
   { to: '/skills', label: 'Skills 构建' },
 ]
 
-/** 独立展示页几何品牌标识（与工作台 Sidebar 视觉统一，保持独立 Chunk 零耦合） */
-function LandingBrandMark() {
-  return (
-    <span
-      className="w-7 h-7 rounded-lg bg-[var(--accent-primary)] text-[var(--text-inverse)] inline-flex items-center justify-center shrink-0 shadow-[var(--shadow-card)]"
-      aria-hidden="true"
-    >
-      <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          d="M4 6.5C4 5.67 4.67 5 5.5 5H11c1.66 0 3 1.34 3 3v11c-.9-.6-2-1-3.2-1H5.5A1.5 1.5 0 014 16.5v-10z"
-        />
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          d="M20 6.5c0-.83-.67-1.5-1.5-1.5H14c-1.66 0-3 1.34-3 3v11c.9-.6 2-1 3.2-1h4.3c.83 0 1.5-.67 1.5-1.5v-10z"
-        />
-      </svg>
-    </span>
-  )
-}
-
 /**
- * DevKnowledge 独立全宽展示页（路由 `/`）
- * 位于工作台 <Layout> 之外，无侧边栏遮挡，呈现核心架构交互演示、六大技术矩阵与分阶段演进路线，
- * 并提供多处直达入口进入清爽的 `/workspace` 工作台。
+ * DevKnowledge 独立展示首页（路由 `/`）
+ * 暖纸与墨线视觉系统（Warm Paper & Crisp Ink），共 7 段编辑风结构，直通 `/workspace` 工作台。
  */
 export function LandingPage() {
   const { user, isAuthenticated } = useAuthStore()
-  const [funCount, setFunCount] = useState(0)
+  const [funTotalCount, setFunTotalCount] = useState<number | null>(null)
+  const [funClickedToday, setFunClickedToday] = useState(false)
+  const [funSubmitting, setFunSubmitting] = useState(false)
+  const [openFaqId, setOpenFaqId] = useState<string | null>(FAQ_ENTRIES[0].id)
 
-  // 直接打开或刷新 `/` 时，若已有登录态则静默同步用户昵称
+  // 直接打开 `/` 且已有登录态时，静默同步用户展示名
   useEffect(() => {
     if (isAuthenticated && !user) {
       useAuthStore.getState().loadProfile().catch(() => {})
     }
   }, [isAuthenticated, user])
 
-  const scrollToSection = (id: string) => {
-    const el = document.getElementById(id)
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  // 同步全站「确实好玩」总点击数与当前用户/访客今日点击状态（后端不可达时静默兜底）
+  useEffect(() => {
+    let cancelled = false
+    landingApi
+      .getFunClicks()
+      .then((res) => {
+        if (cancelled) return
+        setFunTotalCount(typeof res.totalCount === 'number' ? res.totalCount : 0)
+        setFunClickedToday(Boolean(res.clickedToday))
+      })
+      .catch(() => {
+        // 静态预览或后端未启动时保持静默，不打断展示页浏览
+      })
+    return () => {
+      cancelled = true
     }
-  }
+  }, [isAuthenticated, user?.id])
 
-  const scrollToTop = () => {
-    window.scrollTo({ top: 0, behavior: 'smooth' })
+  const handleFunClick = async () => {
+    if (funClickedToday || funSubmitting) return
+    setFunSubmitting(true)
+    try {
+      const res = await landingApi.clickFun()
+      setFunTotalCount(typeof res.totalCount === 'number' ? res.totalCount : (funTotalCount ?? 0) + 1)
+      setFunClickedToday(Boolean(res.clickedToday))
+    } catch {
+      // 网络异常时退化为本地当日已点提示，避免重复狂点
+      setFunTotalCount((prev) => (prev ?? 0) + 1)
+      setFunClickedToday(true)
+    } finally {
+      setFunSubmitting(false)
+    }
   }
 
   const displayName = user?.displayName || user?.email || '已登录'
   const userInitial = (user?.displayName || user?.email || 'U').trim().charAt(0).toUpperCase()
 
+  const scrollToTop = () => {
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  const toggleFaq = (id: string) => {
+    setOpenFaqId((prev) => (prev === id ? null : id))
+  }
+
   return (
-    <div className="min-h-screen bg-[var(--surface-canvas)] text-[var(--text-primary)] overflow-x-clip selection:bg-[var(--accent-primary-soft)]">
-      {/* 顶部粘性全宽导航栏 */}
-      <header className="sticky top-0 z-40 h-16 border-b border-[var(--border-subtle)] bg-[var(--surface-canvas)]/88 backdrop-blur-md transition-colors duration-150">
-        <div className="max-w-[1200px] mx-auto h-full px-4 sm:px-8 flex items-center justify-between gap-3">
-          {/* 左侧品牌 */}
+    <div className="lp-root">
+      {/* ① 56px 粘性毛玻璃顶栏 */}
+      <header className="lp-header">
+        <div className="lp-container h-full flex items-center justify-between gap-2 sm:gap-3">
           <button
             type="button"
             onClick={scrollToTop}
-            className="flex items-center gap-2.5 min-w-0 group cursor-pointer"
+            className="inline-flex items-center gap-1.5 sm:gap-2.5 shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--lp-blue)] focus-visible:outline-offset-4 rounded-lg"
           >
-            <LandingBrandMark />
-            <span className="font-editorial text-[17.5px] font-semibold tracking-[-0.02em] text-[var(--text-primary)] truncate">
+            <InkPortalMark size={24} className="shrink-0" />
+            <span className="lp-serif text-[17px] sm:text-[20px] font-semibold tracking-[-0.02em] text-[var(--lp-ink)] whitespace-nowrap leading-none">
               DevKnowledge
-            </span>
-            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-default)] font-mono text-[10.5px] font-medium tracking-wide text-[var(--text-muted)]">
-              Lab
             </span>
           </button>
 
-          {/* 中间平滑锚点导航 */}
-          <nav aria-label="页面章节导航" className="hidden md:flex items-center gap-1">
-            {NAV_ANCHORS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => scrollToSection(item.id)}
-                className="px-3 py-1.5 rounded-lg text-[13.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors duration-150 cursor-pointer"
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-
-          {/* 右侧主题切换 + 登录态 + 主行动按钮 */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <ThemeToggle />
 
@@ -204,19 +162,17 @@ export function LandingPage() {
               <Link
                 to="/workspace"
                 title={`已登录：${displayName}`}
-                className="hidden sm:inline-flex items-center gap-2 pl-1 pr-2.5 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-default)] hover:border-[var(--border-strong)] transition-colors duration-150"
+                className="lp-btn-outline hidden sm:inline-flex pl-1 pr-3 py-1 text-[12.5px]"
               >
-                <span className="w-6 h-6 rounded-full bg-[var(--surface-active)] border border-[var(--border-default)] text-[var(--text-primary)] text-[11px] font-semibold inline-flex items-center justify-center shrink-0">
+                <span className="w-5 h-5 rounded-full bg-[var(--lp-subtle)] border border-[var(--lp-line-strong)] text-[var(--lp-ink)] text-[10.5px] font-semibold inline-flex items-center justify-center shrink-0">
                   {userInitial}
                 </span>
-                <span className="text-xs font-medium text-[var(--text-secondary)] max-w-[96px] truncate">
-                  {displayName}
-                </span>
+                <span className="max-w-[92px] truncate">{displayName}</span>
               </Link>
             ) : (
               <Link
                 to="/login"
-                className="px-3 py-1.5 rounded-lg text-xs sm:text-[13px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors duration-150"
+                className="lp-btn-outline px-2.5 sm:px-3.5 py-1 sm:py-1.5 text-[12px] sm:text-[12.5px] whitespace-nowrap"
               >
                 登录
               </Link>
@@ -224,353 +180,233 @@ export function LandingPage() {
 
             <Link
               to="/workspace"
-              className="group inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--text-inverse)] text-xs sm:text-[13px] font-medium shadow-[var(--shadow-card)] transition-colors duration-150"
+              className="lp-btn-ink px-3 sm:px-4 py-1 sm:py-1.5 text-[12px] sm:text-[12.5px] whitespace-nowrap"
             >
-              <span>进入工作台</span>
-              <FiArrowRight className="w-3.5 h-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
+              进入工作台
             </Link>
           </div>
         </div>
       </header>
 
-      {/* 全宽沉浸式 Hero 舞台 */}
-      <section className="relative isolate border-b border-[var(--border-subtle)]">
-        {/* 纯 CSS 暖陶光晕与渐隐工程点阵底纹（无重特效库） */}
-        <div
-          className="pointer-events-none absolute inset-0 -z-10 home-blueprint-grid opacity-65 [mask-image:radial-gradient(ellipse_78%_70%_at_50%_20%,#000_35%,transparent_100%)]"
-          aria-hidden="true"
-        />
-        <div
-          className="pointer-events-none absolute inset-x-0 top-0 h-[440px] -z-10"
-          style={{
-            background:
-              'radial-gradient(ellipse 68% 58% at 50% 0%, color-mix(in srgb, var(--accent-primary) 12%, transparent), transparent 74%)',
-          }}
-          aria-hidden="true"
-        />
-
-        <div className="max-w-[1200px] mx-auto px-4 sm:px-8 pt-12 pb-14 sm:pt-18 sm:pb-20 space-y-8 sm:space-y-10 animate-editorial-in">
-          {/* 居中抬头 */}
-          <div className="text-center space-y-5 max-w-[840px] mx-auto">
-            <div className="inline-flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-full bg-[var(--surface-card)]/90 border border-[var(--border-default)] shadow-[var(--shadow-card)] text-xs text-[var(--text-secondary)]">
-              <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-[var(--accent-primary)] opacity-55" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-[var(--accent-primary)]" />
-              </span>
-              <span className="font-mono font-medium text-[var(--text-primary)]">
-                DevKnowledge Lab
-              </span>
-              <span className="text-[var(--border-strong)]" aria-hidden="true">
-                ·
-              </span>
-              <span className="font-mono text-[11.5px]">
-                AI Agent × Hybrid RAG × LLM Wiki
-              </span>
-            </div>
-
-            <h1 className="font-editorial text-[34px] sm:text-[48px] lg:text-[56px] font-medium tracking-[-0.03em] leading-[1.13] text-[var(--text-primary)]">
+      <main>
+        {/* ② Hero 首屏 */}
+        <section className="lp-container pt-14 sm:pt-20 md:pt-24 pb-6 text-center">
+          <div className="max-w-[820px] mx-auto space-y-5 sm:space-y-6">
+            <h1
+              className="lp-serif text-[var(--lp-ink)] font-medium tracking-[-0.028em] [text-wrap:balance]"
+              style={{ fontSize: 'clamp(31px, 7.2vw, 72px)', lineHeight: 1.08 }}
+            >
               看得见每一步推理的
-              <br className="hidden sm:inline" /> AI Agent{' '}
-              <span className="text-[var(--accent-primary)]">知识实验室</span>
+              <br />
+              知识实验工作台
             </h1>
 
-            <p className="text-[15px] sm:text-[17px] text-[var(--text-secondary)] max-w-[680px] mx-auto leading-relaxed">
-              集成多级意图路由、Hybrid RAG 混合检索、LLM Wiki 知识图谱、ReAct Harness 与自动化评测——全栈透明可拆解，每一步检索、推理与代码生成都清晰可见。
+            <p className="text-[15.5px] sm:text-[17px] text-[var(--lp-muted)] leading-[1.65] max-w-[580px] mx-auto [text-wrap:balance]">
+              把多级意图路由、Hybrid RAG、LLM Wiki 双链与 ReAct 执行流放进一个极简单库系统，过程透明、改动可测。
             </p>
-          </div>
 
-          {/* 醒目调侃金句签条 + 「确实好玩 +N」互动彩蛋 */}
-          <div className="max-w-[820px] mx-auto">
-            <div className="relative rounded-2xl border border-[var(--accent-primary-border)] bg-[var(--surface-card)] shadow-[var(--shadow-card-hover)] overflow-hidden home-blueprint-grid">
-              {/* 左侧赤陶装订竖条 */}
-              <div
-                className="absolute inset-y-0 left-0 w-1.5 bg-[var(--accent-primary)]"
-                aria-hidden="true"
-              />
-              {/* 克制斜向微光扫过 */}
-              <div
-                className="pointer-events-none absolute inset-y-0 -left-1/3 w-1/3 bg-gradient-to-r from-transparent via-[var(--accent-primary)]/[0.07] to-transparent home-sheen-bar"
-                aria-hidden="true"
-              />
-
-              <div className="relative px-5 py-4 sm:px-7 sm:py-5 pl-6 sm:pl-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-                <div className="space-y-1.5 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
-                    <span className="inline-flex items-center gap-1.5 font-mono tracking-[0.12em] text-[var(--accent-primary)] font-semibold">
-                      <span
-                        className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)] shrink-0"
-                        aria-hidden="true"
-                      />
-                      <span>HARNESS.NOTE</span>
-                    </span>
-                    <span className="text-[var(--border-strong)]" aria-hidden="true">
-                      ·
-                    </span>
-                    <span>工程实验手记</span>
-                  </div>
-
-                  <blockquote className="font-editorial text-[18px] sm:text-[21px] font-medium leading-[1.45] tracking-[-0.015em] text-[var(--text-primary)]">
-                    <span className="text-[var(--accent-primary)] select-none mr-0.5">「</span>
-                    在现代各种harness下，本站虽然没啥用，但是很好玩
-                    <span className="text-[var(--accent-primary)] select-none ml-0.5">」</span>
-                  </blockquote>
-                </div>
-
+            {/* 调侃金句签条 + 「确实好玩 +N」彩蛋按钮 */}
+            <div className="pt-1 flex justify-center">
+              <div className="lp-note-strip">
+                <span className="text-[13px] sm:text-[14.5px] text-[var(--lp-ink)] font-medium leading-[1.55] [text-wrap:balance]">
+                  在现代各种harness下，本站虽然没啥用，但是很好玩
+                </span>
                 <button
                   type="button"
-                  onClick={() => setFunCount((c) => c + 1)}
-                  title="点击给好玩指数 +1"
-                  className="self-start sm:self-center shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] hover:bg-[var(--accent-primary)] hover:text-[var(--text-inverse)] text-[var(--accent-primary)] text-xs font-medium transition-all duration-150 active:scale-95 cursor-pointer"
+                  onClick={() => void handleFunClick()}
+                  disabled={funClickedToday || funSubmitting}
+                  data-clicked={funClickedToday ? 'true' : 'false'}
+                  className="lp-fun-btn shrink-0"
+                  title={
+                    funClickedToday
+                      ? '今天已经点过啦，每人每天限点 1 次，明天再来玩'
+                      : '觉得好玩就点一下（每人每天限点 1 次，计入全站总数）'
+                  }
                 >
-                  <FiSmile className="w-3.5 h-3.5 shrink-0" />
-                  <span className="tabular-nums">
-                    {funCount === 0 ? '确实好玩' : `确实好玩 +${funCount}`}
+                  {funClickedToday ? (
+                    <FiCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <FiSmile className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span className="lp-mono">
+                    {funClickedToday
+                      ? funTotalCount !== null
+                        ? `今日已赞 · ${funTotalCount}`
+                        : '今日已赞'
+                      : funTotalCount !== null && funTotalCount > 0
+                        ? `确实好玩 · ${funTotalCount}`
+                        : '确实好玩'}
                   </span>
                 </button>
               </div>
             </div>
           </div>
 
-          {/* 双行动按钮 */}
-          <div className="flex flex-wrap items-center justify-center gap-3.5">
-            <Link
-              to="/workspace"
-              className="group inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--text-inverse)] text-[14.5px] font-medium shadow-[var(--shadow-card-hover)] transition-all duration-150"
-            >
+          {/* 核心原创手绘墨水交互 SVG：DevKnowledge 知识实验传送门 */}
+          <div className="mt-10 sm:mt-12">
+            <HeroInkPortal />
+          </div>
+
+          {/* 克制的双操作入口 */}
+          <div className="mt-8 sm:mt-10 flex flex-wrap items-center justify-center gap-3">
+            <Link to="/workspace" className="lp-btn-ink px-7 py-3 text-[15px]">
               <span>进入工作台</span>
-              <FiArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />
+              <FiArrowRight className="w-4 h-4" aria-hidden="true" />
             </Link>
-
-            <Link
-              to="/demos"
-              className="group inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[var(--surface-card)] hover:bg-[var(--surface-elevated)] border border-[var(--border-default)] hover:border-[var(--border-strong)] text-[var(--text-primary)] text-[14.5px] font-medium shadow-[var(--shadow-card)] transition-all duration-150"
-            >
-              <FiCode className="w-4 h-4 text-[var(--accent-primary)]" />
+            <Link to="/demos" className="lp-btn-outline px-6 py-3 text-[15px]">
               <span>体验 AI Demo 生成</span>
-              <FiArrowUpRight className="w-4 h-4 text-[var(--text-muted)] group-hover:text-[var(--accent-primary)] transition-colors" />
+              <FiArrowUpRight className="w-4 h-4" aria-hidden="true" />
             </Link>
-          </div>
-
-          {/* 移动端锚点速达胶囊 */}
-          <div className="flex md:hidden flex-wrap items-center justify-center gap-2 pt-1">
-            {NAV_ANCHORS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => scrollToSection(item.id)}
-                className="px-3 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-
-          {/* 四个核心架构指标小卡 */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2">
-            {HERO_SPECS.map((spec) => {
-              const Icon = spec.icon
-              return (
-                <div
-                  key={spec.code}
-                  className="rounded-xl bg-[var(--surface-card)]/85 border border-[var(--border-subtle)] px-4 py-3.5 flex items-start gap-3"
-                >
-                  <span className="w-8 h-8 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0 mt-0.5">
-                    <Icon className="w-4 h-4" strokeWidth={1.75} />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-[10.5px] font-medium text-[var(--accent-primary)] tabular-nums shrink-0">
-                        {spec.code}
-                      </span>
-                      <span className="font-mono text-[12.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] truncate">
-                        {spec.title}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-[12px] text-[var(--text-secondary)] leading-snug">
-                      {spec.desc}
-                    </p>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        </div>
-      </section>
-
-      {/* 全宽主体展示内容区 */}
-      <main className="max-w-[1200px] mx-auto px-4 sm:px-8 py-14 sm:py-20 space-y-20 sm:space-y-24">
-        {/* 1. 交互式 5 阶段核心架构图 */}
-        <div id="pipeline" className="scroll-mt-24">
-          <AgentPipelineShowcase />
-        </div>
-
-        {/* 2. 六大核心技术矩阵 */}
-        <div id="matrix" className="scroll-mt-24">
-          <FrontierTechGrid />
-        </div>
-
-        {/* 3. 分阶段演进路线 */}
-        <section id="evolution" aria-label="演进路线" className="scroll-mt-24 space-y-5">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div className="space-y-1 min-w-0">
-              <div className="inline-flex items-center gap-2 font-mono text-[11.5px] font-medium tracking-wide text-[var(--accent-primary)]">
-                <FiGitBranch className="w-3.5 h-3.5 shrink-0" />
-                <span>ROADMAP · 演进路线</span>
-              </div>
-              <h2 className="font-editorial text-[22px] sm:text-[26px] font-medium tracking-[-0.02em] text-[var(--text-primary)]">
-                开源演进路线
-              </h2>
-              <p className="text-[13.5px] text-[var(--text-secondary)] max-w-[680px]">
-                从安全底盘加固、质量评测度量到多轮交互与协议开放，按阶段持续沉淀可复用的 AI 工程实践。
-              </p>
-            </div>
-
-            <Link
-              to="/settings/rag-metrics"
-              className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)] transition-colors"
-            >
-              <span>查看 RAG 指标看板</span>
-              <FiArrowUpRight className="w-3.5 h-3.5" />
-            </Link>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {EVOLUTION_PHASES.map((item) => (
-              <div
-                key={item.phase}
-                className="rounded-2xl border border-[var(--border-default)] bg-[var(--surface-card)] p-5 shadow-[var(--shadow-card)] flex flex-col justify-between gap-4"
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className="inline-flex items-center px-2.5 py-0.5 rounded-md font-mono text-[11.5px] font-semibold border"
-                      style={{
-                        color: item.tone,
-                        backgroundColor: item.soft,
-                        borderColor: item.border,
-                      }}
-                    >
-                      {item.phase}
-                    </span>
-                    <span className="text-[11.5px] text-[var(--text-muted)]">
-                      {item.tag}
-                    </span>
-                  </div>
-
-                  <div>
-                    <h3 className="text-[16px] font-semibold text-[var(--text-primary)]">
-                      {item.title}
-                    </h3>
-                    <p className="mt-1.5 text-[13.5px] text-[var(--text-secondary)] leading-relaxed">
-                      {item.desc}
-                    </p>
-                  </div>
-                </div>
-
-                <ul className="space-y-2 pt-3 border-t border-[var(--border-subtle)] text-[12px] text-[var(--text-secondary)] leading-relaxed">
-                  {item.points.map((point) => (
-                    <li key={point} className="flex items-start gap-2">
-                      <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0 mt-1.5"
-                        style={{ backgroundColor: item.tone }}
-                        aria-hidden="true"
-                      />
-                      <span>{point}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))}
           </div>
         </section>
 
-        {/* 4. 收尾行动召唤 */}
-        <section aria-label="进入工作台">
-          <div className="relative rounded-3xl border border-[var(--accent-primary-border)] bg-[var(--surface-card)] shadow-[var(--shadow-card-hover)] overflow-hidden home-blueprint-grid px-6 py-10 sm:px-12 sm:py-14 text-center">
-            <div
-              className="pointer-events-none absolute inset-0"
-              style={{
-                background:
-                  'radial-gradient(ellipse 60% 70% at 50% 100%, color-mix(in srgb, var(--accent-primary) 10%, transparent), transparent 75%)',
-              }}
-              aria-hidden="true"
-            />
+        {/* ③ Section 1：3 列墨线 Bento 卡片 + 居中衬线过渡句 */}
+        <BentoFeaturesSection />
 
-            <div className="relative max-w-[660px] mx-auto space-y-5">
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] font-mono text-[11.5px] font-medium text-[var(--accent-primary)]">
-                <FiCompass className="w-3.5 h-3.5" />
-                <span>WORKSPACE READY</span>
-              </div>
+        {/* ④ Section 2：左 4 步堆叠墨线 Tab + 右侧底部淡出实时实验视窗 */}
+        <InteractiveShowcaseSection />
 
-              <h2 className="font-editorial text-[26px] sm:text-[34px] font-medium tracking-[-0.025em] leading-[1.2] text-[var(--text-primary)]">
-                走进工作台，亲手验证每一处架构
-              </h2>
-
-              <p className="text-[14.5px] sm:text-[15.5px] text-[var(--text-secondary)] leading-relaxed">
-                进入独立无干扰的工作台：上传技术文档测试 Hybrid RAG 检索、在 3D Wiki 图谱中浏览知识脉络，或启动 ReAct Agent 边查资料边生成可运行 Demo。
-              </p>
-
-              <div className="pt-1 flex flex-wrap items-center justify-center gap-3">
-                <Link
-                  to="/workspace"
-                  className="group inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--text-inverse)] text-[14.5px] font-medium shadow-[var(--shadow-card-hover)] transition-colors duration-150"
-                >
-                  <span>进入 DevKnowledge 工作台</span>
-                  <FiArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />
-                </Link>
-              </div>
-
-              {/* 模块直达胶囊 */}
-              <div className="pt-3 flex flex-wrap items-center justify-center gap-2">
-                {QUICK_WORKSPACE_LINKS.map((item) => (
-                  <Link
-                    key={item.to}
-                    to={item.to}
-                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors duration-150"
-                  >
-                    <span>{item.label}</span>
-                    <FiArrowUpRight className="w-3 h-3 text-[var(--text-muted)]" />
-                  </Link>
-                ))}
-              </div>
+        {/* ⑤ Section 3：全宽边缘渐隐技术栈跑马灯横带 */}
+        <section className="lp-section" aria-label="核心技术栈">
+          <div className="lp-marquee-band">
+            <div className="lp-marquee-track">
+              {[0, 1].map((dup) => (
+                <div key={dup} className="flex items-center shrink-0" aria-hidden={dup === 1}>
+                  {MARQUEE_ITEMS.map((item) => (
+                    <span
+                      key={`${dup}-${item}`}
+                      className="inline-flex items-center lp-serif text-[20px] sm:text-[23px] text-[var(--lp-muted)] tracking-[-0.01em] whitespace-nowrap"
+                    >
+                      <span className="px-5 sm:px-7">{item}</span>
+                      <span className="text-[var(--lp-line-strong)] select-none" aria-hidden="true">
+                        ·
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              ))}
             </div>
+          </div>
+        </section>
+
+        {/* ⑥ Section 4：编辑风全宽墨线手风琴（核心设计直白问答） */}
+        <section id="faq" className="lp-section scroll-mt-20">
+          <div className="lp-container">
+            <h2
+              className="lp-serif text-[var(--lp-ink)] font-semibold tracking-[-0.02em] leading-[1.16] mb-8 sm:mb-10"
+              style={{ fontSize: 'clamp(28px, 4vw, 40px)' }}
+            >
+              几个你可能想问的技术问题
+            </h2>
+
+            <div className="lp-faq-list">
+              {FAQ_ENTRIES.map((item) => {
+                const isOpen = openFaqId === item.id
+                return (
+                  <div key={item.id} className="lp-faq-item" data-open={isOpen}>
+                    <button
+                      type="button"
+                      id={`lp-faq-btn-${item.id}`}
+                      aria-expanded={isOpen}
+                      aria-controls={`lp-faq-panel-${item.id}`}
+                      onClick={() => toggleFaq(item.id)}
+                      className="lp-faq-trigger"
+                    >
+                      <span className="lp-serif text-[20px] sm:text-[23px] font-medium leading-[1.35] tracking-[-0.015em]">
+                        {item.question}
+                      </span>
+                      <span className="lp-faq-plus" aria-hidden="true">
+                        +
+                      </span>
+                    </button>
+
+                    <div
+                      id={`lp-faq-panel-${item.id}`}
+                      role="region"
+                      aria-labelledby={`lp-faq-btn-${item.id}`}
+                      className="lp-faq-panel"
+                    >
+                      <div className="lp-faq-panel-inner">
+                        <p className="pb-6 pr-8 text-[15px] leading-[1.72] text-[var(--lp-muted)] max-w-[760px]">
+                          {item.answer}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* ⑦ Section 5：柔光居中 Closing CTA */}
+        <section className="lp-closing-glow pt-20 pb-20 sm:pt-28 sm:pb-28 text-center">
+          <div className="lp-container flex flex-col items-center">
+            <InkPortalMark size={52} />
+
+            <h2
+              className="lp-serif text-[var(--lp-ink)] font-semibold tracking-[-0.025em] leading-[1.14] mt-6 max-w-[560px]"
+              style={{ fontSize: 'clamp(30px, 4.6vw, 44px)' }}
+            >
+              推开门，进工作台亲手试试
+            </h2>
+
+            <p className="mt-3 text-[15.5px] text-[var(--lp-muted)] max-w-[460px] leading-[1.65]">
+              上传一篇技术笔记、看一次意图分流轨迹，或者让 ReAct Agent 查完库再写段能跑的 Demo。
+            </p>
+
+            <Link
+              to="/workspace"
+              className="lp-btn-ink mt-8 w-full max-w-[320px] py-3.5 text-[15.5px]"
+            >
+              <span>进入工作台</span>
+              <FiArrowRight className="w-4 h-4" aria-hidden="true" />
+            </Link>
+
+            {/* 5 个模块快捷入口链接 */}
+            <nav
+              aria-label="工作台模块快捷入口"
+              className="mt-8 flex flex-wrap items-center justify-center gap-x-5 gap-y-2.5 text-[13.5px] text-[var(--lp-muted)]"
+            >
+              {QUICK_MODULE_LINKS.map((link) => (
+                <Link
+                  key={link.to}
+                  to={link.to}
+                  className="inline-flex items-center gap-1 hover:text-[var(--lp-ink)] transition-colors"
+                >
+                  <span>{link.label}</span>
+                  <FiArrowUpRight className="w-3.5 h-3.5 opacity-65" aria-hidden="true" />
+                </Link>
+              ))}
+            </nav>
           </div>
         </section>
       </main>
 
-      {/* 极简底部栏 */}
-      <footer className="border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)]/70">
-        <div className="max-w-[1200px] mx-auto px-4 sm:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[var(--text-muted)]">
-          <div className="flex items-center gap-2.5">
-            <LandingBrandMark />
-            <span className="font-editorial text-sm font-semibold text-[var(--text-primary)]">
-              DevKnowledge Lab
+      {/* 极简单行 Footer */}
+      <footer className="border-t border-[var(--lp-line)]">
+        <div className="lp-container py-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-[12.5px] text-[var(--lp-muted)]">
+          <div className="flex items-center gap-2">
+            <InkPortalMark size={20} className="shrink-0" />
+            <span className="lp-serif text-[15px] font-semibold text-[var(--lp-ink)]">
+              DevKnowledge
             </span>
-            <span className="text-[var(--border-strong)]" aria-hidden="true">
+            <span className="text-[var(--lp-line-strong)]" aria-hidden="true">
               ·
             </span>
-            <span className="font-mono text-[11px]">
-              React 19 · Spring Boot WebFlux · PostgreSQL 16
-            </span>
+            <span className="lp-mono text-[11px]">PG16 · WebFlux · React 19</span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4">
-            <Link
-              to="/workspace"
-              className="hover:text-[var(--accent-primary)] transition-colors inline-flex items-center gap-1"
-            >
-              <FiLayers className="w-3.5 h-3.5" />
-              <span>进入工作台</span>
+          <div className="flex items-center gap-4">
+            <Link to="/workspace" className="hover:text-[var(--lp-ink)] transition-colors">
+              工作台
             </Link>
-            <Link to="/demos" className="hover:text-[var(--text-primary)] transition-colors">
-              AI Demo
-            </Link>
-            <Link to="/wiki" className="hover:text-[var(--text-primary)] transition-colors">
-              Wiki 图谱
+            <Link to="/settings/rag-metrics" className="hover:text-[var(--lp-ink)] transition-colors">
+              RAG 指标
             </Link>
             {!isAuthenticated && (
-              <Link to="/login" className="hover:text-[var(--text-primary)] transition-colors">
-                登录 / 注册
+              <Link to="/login" className="hover:text-[var(--lp-ink)] transition-colors">
+                登录
               </Link>
             )}
           </div>
