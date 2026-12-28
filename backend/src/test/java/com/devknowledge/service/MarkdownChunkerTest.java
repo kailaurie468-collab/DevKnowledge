@@ -187,4 +187,214 @@ class MarkdownChunkerTest {
             assertThat(chunks.size()).isGreaterThan(1);
         }
     }
+
+    // ==================== Phase 2 AST 分层切分测试 ====================
+
+    @Nested
+    @DisplayName("Phase 2 AST 分层切分（chunkHierarchical / chunk）")
+    class HierarchicalAstChunking {
+
+        @Test
+        @DisplayName("空输入返回空目录树、0 token 与空列表")
+        void emptyHierarchicalInput() {
+            MarkdownChunker.HierarchicalChunkResult res = chunker.chunkHierarchical("empty.md", "   \n ");
+            assertThat(res.tocTree()).isEmpty();
+            assertThat(res.totalTokens()).isZero();
+            assertThat(res.sections()).isEmpty();
+            assertThat(res.chunks()).isEmpty();
+            assertThat(chunker.chunk("  ")).isEmpty();
+        }
+
+        @Test
+        @DisplayName("单次遍历产出完整 TOC 树、父章节与 100% 面包屑归属子块")
+        void producesTocTreeSectionsAndBreadcrumbChunks() {
+            String md = """
+                    # ViewModel 指南
+
+                    ## 1. 核心机制
+
+                    ### 1.1 状态保持
+
+                    ViewModel 在配置变更（如屏幕旋转）期间自动存活并保留 UI 状态。
+
+                    ```java
+                    public class SampleViewModel extends ViewModel {
+                        private final MutableLiveData<String> title = new MutableLiveData<>("Init");
+                        public LiveData<String> getTitle() { return title; }
+                    }
+                    ```
+
+                    ## 2. 对比表格
+
+                    | 组件 | 生命周期 | 适用场景 |
+                    | --- | --- | --- |
+                    | ViewModel | 跨越配置变更 | 页面状态持有 |
+                    | SavedStateHandle | 跨越进程重建 | 关键参数恢复 |
+                    """;
+
+            MarkdownChunker.HierarchicalChunkResult res = chunker.chunkHierarchical("vm-guide.md", md);
+
+            assertThat(res.totalTokens()).isGreaterThan(0);
+            assertThat(res.tocTree()).hasSize(1);
+            MarkdownChunker.TocNode root = res.tocTree().get(0);
+            assertThat(root.title()).isEqualTo("ViewModel 指南");
+            assertThat(root.children()).hasSize(2);
+            assertThat(root.children().get(0).children()).hasSize(1);
+            assertThat(res.tocTreeAsMaps()).hasSize(1);
+
+            // 所有 TOC 节点与所有子块引用的 sectionNodeId 必须 100% 存在于 sections
+            var sectionIds = res.sections().stream().map(MarkdownChunker.ParentSection::nodeId).toList();
+            assertThat(sectionIds).doesNotHaveDuplicates();
+            assertThat(res.chunks()).isNotEmpty();
+            for (MarkdownChunker.ChildChunk c : res.chunks()) {
+                assertThat(sectionIds).contains(c.sectionNodeId());
+                assertThat(c.headingPath()).startsWith("vm-guide.md > ViewModel 指南");
+                assertThat(c.content()).startsWith(c.headingPath() + "\n\n");
+                assertThat(c.tokenCount()).isGreaterThan(0);
+                assertThat(c.metadata()).containsKey("nodeId").containsKey("headingPath").containsKey("chunkType");
+            }
+
+            // 表格块与代码块均完整保留且有准确元数据
+            assertThat(res.chunks().stream().anyMatch(MarkdownChunker.ChildChunk::hasCode)).isTrue();
+            assertThat(res.chunks().stream().anyMatch(MarkdownChunker.ChildChunk::hasTable)).isTrue();
+            assertThat(chunker.chunk(md)).hasSize(res.chunks().size());
+        }
+
+        @Test
+        @DisplayName("超长正文切片自动注入 32–48t 纯文本 overlap 且保持面包屑")
+        void longProseAppliesSafeOverlap() {
+            StringBuilder md = new StringBuilder("# 长文测试\n\n## 详细原理\n\n");
+            for (int i = 1; i <= 45; i++) {
+                md.append("第 ").append(i)
+                        .append(" 段核心说明：PostgreSQL 混合检索结合词法 BM25 与 pgvector 向量索引，在高并发下仍保持稳定召回率。");
+                if (i % 3 == 0) {
+                    md.append("\n\n");
+                }
+            }
+
+            MarkdownChunker.HierarchicalChunkResult res = chunker.chunkHierarchical("rag.md", md.toString());
+            assertThat(res.chunks().size()).isGreaterThanOrEqualTo(3);
+
+            long overlapChunks = res.chunks().stream()
+                    .filter(c -> Boolean.TRUE.equals(c.metadata().get("hasOverlap")))
+                    .count();
+            assertThat(overlapChunks).isGreaterThanOrEqualTo(2);
+
+            for (MarkdownChunker.ChildChunk c : res.chunks()) {
+                assertThat(c.content()).startsWith("rag.md > 长文测试 > 详细原理\n\n");
+                assertThat(c.tokenCount()).isLessThanOrEqualTo(MarkdownChunker.ATOMIC_BLOCK_MAX_TOKENS);
+            }
+        }
+
+        @Test
+        @DisplayName("<=512t 代码块原子保护不被拆断")
+        void atomicCodeBlockUnder512Tokens() {
+            StringBuilder code = new StringBuilder();
+            code.append("public class AtomicService {\n");
+            for (int i = 0; i < 18; i++) {
+                code.append("    public String handleStep").append(i)
+                        .append("(String input) { return input.trim() + \"_").append(i).append("\"; }\n");
+            }
+            code.append("}\n");
+
+            String md = "# Atomic\n\n## Code\n\n```java\n" + code + "```\n";
+            MarkdownChunker.HierarchicalChunkResult res = chunker.chunkHierarchical("atomic.md", md);
+
+            assertThat(res.chunks())
+                    .anySatisfy(c -> {
+                        assertThat(c.hasCode()).isTrue();
+                        assertThat(c.content()).contains("handleStep0").contains("handleStep17");
+                        assertThat(countFenceLines(c.content()) % 2).isZero();
+                    });
+        }
+
+        @Test
+        @DisplayName(">512t 超长代码块仅在方法/空行边界拆分并成对闭合重开带语言围栏（围栏平衡率 100%）")
+        void oversizedCodeBlockSplitsWithBalancedLanguageFences() {
+            StringBuilder code = new StringBuilder();
+            code.append("public class LargeRepository {\n\n");
+            for (int m = 1; m <= 25; m++) {
+                code.append("    public List<String> queryItemsBatch").append(m).append("(String tenantId, int limit) {\n")
+                        .append("        List<String> results = new ArrayList<>();\n")
+                        .append("        for (int i = 0; i < limit; i++) {\n")
+                        .append("            results.add(tenantId + \"-item-\" + i + \"-batch-").append(m).append("\");\n")
+                        .append("        }\n")
+                        .append("        return results;\n")
+                        .append("    }\n\n");
+            }
+            code.append("}\n");
+
+            String md = "# Big Code\n\n## Repository\n\n```java\n" + code + "```\n";
+            MarkdownChunker.HierarchicalChunkResult res = chunker.chunkHierarchical("repo.md", md);
+
+            assertThat(res.chunks().size()).isGreaterThanOrEqualTo(2);
+            for (MarkdownChunker.ChildChunk c : res.chunks()) {
+                assertThat(c.hasCode()).isTrue();
+                assertThat(c.content()).contains("```java\n");
+                assertThat(countFenceLines(c.content())).as("每个代码子块围栏必须成对闭合").isEqualTo(2);
+                assertThat(c.content()).startsWith("repo.md > Big Code > Repository\n\n");
+            }
+
+            String joined = res.chunks().stream().map(MarkdownChunker.ChildChunk::content)
+                    .reduce("", (a, b) -> a + "\n" + b);
+            assertThat(joined).contains("queryItemsBatch1").contains("queryItemsBatch25");
+        }
+
+        @Test
+        @DisplayName(">512t 超长 Markdown 表格按行拆分且每片重复表头与分隔行")
+        void oversizedTableRepeatsHeaderAndSeparatorInEverySlice() {
+            StringBuilder table = new StringBuilder();
+            table.append("| 配置项 | 类型 | 默认值 | 说明 |\n");
+            table.append("| --- | --- | --- | --- |\n");
+            for (int r = 1; r <= 45; r++) {
+                table.append("| app.feature.option_").append(r)
+                        .append(" | String | default_val_").append(r)
+                        .append(" | 用于控制检索管道第 ").append(r).append(" 项精细化参数与回退阈值 |\n");
+            }
+
+            String md = "# 配置参考\n\n## 参数表\n\n" + table;
+            MarkdownChunker.HierarchicalChunkResult res = chunker.chunkHierarchical("config.md", md);
+
+            assertThat(res.chunks().size()).isGreaterThanOrEqualTo(2);
+            for (MarkdownChunker.ChildChunk c : res.chunks()) {
+                assertThat(c.hasTable()).isTrue();
+                assertThat(c.content()).contains("| 配置项 | 类型 | 默认值 | 说明 |\n| --- | --- | --- | --- |");
+                assertThat(c.content()).startsWith("config.md > 配置参考 > 参数表\n\n");
+            }
+
+            String joined = res.chunks().stream().map(MarkdownChunker.ChildChunk::content)
+                    .reduce("", (a, b) -> a + "\n" + b);
+            assertThat(joined).contains("app.feature.option_1").contains("app.feature.option_45");
+        }
+
+        @Test
+        @DisplayName("超 1536t 长章节仅在顶层块边界拆分为多个父章节")
+        void oversizedSectionSplitsParentSectionsAtTopLevelBoundaries() {
+            StringBuilder md = new StringBuilder("# 架构手册\n\n## 深度实现\n\n");
+            for (int p = 1; p <= 20; p++) {
+                md.append("第 ").append(p).append(" 节架构要点说明：")
+                        .append("在大型全栈知识库系统中，通过 AST 父子拆表分离检索粒度与生成上下文粒度，可以有效兼顾召回精度与上下文完整性。".repeat(3))
+                        .append("\n\n");
+            }
+
+            MarkdownChunker.HierarchicalChunkResult res = chunker.chunkHierarchical("arch.md", md.toString());
+            long deepParts = res.sections().stream()
+                    .filter(s -> s.headingPath().endsWith("深度实现"))
+                    .count();
+            assertThat(deepParts).isGreaterThanOrEqualTo(2);
+            for (MarkdownChunker.ParentSection sec : res.sections()) {
+                assertThat(sec.tokenCount()).isLessThanOrEqualTo(MarkdownChunker.PARENT_MAX_TOKENS);
+            }
+        }
+
+        private int countFenceLines(String text) {
+            int count = 0;
+            for (String line : text.split("\n")) {
+                if (line.trim().startsWith("```")) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
 }

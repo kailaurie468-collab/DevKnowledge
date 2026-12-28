@@ -27,6 +27,7 @@ import com.devknowledge.service.ai.AiFunction;
 import com.devknowledge.service.ai.DemoToolProvider;
 import com.devknowledge.service.ai.ToolHandler;
 import com.devknowledge.service.search.UnifiedRetrievalService.ConfidenceLevel;
+import com.devknowledge.service.search.UnifiedRetrievalService.RetrievalItem;
 import com.devknowledge.service.search.UnifiedRetrievalService.RetrievalMode;
 import com.devknowledge.service.search.UnifiedRetrievalService.UnifiedRetrievalOutcome;
 import org.junit.jupiter.api.BeforeEach;
@@ -55,7 +56,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-@DisplayName("UnifiedRetrievalService + 双通道词法检索 + DemoToolProvider 知识链接工具单测")
+@DisplayName("UnifiedRetrievalService - 通道分档校准门控、父子块注入解耦、双通道词法检索与知识链接工具单测")
 class UnifiedRetrievalServiceTest {
 
     private KbService kbService;
@@ -74,7 +75,7 @@ class UnifiedRetrievalServiceTest {
         knowledgeService = mock(KnowledgeService.class);
         preprocessor = UnifiedTextPreprocessor.getSharedInstance();
         retrievalService = new UnifiedRetrievalService(
-                kbService, wikiRetrievalService, knowledgeService, preprocessor);
+                kbService, wikiRetrievalService, knowledgeService);
 
         userId = UUID.randomUUID();
         kbId = UUID.randomUUID();
@@ -170,7 +171,6 @@ class UnifiedRetrievalServiceTest {
             assertThat(outcome).isNotNull();
             assertThat(outcome.mode()).isEqualTo(RetrievalMode.WIKI_GRAPH);
             assertThat(outcome.items()).hasSize(1);
-            // 0.48 处于 [0.20, 0.60) 灰区，确定性门控建议最多 2 轮有界钻取
             assertThat(outcome.confidenceLevel()).isEqualTo(ConfidenceLevel.MEDIUM_DRILLDOWN);
             assertThat(outcome.recommendedToolRounds()).isEqualTo(2);
             assertThat(outcome.formattedContext()).contains("<reference_data source=\"wiki\">");
@@ -234,7 +234,6 @@ class UnifiedRetrievalServiceTest {
 
             when(kbService.searchKbVectorWithStats(userId, kbId, "FlatList 列表性能优化", 4))
                     .thenReturn(Mono.just(new KbService.HybridSearchOutcome(List.of(kbHit), 3, 5, 1, false)));
-            // 模拟 Wiki 通道临时 IO 故障：应记录告警但不中断 KB + Links 融合返回
             when(wikiRetrievalService.retrieveSources(eq(userId), anyString(), anyInt()))
                     .thenReturn(Mono.error(new RuntimeException("磁盘临时繁忙")));
             when(knowledgeService.searchLinks("FlatList 列表性能优化", null))
@@ -250,7 +249,6 @@ class UnifiedRetrievalServiceTest {
             assertThat(outcome.items().get(1).sourceType()).isEqualTo("knowledge_link");
             assertThat(outcome.warnings()).anyMatch(w -> w.contains("Wiki 检索通道降级"));
 
-            // 验证当 kbId 属于他人触发 AccessDeniedException 时，hybrid_auto 依然严格抛出 403 不被降级吞没
             UUID unauthorizedKbId = UUID.randomUUID();
             when(kbService.searchKbVectorWithStats(eq(userId), eq(unauthorizedKbId), anyString(), anyInt()))
                     .thenReturn(Mono.error(new AccessDeniedException("无权访问")));
@@ -262,7 +260,113 @@ class UnifiedRetrievalServiceTest {
         }
     }
 
-    // ==================== 2. KbService 双通道锚定 SQL 路由与 KnowledgeService 中文检索 ====================
+    // ==================== 2. P2-T04 通道分档校准门控、父子块回填去重与真实 vectorScore 计量 ====================
+
+    @Nested
+    @DisplayName("P2-T04 通道分档校准门控与父子块解耦注入")
+    class ChannelCalibrationAndParentContentTests {
+
+        @Test
+        @DisplayName("按通道分档校准门控：RERANK(0.60/0.15)、VECTOR(0.65/0.35)、归一化 RRF(0.70/0.30)")
+        void calibratesConfidenceByChannel() {
+            // 1) RERANK: 0.60 -> HIGH, 0.25 -> MEDIUM_DRILLDOWN, 0.12 -> LOW_ABSTAIN
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("RERANK", null, 0.50, 0.50, 0.60))).isEqualTo(ConfidenceLevel.HIGH);
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("RERANK", null, 0.50, 0.50, 0.25))).isEqualTo(ConfidenceLevel.MEDIUM_DRILLDOWN);
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("RERANK", null, 0.80, 0.90, 0.12))).isEqualTo(ConfidenceLevel.LOW_ABSTAIN);
+
+            // 2) VECTOR: 0.65 -> HIGH, 0.62 -> MEDIUM_DRILLDOWN, 0.34 -> LOW_ABSTAIN
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("VECTOR", null, 0.65, 0.50, null))).isEqualTo(ConfidenceLevel.HIGH);
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("VECTOR", null, 0.62, 0.50, null))).isEqualTo(ConfidenceLevel.MEDIUM_DRILLDOWN);
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("VECTOR", null, 0.34, 0.50, null))).isEqualTo(ConfidenceLevel.LOW_ABSTAIN);
+
+            // 3) RRF: 0.70 -> HIGH, 0.50 -> MEDIUM_DRILLDOWN, 0.29 -> LOW_ABSTAIN
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("RRF", 1.8, null, 0.70, null))).isEqualTo(ConfidenceLevel.HIGH);
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("RRF", 1.8, null, 0.50, null))).isEqualTo(ConfidenceLevel.MEDIUM_DRILLDOWN);
+            assertThat(UnifiedRetrievalService.evaluateItemConfidence(
+                    buildChannelItem("RRF", 1.8, null, 0.29, null))).isEqualTo(ConfidenceLevel.LOW_ABSTAIN);
+        }
+
+        @Test
+        @DisplayName("子块精排回填父块后：sources snippet 保留子块原文，LLM <reference_data> 按 sectionId 去重注入完整父章节，且真实 vectorScore 与 maxRerankScore 独立统计")
+        void injectsDeduplicatedParentContentWhileKeepingSubChunkSnippetAndTrueVectorStats() {
+            UUID sharedSectionId = UUID.randomUUID();
+            String fullParentSection = "## SavedStateHandle 完整章节\n包含进程重建状态恢复完整 Kotlin 代码与参数表。";
+
+            KbChunkSearchResult c1 = new KbChunkSearchResult();
+            c1.setId(UUID.randomUUID());
+            c1.setDocId(UUID.randomUUID());
+            c1.setFilename("viewmodel.md");
+            c1.setChunkIndex(1);
+            c1.setSectionId(sharedSectionId);
+            c1.setNodeId("sec-2");
+            c1.setHeadingPath("viewmodel.md > SavedStateHandle");
+            c1.setContent("子块1：SavedStateHandle 构造注入片段");
+            c1.setParentContent(fullParentSection);
+            c1.setBm25Score(1.90);
+            c1.setVectorScore(0.76);
+            c1.setRrfScore(1.0);
+            c1.setRerankScore(0.92);
+            c1.setScoreChannel("RERANK");
+
+            KbChunkSearchResult c2 = new KbChunkSearchResult();
+            c2.setId(UUID.randomUUID());
+            c2.setDocId(c1.getDocId());
+            c2.setFilename("viewmodel.md");
+            c2.setChunkIndex(2);
+            c2.setSectionId(sharedSectionId);
+            c2.setNodeId("sec-2");
+            c2.setHeadingPath("viewmodel.md > SavedStateHandle");
+            c2.setContent("子块2：getStateFlow 响应式读取片段");
+            c2.setParentContent(fullParentSection);
+            c2.setBm25Score(1.10);
+            c2.setVectorScore(0.68);
+            c2.setRrfScore(0.85);
+            c2.setRerankScore(0.84);
+            c2.setScoreChannel("RERANK");
+
+            when(kbService.searchKbVectorWithStats(userId, kbId, "SavedStateHandle", 5))
+                    .thenReturn(Mono.just(new KbService.HybridSearchOutcome(List.of(c1, c2), 4, 6, 2, true)));
+
+            UnifiedRetrievalOutcome outcome = retrievalService
+                    .retrieve("kb_rag", userId, kbId, "SavedStateHandle", 5)
+                    .block(Duration.ofSeconds(2));
+
+            assertThat(outcome).isNotNull();
+            assertThat(outcome.items()).hasSize(2);
+            // 1. sources 摘要保留各自子块 snippet
+            assertThat(outcome.items().get(0).snippet()).isEqualTo("子块1：SavedStateHandle 构造注入片段");
+            assertThat(outcome.items().get(1).snippet()).isEqualTo("子块2：getStateFlow 响应式读取片段");
+
+            // 2. <reference_data> 注入完整父章节，且相同 sectionId 仅注入 1 次，不重复膨胀上下文！
+            assertThat(outcome.formattedContext()).contains(fullParentSection);
+            assertThat(outcome.formattedContext().split("SavedStateHandle 完整章节", -1).length - 1).isEqualTo(1);
+
+            // 3. 真实 vectorScore 统计 (0.76 + 0.68)/2 = 0.72，绝不被 rerankScore(0.92/0.84) 污染！
+            assertThat(outcome.avgVectorSimilarity()).isEqualTo(0.72);
+            assertThat(outcome.maxVectorSimilarity()).isEqualTo(0.76);
+            assertThat(outcome.minVectorSimilarity()).isEqualTo(0.68);
+            assertThat(outcome.maxRerankScore()).isEqualTo(0.92);
+        }
+
+        private RetrievalItem buildChannelItem(
+                String channel, Double bm25, Double vec, Double rrf, Double rerank) {
+            double derived = rerank != null ? rerank : (vec != null ? vec : (rrf != null ? rrf : 0.0));
+            return new RetrievalItem(
+                    "kb_rag", "id-1", "doc-1", "doc.md", "doc.md#chunk-0",
+                    null, null, "snippet", "content", derived,
+                    null, null, "doc.md > H1", bm25, vec, rrf, rerank, channel);
+        }
+    }
+
+    // ==================== 3. KbService 双通道锚定 SQL 路由与 KnowledgeService 中文检索 ====================
 
     @Nested
     @DisplayName("KbService 双通道锚定 SQL 分发与 KnowledgeService simple + pg_trgm 检索")
@@ -340,7 +444,6 @@ class UnifiedRetrievalServiceTest {
             row.setPopularityScore(82);
             row.setRelevanceScore(0.92);
 
-            // 模拟未装 pg_trgm 时 hybridSearchLinks 抛错，自动回退 ftsAndIlikeSearchLinks 成功返回中文结果
             when(linkMapper.hybridSearchLinks(anyString(), any(), eq("表单管理"), eq("%表单管理%"), isNull(), eq(20)))
                     .thenThrow(new RuntimeException("function word_similarity(unknown, character varying) does not exist"));
             when(linkMapper.ftsAndIlikeSearchLinks(anyString(), any(), eq("表单管理"), eq("%表单管理%"), isNull(), eq(20)))
@@ -366,7 +469,7 @@ class UnifiedRetrievalServiceTest {
         }
     }
 
-    // ==================== 3. DemoToolProvider 非阻塞 search_knowledge_links 工具 ====================
+    // ==================== 4. DemoToolProvider 非阻塞 search_knowledge_links 工具 ====================
 
     @Nested
     @DisplayName("DemoToolProvider - search_knowledge_links 非阻塞响应式工具")

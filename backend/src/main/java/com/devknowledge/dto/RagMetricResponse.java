@@ -22,6 +22,7 @@ public class RagMetricResponse {
     private Integer vectorCount;
     private Integer mergedCount;
     private Boolean rerankUsed;
+    private Double maxRerankScore;
     private Integer retrievalMs;
     private Integer toolCallCount;
     private Instant createdAt;

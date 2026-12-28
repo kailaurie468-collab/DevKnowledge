@@ -43,12 +43,18 @@ public class WikiFileService {
     }
 
     /**
-     * 验证路径安全性，防止路径穿越攻击
+     * 验证路径安全性，防止路径穿越、NUL 字节注入与直接访问 vaultRoot 目录本身
      */
     private Path validatePath(UUID userId, String relativePath) {
-        Path vaultRoot = getUserVaultPath(userId).normalize();
-        Path filePath = vaultRoot.resolve(relativePath).normalize();
-        if (!filePath.startsWith(vaultRoot)) {
+        if (userId == null) {
+            throw new SecurityException("非法用户标识");
+        }
+        if (relativePath == null || relativePath.isBlank() || relativePath.indexOf('\0') >= 0) {
+            throw new SecurityException("非法路径: " + relativePath);
+        }
+        Path vaultRoot = getUserVaultPath(userId).toAbsolutePath().normalize();
+        Path filePath = vaultRoot.resolve(relativePath).toAbsolutePath().normalize();
+        if (!filePath.startsWith(vaultRoot) || filePath.equals(vaultRoot)) {
             throw new SecurityException("非法路径: " + relativePath);
         }
         return filePath;

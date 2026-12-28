@@ -3,6 +3,7 @@ package com.devknowledge.service;
 import com.devknowledge.service.ai.AiProviderAdapter;
 import com.devknowledge.service.ai.AiProviderFactory;
 import com.devknowledge.service.ai.LlmUsageCapture;
+import com.devknowledge.service.ai.StructuredOutputHelper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
@@ -132,28 +133,26 @@ public class WikiLlmService {
             log.warn("首次解析失败，响应长度={}，错误类型={}，用严格 prompt 重试",
                     response != null ? response.length() : 0, e.getClass().getSimpleName());
             return callLlm(userId, retryPrompt)
-                    .map(retryResponse -> {
+                    .flatMap(retryResponse -> {
                         try {
-                            return doParseAnalysis(retryResponse);
+                            return Mono.just(doParseAnalysis(retryResponse));
                         } catch (Exception retryEx) {
-                            log.error("重试解析仍失败: type={}", retryEx.getClass().getSimpleName());
-                            AnalysisResult fallback = new AnalysisResult();
-                            fallback.setSummary("分析失败，请重试");
-                            fallback.setEntities(List.of());
-                            fallback.setRelations(List.of());
-                            return fallback;
+                            log.error("重试解析仍失败: type={}, reason={}",
+                                    retryEx.getClass().getSimpleName(),
+                                    SensitiveDataSanitizer.sanitize(retryEx.getMessage()));
+                            return Mono.error(new IllegalStateException(
+                                    "Wiki LLM 实体分析解析失败（已重试一次），请稍后重试", retryEx));
                         }
                     });
         }
     }
 
     /**
-     * 实际解析逻辑：提取 JSON + 修复 + 字段校验
+     * 实际解析逻辑：委托 StructuredOutputHelper 安全提取清理 JSON + 字段校验
      */
     @SuppressWarnings("unchecked")
     private AnalysisResult doParseAnalysis(String rawResponse) throws Exception {
-        String json = extractJson(rawResponse);
-        json = repairJson(json);
+        String json = StructuredOutputHelper.extractAndCleanJson(rawResponse);
         Map<String, Object> result = objectMapper.readValue(json, new TypeReference<>() {});
 
         AnalysisResult analysis = new AnalysisResult();
@@ -255,7 +254,7 @@ public class WikiLlmService {
         return callLlm(userId, prompt)
                 .flatMap(response -> {
                     try {
-                        String json = repairJson(extractJson(response));
+                        String json = StructuredOutputHelper.extractAndCleanJson(response);
                         Map<String, Object> result = objectMapper.readValue(json, new TypeReference<>() {});
                         LintResult lint = new LintResult();
                         lint.setContradictions((List<String>) result.getOrDefault("contradictions", List.of()));
@@ -317,71 +316,6 @@ public class WikiLlmService {
             return "";
         }
         return text.length() > maxLen ? text.substring(0, maxLen) + "..." : text;
-    }
-
-    private String extractJson(String text) {
-        if (text == null || text.isBlank()) {
-            return "";
-        }
-        int codeBlockStart = text.indexOf("```json");
-        if (codeBlockStart >= 0) {
-            int jsonStart = codeBlockStart + 7;
-            int codeBlockEnd = text.indexOf("```", jsonStart);
-            if (codeBlockEnd > jsonStart) {
-                String candidate = text.substring(jsonStart, codeBlockEnd).trim();
-                if (candidate.startsWith("{")) {
-                    return candidate;
-                }
-            }
-        }
-
-        int start = text.indexOf('{');
-        if (start < 0) return text;
-
-        int depth = 0;
-        boolean inString = false;
-        boolean escaped = false;
-        for (int i = start; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-            if (c == '\\' && inString) {
-                escaped = true;
-                continue;
-            }
-            if (c == '"') {
-                inString = !inString;
-                continue;
-            }
-            if (inString) continue;
-            if (c == '{') depth++;
-            else if (c == '}') {
-                depth--;
-                if (depth == 0) {
-                    return text.substring(start, i + 1);
-                }
-            }
-        }
-
-        int end = text.lastIndexOf('}');
-        if (end > start) {
-            return text.substring(start, end + 1);
-        }
-        return text;
-    }
-
-    /**
-     * 修复常见 JSON 问题（仅移除行首 // 注释，避免误截断字符串内的 https:// URL）
-     */
-    private String repairJson(String json) {
-        if (json == null || json.isBlank()) return json;
-        return json
-                .replaceAll("(?m)^\\s*//[^\\n]*", "")
-                .replaceAll("/\\*[^*]*\\*+(?:[^/*][^*]*\\*+)*/", "")
-                .replaceAll(",\\s*([}\\]])", "$1")
-                .replaceAll("'([^']*?)'", "\"$1\"");
     }
 
     // ==================== 内部数据类 ====================

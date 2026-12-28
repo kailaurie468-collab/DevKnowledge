@@ -1,41 +1,64 @@
 package com.devknowledge.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.devknowledge.mapper.KbSectionMapper;
 import com.devknowledge.mapper.WikiDocumentMapper;
 import com.devknowledge.mapper.WikiEntityMapper;
+import com.devknowledge.mapper.WikiEntitySourceMapper;
 import com.devknowledge.mapper.WikiIndexMapper;
 import com.devknowledge.mapper.WikiRelationMapper;
+import com.devknowledge.model.KbDocument;
+import com.devknowledge.model.KbSection;
+import com.devknowledge.model.UserEmbeddingConfig;
 import com.devknowledge.model.WikiDocument;
 import com.devknowledge.model.WikiEntity;
 import com.devknowledge.model.WikiIndex;
 import com.devknowledge.model.WikiRelation;
-import lombok.RequiredArgsConstructor;
+import com.devknowledge.security.EncryptionService;
+import com.devknowledge.service.search.UnifiedTextPreprocessor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import reactor.core.publisher.Flux;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Wiki 文档摄取服务
- * 负责文档存储、LLM 分析、wiki 页面生成
+ * Wiki 知识编译与单主持久化服务（P2-T04 PG 单主架构）
+ * <p>
+ * 核心保障：
+ * <ul>
+ *     <li>彻底废除本地 {@code wiki_vault} 主存储双写，{@code wiki_entities.compiled_content} 为唯一主数据源；</li>
+ *     <li>{@code wiki_vault} 降级为只读兼容镜像：仅当历史迁移实体的 {@code compiled_content} 为空时懒回读一次旧 vault 并回写 PG；</li>
+ *     <li>LLM 实体分析、内容合并及 1024 维向量计算全部置于数据库事务与行锁之外；</li>
+ *     <li>落库事务内按规范化名称字典序执行 {@code SELECT ... FOR UPDATE} 行锁保护 {@code (user_id, normalized_name)}，
+ *         原子更新 {@code compiled_content}、{@code version_tag}、{@code status(active/deprecated/conflicting)}、
+ *         {@code stale=FALSE}、{@code tsv}、{@code embedding} 及 {@code wiki_entity_sources(ON CONFLICT DO UPDATE)}。</li>
+ * </ul>
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class WikiIngestService {
 
-    private static final Set<String> SUPPORTED_TEXT_TYPES = Set.of("txt", "md", "markdown");
-    private static final Set<String> SUPPORTED_BINARY_TYPES = Set.of("pdf", "docx");
     private static final int MAX_SAFE_FILENAME_LEN = 120;
+    private static final int ESTIMATED_COMPLETION_OVERHEAD_TOKENS = 650;
+    private static final int MAX_ANALYZED_CONTENT_CHARS = 5000;
+    private static final Pattern VERSION_HINT_PATTERN =
+            Pattern.compile("(?i)\\b(v\\d+(?:\\.\\d+){0,2}|react\\s*1[89]|spring\\s*boot\\s*\\d+(?:\\.\\d+)?|pg\\s*1[567])\\b");
+    private static final Pattern DEPRECATED_CUE_PATTERN =
+            Pattern.compile("(?i)(@deprecated|\\bdeprecated\\b|\\bobsolete\\b|已废弃|已过时|不再推荐)");
+    private static final Pattern CONFLICT_CUE_PATTERN =
+            Pattern.compile("(?i)(\\bconflict(?:ing)?\\b|\\bcontradict(?:s|ion)?\\b|存在冲突|相互矛盾|口径不一致)");
 
     private final WikiDocumentMapper wikiDocumentMapper;
     private final WikiEntityMapper wikiEntityMapper;
@@ -45,52 +68,181 @@ public class WikiIngestService {
     private final WikiLlmService wikiLlmService;
     private final FileParserService fileParserService;
 
-    /** 按用户串行化 log.md 追加写，避免并发丢日志 */
-    private final ConcurrentHashMap<UUID, Object> logLocks = new ConcurrentHashMap<>();
+    private WikiEntitySourceMapper wikiEntitySourceMapper;
+    private KbSectionMapper kbSectionMapper;
+    private EmbeddingConfigService embeddingConfigService;
+    private EmbeddingService embeddingService;
+    private EmbeddingUsageService embeddingUsageService;
+    private EncryptionService encryptionService;
+    private UnifiedTextPreprocessor unifiedTextPreprocessor = UnifiedTextPreprocessor.getSharedInstance();
+    private TokenCounterService tokenCounterService = new TokenCounterService();
+    private TransactionTemplate transactionTemplate;
 
     /**
-     * 摄取文档：校验/解析文本 + 存储原始记录 + LLM 分析 + 生成 wiki 页面
+     * 保留 7 参构造兼容既有单元测试直接实例化
+     */
+    public WikiIngestService(WikiDocumentMapper wikiDocumentMapper,
+                             WikiEntityMapper wikiEntityMapper,
+                             WikiRelationMapper wikiRelationMapper,
+                             WikiIndexMapper wikiIndexMapper,
+                             WikiFileService wikiFileService,
+                             WikiLlmService wikiLlmService,
+                             FileParserService fileParserService) {
+        this.wikiDocumentMapper = wikiDocumentMapper;
+        this.wikiEntityMapper = wikiEntityMapper;
+        this.wikiRelationMapper = wikiRelationMapper;
+        this.wikiIndexMapper = wikiIndexMapper;
+        this.wikiFileService = wikiFileService;
+        this.wikiLlmService = wikiLlmService;
+        this.fileParserService = fileParserService;
+    }
+
+    @Autowired
+    public WikiIngestService(WikiDocumentMapper wikiDocumentMapper,
+                             WikiEntityMapper wikiEntityMapper,
+                             WikiRelationMapper wikiRelationMapper,
+                             WikiIndexMapper wikiIndexMapper,
+                             WikiFileService wikiFileService,
+                             WikiLlmService wikiLlmService,
+                             FileParserService fileParserService,
+                             @Autowired(required = false) WikiEntitySourceMapper wikiEntitySourceMapper,
+                             @Autowired(required = false) KbSectionMapper kbSectionMapper,
+                             @Autowired(required = false) EmbeddingConfigService embeddingConfigService,
+                             @Autowired(required = false) EmbeddingService embeddingService,
+                             @Autowired(required = false) EmbeddingUsageService embeddingUsageService,
+                             @Autowired(required = false) EncryptionService encryptionService,
+                             @Autowired(required = false) UnifiedTextPreprocessor unifiedTextPreprocessor,
+                             @Autowired(required = false) TokenCounterService tokenCounterService,
+                             @Autowired(required = false) PlatformTransactionManager transactionManager) {
+        this(wikiDocumentMapper, wikiEntityMapper, wikiRelationMapper, wikiIndexMapper,
+                wikiFileService, wikiLlmService, fileParserService);
+        this.wikiEntitySourceMapper = wikiEntitySourceMapper;
+        this.kbSectionMapper = kbSectionMapper;
+        this.embeddingConfigService = embeddingConfigService;
+        this.embeddingService = embeddingService;
+        this.embeddingUsageService = embeddingUsageService;
+        this.encryptionService = encryptionService;
+        if (unifiedTextPreprocessor != null) {
+            this.unifiedTextPreprocessor = unifiedTextPreprocessor;
+        }
+        if (tokenCounterService != null) {
+            this.tokenCounterService = tokenCounterService;
+        }
+        if (transactionManager != null) {
+            this.transactionTemplate = new TransactionTemplate(transactionManager);
+        }
+    }
+
+    public void setTransactionManager(PlatformTransactionManager transactionManager) {
+        this.transactionTemplate = transactionManager != null
+                ? new TransactionTemplate(transactionManager)
+                : null;
+    }
+
+    public record CompileOutcome(
+            WikiDocument document,
+            UUID kbDocId,
+            int estimatedTokens,
+            int entityCount,
+            int relationCount
+    ) {}
+
+    /**
+     * 预估将一篇知识库文档编译入 Wiki 所需的 LLM 输入 + 输出 Token 预算（不发起任何远程调用，防静默扣费）。
+     */
+    public int estimateCompileTokens(KbDocument kbDoc) {
+        if (kbDoc == null) {
+            return 0;
+        }
+        String content = kbDoc.getContent() != null ? kbDoc.getContent() : "";
+        String truncated = content.length() > MAX_ANALYZED_CONTENT_CHARS
+                ? content.substring(0, MAX_ANALYZED_CONTENT_CHARS)
+                : content;
+        int promptTokens = tokenCounterService.countTokens(truncated, null);
+        if (promptTokens <= 0 && kbDoc.getTotalTokens() != null && kbDoc.getTotalTokens() > 0) {
+            promptTokens = Math.min(kbDoc.getTotalTokens(), 2500);
+        }
+        return Math.max(200, promptTokens + ESTIMATED_COMPLETION_OVERHEAD_TOKENS);
+    }
+
+    /**
+     * 独立二进制直传已废除（仅保留方法签名防止外部反射/历史代码编译断裂，调用即抛 UnsupportedOperationException）。
      */
     public Mono<WikiDocument> ingestDocument(UUID userId, String filename, byte[] fileBytes) {
-        return Mono.fromCallable(() -> parseAndValidateBytes(filename, fileBytes))
-                .subscribeOn(Schedulers.boundedElastic())
-                .flatMap(content -> ingestContent(userId, filename, content, fileBytes.length, "upload"));
+        return Mono.error(new UnsupportedOperationException(
+                "独立文件直传已停用，请先将文档上传至知识库（/api/kb），再显式触发 POST /api/wiki/compile/{kbDocId}"));
     }
 
     /**
-     * 从知识库导入文档（直接基于知识库正文，标记 sourceType=kb_import）
+     * 显式将已就绪的知识库文档编译入 PG 单主 Wiki（记录 wiki_entity_sources 血缘关联 kb_documents 与 kb_sections）
      */
-    public Mono<WikiDocument> importFromKb(UUID userId, String filename, String content) {
+    public Mono<CompileOutcome> compileFromKbDocument(UUID userId, KbDocument kbDoc) {
         return Mono.fromCallable(() -> {
-            if (content == null || content.isBlank()) {
-                throw new IllegalArgumentException("文档正文为空，无法导入 Wiki");
-            }
-            if (containsBinaryGarbage(content)) {
-                throw new IllegalArgumentException("检测到不可解析的非文本内容，无法导入 Wiki");
-            }
-            return content;
-        }).subscribeOn(Schedulers.boundedElastic())
-        .flatMap(validContent -> ingestContent(
-                userId,
-                filename,
-                validContent,
-                validContent.getBytes(StandardCharsets.UTF_8).length,
-                "kb_import"));
+                    if (kbDoc == null || kbDoc.getContent() == null || kbDoc.getContent().isBlank()) {
+                        throw new IllegalArgumentException("知识库文档正文为空，无法编译入 Wiki");
+                    }
+                    if (containsBinaryGarbage(kbDoc.getContent())) {
+                        throw new IllegalArgumentException("检测到不可解析的非文本内容，无法编译入 Wiki");
+                    }
+                    return estimateCompileTokens(kbDoc);
+                })
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(estimatedTokens -> compileContentInternal(
+                        userId,
+                        kbDoc.getId(),
+                        kbDoc.getFilename(),
+                        kbDoc.getContent(),
+                        kbDoc.getFileSize() != null ? kbDoc.getFileSize() : kbDoc.getContent().getBytes(StandardCharsets.UTF_8).length,
+                        "kb_compile",
+                        estimatedTokens));
     }
 
-    private Mono<WikiDocument> ingestContent(UUID userId, String filename, String content,
-                                             long fileSize, String sourceType) {
-        String safeFilename = (filename == null || filename.isBlank()) ? "unnamed.md" : filename;
-        // 先初始化 vault，再存储文档
-        return wikiFileService.initUserVault(userId)
-                .then(Mono.fromCallable(() -> {
-                    String fileType = extractFileType(safeFilename);
+    /**
+     * 兼容旧别名调用（内部同样走 PG 单主编译，不写本地 wiki_vault）
+     */
+    public Mono<WikiDocument> importFromKb(UUID userId, String filename, String content) {
+        return importFromKb(userId, null, filename, content);
+    }
 
+    public Mono<WikiDocument> importFromKb(UUID userId, UUID kbDocId, String filename, String content) {
+        return Mono.fromCallable(() -> {
+                    if (content == null || content.isBlank()) {
+                        throw new IllegalArgumentException("文档正文为空，无法导入 Wiki");
+                    }
+                    if (containsBinaryGarbage(content)) {
+                        throw new IllegalArgumentException("检测到不可解析的非文本内容，无法导入 Wiki");
+                    }
+                    return Math.max(200, tokenCounterService.countTokens(
+                            content.length() > MAX_ANALYZED_CONTENT_CHARS
+                                    ? content.substring(0, MAX_ANALYZED_CONTENT_CHARS)
+                                    : content, null) + ESTIMATED_COMPLETION_OVERHEAD_TOKENS);
+                })
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(est -> compileContentInternal(
+                        userId,
+                        kbDocId,
+                        filename,
+                        content,
+                        content.getBytes(StandardCharsets.UTF_8).length,
+                        "kb_import",
+                        est))
+                .map(CompileOutcome::document);
+    }
+
+    private Mono<CompileOutcome> compileContentInternal(UUID userId,
+                                                        UUID kbDocId,
+                                                        String filename,
+                                                        String content,
+                                                        long fileSize,
+                                                        String sourceType,
+                                                        int estimatedTokens) {
+        String safeFilename = (filename == null || filename.isBlank()) ? "unnamed.md" : filename;
+        return Mono.fromCallable(() -> {
                     WikiDocument doc = new WikiDocument();
                     doc.setId(UUID.randomUUID());
                     doc.setUserId(userId);
                     doc.setFilename(safeFilename);
-                    doc.setFileType(fileType);
+                    doc.setFileType(extractFileType(safeFilename));
                     doc.setFileSize(fileSize);
                     doc.setContent(content);
                     doc.setStatus("processing");
@@ -98,62 +250,840 @@ public class WikiIngestService {
                     doc.setCreatedAt(Instant.now());
                     wikiDocumentMapper.insert(doc);
                     return doc;
-                }).subscribeOn(Schedulers.boundedElastic()))
+                })
+                .subscribeOn(Schedulers.boundedElastic())
                 .flatMap(doc -> wikiLlmService.analyzeEntities(userId, doc.getContent(), doc.getFilename())
-                        .flatMap(analysis -> processAnalysisResult(userId, doc, analysis, false))
+                        .flatMap(analysis -> persistAnalysisToPgSingleMaster(
+                                userId, doc, kbDocId, analysis, false, estimatedTokens))
                         .onErrorResume(e -> {
                             String errMsg = SensitiveDataSanitizer.sanitize(e.getMessage());
-                            log.error("文档分析失败: {}", errMsg);
+                            log.error("Wiki 知识编译失败: {}", errMsg);
                             doc.setStatus("error");
                             doc.setErrorMsg(errMsg);
                             return Mono.fromCallable(() -> {
                                 wikiDocumentMapper.updateById(doc);
-                                return doc;
+                                return new CompileOutcome(doc, kbDocId, estimatedTokens, 0, 0);
                             }).subscribeOn(Schedulers.boundedElastic());
                         }));
     }
 
-    private String parseAndValidateBytes(String filename, byte[] fileBytes) {
-        if (fileBytes == null || fileBytes.length == 0) {
-            throw new IllegalArgumentException("文件内容为空，无法导入 Wiki");
-        }
-        String safeName = (filename == null || filename.isBlank()) ? "unnamed.txt" : filename;
-        String fileType = extractFileType(safeName);
-
-        if (SUPPORTED_TEXT_TYPES.contains(fileType)) {
-            if (hasNullByte(fileBytes)) {
-                throw new IllegalArgumentException("检测到非文本二进制文件，无法解析: " + safeName);
-            }
-            String content = new String(fileBytes, StandardCharsets.UTF_8);
-            if (content.isBlank() || containsBinaryGarbage(content)) {
-                throw new IllegalArgumentException("文档为空或包含无法解析的二进制内容");
-            }
-            return content;
-        }
-
-        if (SUPPORTED_BINARY_TYPES.contains(fileType)) {
-            try {
-                String extracted = fileParserService.parse(safeName, fileBytes);
-                if (extracted == null || extracted.isBlank()) {
-                    throw new IllegalArgumentException("未能从文档中提取到有效文本内容");
-                }
-                return extracted;
-            } catch (IOException e) {
-                throw new IllegalArgumentException("文档解析失败，请确认文件未损坏: " + SensitiveDataSanitizer.sanitize(e.getMessage()), e);
-            }
-        }
-
-        throw new IllegalArgumentException("不支持的文件格式: " + fileType + "（仅支持 txt / md / markdown / pdf / docx）");
+    /**
+     * 深度重分析既有 Wiki 文档记录：LLM 分析与向量计算均在锁外执行，成功后事务内行锁更新 PG 单主
+     */
+    public Mono<WikiDocument> deepAnalyze(UUID userId, UUID docId) {
+        return Mono.fromCallable(() -> {
+                    WikiDocument doc = wikiDocumentMapper.selectById(docId);
+                    if (doc == null) {
+                        throw new NoSuchElementException("文档不存在");
+                    }
+                    if (userId == null || !userId.equals(doc.getUserId())) {
+                        throw new AccessDeniedException("无权操作此文档");
+                    }
+                    if (doc.getContent() == null || doc.getContent().isBlank()) {
+                        throw new IllegalArgumentException("文档正文为空，无法进行深度分析");
+                    }
+                    return doc;
+                })
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(doc -> wikiLlmService.analyzeEntities(userId, doc.getContent(), doc.getFilename())
+                        .flatMap(analysis -> persistAnalysisToPgSingleMaster(userId, doc, null, analysis, true, 0))
+                        .map(CompileOutcome::document));
     }
 
-    private boolean hasNullByte(byte[] bytes) {
-        int limit = Math.min(bytes.length, 8192);
-        for (int i = 0; i < limit; i++) {
-            if (bytes[i] == 0) {
-                return true;
+    /**
+     * 从 PG 单主读取 Wiki 页面 Markdown 正文；
+     * 若历史存量实体 {@code compiled_content} 为空，则懒回读一次旧 {@code wiki_vault} 只读镜像并回写 PG。
+     */
+    public Mono<String> readCompiledPage(UUID userId, String rawPath) {
+        return Mono.fromCallable(() -> validateSafeRelativePath(rawPath))
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(safePath -> Mono.fromCallable(() -> findPgPageOrEntity(userId, safePath))
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .flatMap(lookup -> {
+                            if (lookup.compiledMarkdown() != null && !lookup.compiledMarkdown().isBlank()) {
+                                return Mono.just(lookup.compiledMarkdown());
+                            }
+                            // 存量实体 compiled_content 为空时，仅懒读一次旧本地 vault 镜像（绝不写入本地磁盘）
+                            if (wikiFileService == null) {
+                                return lookup.synthesizedFallback() != null
+                                        ? Mono.just(lookup.synthesizedFallback())
+                                        : Mono.empty();
+                            }
+                            return wikiFileService.readPage(userId, safePath)
+                                    .onErrorResume(SecurityException.class, Mono::error)
+                                    .onErrorResume(e -> Mono.empty())
+                                    .flatMap(legacyVaultText -> {
+                                        if (legacyVaultText != null && !legacyVaultText.isBlank()) {
+                                            if (lookup.entity() != null) {
+                                                return backfillEntityCompiledContentAsync(lookup.entity(), legacyVaultText)
+                                                        .thenReturn(legacyVaultText);
+                                            }
+                                            return Mono.just(legacyVaultText);
+                                        }
+                                        return lookup.synthesizedFallback() != null
+                                                ? Mono.just(lookup.synthesizedFallback())
+                                                : Mono.empty();
+                                    })
+                                    .switchIfEmpty(Mono.defer(() -> lookup.synthesizedFallback() != null
+                                            ? Mono.just(lookup.synthesizedFallback())
+                                            : Mono.empty()));
+                        }));
+    }
+
+    private record PgPageLookup(WikiEntity entity, String compiledMarkdown, String synthesizedFallback) {}
+
+    private PgPageLookup findPgPageOrEntity(UUID userId, String safePath) {
+        WikiEntity entity = wikiEntityMapper.selectByUserAndPagePath(userId, safePath);
+        if (entity == null) {
+            List<WikiEntity> matched = wikiEntityMapper.selectList(
+                    new LambdaQueryWrapper<WikiEntity>()
+                            .eq(WikiEntity::getUserId, userId)
+                            .eq(WikiEntity::getPagePath, safePath)
+                            .last("LIMIT 1"));
+            if (matched != null && !matched.isEmpty()) {
+                entity = matched.get(0);
             }
         }
-        return false;
+        if (entity != null) {
+            if (entity.getCompiledContent() != null && !entity.getCompiledContent().isBlank()) {
+                return new PgPageLookup(entity, decorateFrontmatterWithLiveState(entity), null);
+            }
+            String fallback = synthesizeEntityMarkdown(
+                    entity.getName(),
+                    entity.getType(),
+                    entity.getDescription(),
+                    entity.getStatus() != null ? entity.getStatus() : "active",
+                    entity.getVersionTag() != null ? entity.getVersionTag() : "v1",
+                    Boolean.TRUE.equals(entity.getStale()),
+                    entity.getDocId(),
+                    List.of());
+            return new PgPageLookup(entity, null, fallback);
+        }
+
+        // 检查是否为来源摘要索引页（sources/*-summary.md）
+        List<WikiIndex> indices = wikiIndexMapper.selectList(
+                new LambdaQueryWrapper<WikiIndex>()
+                        .eq(WikiIndex::getUserId, userId)
+                        .eq(WikiIndex::getPagePath, safePath)
+                        .last("LIMIT 1"));
+        if (indices != null && !indices.isEmpty()) {
+            WikiIndex idx = indices.get(0);
+            if (idx.getSummary() != null && !idx.getSummary().isBlank()) {
+                UUID firstDocId = (idx.getDocIds() != null && idx.getDocIds().length > 0) ? idx.getDocIds()[0] : null;
+                String md = generateSummaryPage(
+                        idx.getTitle() != null ? idx.getTitle() : safePath,
+                        idx.getSummary(),
+                        firstDocId);
+                return new PgPageLookup(null, md, md);
+            }
+        }
+        return new PgPageLookup(null, null, null);
+    }
+
+    private Mono<Void> backfillEntityCompiledContentAsync(WikiEntity entity, String legacyVaultText) {
+        return Mono.fromRunnable(() -> {
+            try {
+                UnifiedTextPreprocessor.WeightedIndexTokens weighted =
+                        unifiedTextPreprocessor.buildWeightedIndexTokens(entity.getName(), legacyVaultText);
+                wikiEntityMapper.updateLazyBackfilledContent(
+                        entity.getId(),
+                        legacyVaultText,
+                        weighted.weightATokens(),
+                        weighted.weightBTokens(),
+                        weighted.weightCTokens());
+            } catch (Exception e) {
+                log.debug("懒回写旧 vault 内容到 PG 跳过: {}", e.getMessage());
+            }
+        }).subscribeOn(Schedulers.boundedElastic()).then();
+    }
+
+    /**
+     * 删除文档及相关 PG Wiki 记录（不再强依赖本地磁盘删除）
+     */
+    public Mono<Void> deleteDocument(UUID userId, UUID docId) {
+        return Mono.fromCallable(() -> {
+                    WikiDocument doc = wikiDocumentMapper.selectById(docId);
+                    if (doc == null) {
+                        throw new NoSuchElementException("文档不存在");
+                    }
+                    if (userId == null || !userId.equals(doc.getUserId())) {
+                        throw new AccessDeniedException("无权删除此文档");
+                    }
+                    executeInTransaction(() -> {
+                        cleanupPgDocumentArtifactsSync(userId, docId);
+                        wikiDocumentMapper.deleteById(docId);
+                    });
+                    log.info("删除 wiki 文档记录完成: {}", docId);
+                    return null;
+                })
+                .subscribeOn(Schedulers.boundedElastic())
+                .then();
+    }
+
+    private void cleanupPgDocumentArtifactsSync(UUID userId, UUID docId) {
+        List<WikiEntity> entities = wikiEntityMapper.selectList(
+                new LambdaQueryWrapper<WikiEntity>()
+                        .eq(WikiEntity::getUserId, userId)
+                        .eq(WikiEntity::getDocId, docId));
+        if (entities != null) {
+            for (WikiEntity entity : entities) {
+                wikiRelationMapper.delete(
+                        new LambdaQueryWrapper<WikiRelation>()
+                                .eq(WikiRelation::getUserId, userId)
+                                .and(w -> w.eq(WikiRelation::getSourceId, entity.getId())
+                                        .or().eq(WikiRelation::getTargetId, entity.getId())));
+            }
+        }
+        wikiEntityMapper.delete(
+                new LambdaQueryWrapper<WikiEntity>()
+                        .eq(WikiEntity::getUserId, userId)
+                        .eq(WikiEntity::getDocId, docId));
+
+        List<WikiIndex> indices = wikiIndexMapper.selectList(
+                new LambdaQueryWrapper<WikiIndex>().eq(WikiIndex::getUserId, userId));
+        if (indices != null) {
+            for (WikiIndex idx : indices) {
+                UUID[] docIds = idx.getDocIds();
+                if (docIds != null && Arrays.asList(docIds).contains(docId)) {
+                    wikiIndexMapper.deleteById(idx.getId());
+                }
+            }
+        }
+    }
+
+    // ==================== 核心：锁外合并/向量化 + 事务内 FOR UPDATE 行锁单主落库 ====================
+
+    private record PreparedEntityCompile(
+            String rawName,
+            String normalizedName,
+            String type,
+            String mergedDescription,
+            String candidatePagePath,
+            String compiledContent,
+            String versionTag,
+            String status,
+            UnifiedTextPreprocessor.WeightedIndexTokens weightedTokens,
+            String embeddingLiteral,
+            UUID matchedSectionId
+    ) {}
+
+    private Mono<CompileOutcome> persistAnalysisToPgSingleMaster(UUID userId,
+                                                                 WikiDocument doc,
+                                                                 UUID kbDocId,
+                                                                 WikiLlmService.AnalysisResult analysis,
+                                                                 boolean cleanupBeforeWrite,
+                                                                 int estimatedTokens) {
+        return Mono.fromCallable(() -> {
+            List<WikiLlmService.EntityInfo> rawEntities = analysis.getEntities() != null
+                    ? analysis.getEntities()
+                    : List.of();
+            List<WikiLlmService.RelationInfo> rawRelations = analysis.getRelations() != null
+                    ? analysis.getRelations()
+                    : List.of();
+            String summary = analysis.getSummary() != null ? analysis.getSummary() : "";
+            UUID sourceRefId = kbDocId != null ? kbDocId : doc.getId();
+
+            // ---------- 阶段 A（锁外）：归一化去重、快照预读合并、冲突/版本推导与批量 Embedding ----------
+            Map<String, List<String>> relatedNamesByNorm = new HashMap<>();
+            Set<String> contradictingNorms = new HashSet<>();
+            for (WikiLlmService.RelationInfo rel : rawRelations) {
+                if (rel == null || rel.getSource() == null || rel.getTarget() == null) continue;
+                String sNorm = normalizeEntityName(rel.getSource());
+                String tNorm = normalizeEntityName(rel.getTarget());
+                if (sNorm.isEmpty() || tNorm.isEmpty()) continue;
+                relatedNamesByNorm.computeIfAbsent(sNorm, k -> new ArrayList<>()).add(rel.getTarget().trim());
+                relatedNamesByNorm.computeIfAbsent(tNorm, k -> new ArrayList<>()).add(rel.getSource().trim());
+                if ("contradicts".equalsIgnoreCase(rel.getRelation())) {
+                    contradictingNorms.add(sNorm);
+                    contradictingNorms.add(tNorm);
+                }
+            }
+
+            List<KbSection> docSections = (kbDocId != null && kbSectionMapper != null)
+                    ? safeList(kbSectionMapper.selectByDocIdOrderBySectionOrder(kbDocId))
+                    : List.of();
+
+            // 同次编译内对同 normalizedName 去重合并，并按字典序排列防止并发多实体行锁死锁
+            Map<String, WikiLlmService.EntityInfo> dedupByNorm = new TreeMap<>();
+            for (WikiLlmService.EntityInfo e : rawEntities) {
+                if (e == null || e.getName() == null || e.getName().isBlank()) continue;
+                String norm = normalizeEntityName(e.getName());
+                if (!norm.isEmpty()) {
+                    dedupByNorm.putIfAbsent(norm, e);
+                }
+            }
+
+            List<PreparedEntityCompile> preppedDrafts = new ArrayList<>(dedupByNorm.size());
+            Set<String> usedPaths = new HashSet<>();
+            for (Map.Entry<String, WikiLlmService.EntityInfo> entry : dedupByNorm.entrySet()) {
+                String norm = entry.getKey();
+                WikiLlmService.EntityInfo info = entry.getValue();
+
+                // 锁外无锁快照读（仅供参考合并既有概念描述与推进版本号，最终写入仍受事务内 FOR UPDATE 行锁保护）
+                WikiEntity existingSnap = wikiEntityMapper.selectByUserAndNormalizedName(userId, norm);
+
+                String mergedDesc = mergeEntityDescription(existingSnap, info.getDescription(), doc.getFilename());
+                String status = deriveEntityStatus(norm, info.getDescription(), existingSnap, contradictingNorms);
+                String versionTag = deriveNextVersionTag(info.getName(), info.getDescription(), doc.getFilename(), existingSnap);
+
+                String safeSlug = sanitizeFilename(norm, "entity-" + shortId(UUID.randomUUID()));
+                String candidatePath = (existingSnap != null && existingSnap.getPagePath() != null && !existingSnap.getPagePath().isBlank())
+                        ? existingSnap.getPagePath()
+                        : ("entities/" + safeSlug + ".md");
+                if (!usedPaths.add(candidatePath) && existingSnap == null) {
+                    candidatePath = "entities/" + safeSlug + "-" + shortId(UUID.randomUUID()) + ".md";
+                    usedPaths.add(candidatePath);
+                }
+                validateSafeRelativePath(candidatePath);
+
+                List<String> relatedLinks = relatedNamesByNorm.getOrDefault(norm, List.of());
+                String compiledMd = mergeOrSynthesizeCompiledMarkdown(
+                        existingSnap,
+                        info.getName().trim(),
+                        info.getType() != null ? info.getType() : "concept",
+                        mergedDesc,
+                        status,
+                        versionTag,
+                        sourceRefId,
+                        doc.getFilename(),
+                        relatedLinks);
+
+                UnifiedTextPreprocessor.WeightedIndexTokens weighted =
+                        unifiedTextPreprocessor.buildWeightedIndexTokens(info.getName(), compiledMd);
+                UUID matchedSectionId = matchBestSectionId(docSections, info.getName(), norm);
+
+                preppedDrafts.add(new PreparedEntityCompile(
+                        info.getName().trim(),
+                        norm,
+                        info.getType() != null ? info.getType() : "concept",
+                        mergedDesc,
+                        candidatePath,
+                        compiledMd,
+                        versionTag,
+                        status,
+                        weighted,
+                        null,
+                        matchedSectionId
+                ));
+            }
+
+            // 锁外批量计算实体 1024 维语义向量（若用户已配置 Embedding）
+            List<PreparedEntityCompile> finalPrepped = attachEntityEmbeddingsOutsideLock(userId, preppedDrafts);
+
+            // ---------- 阶段 B（短事务内）：SELECT ... FOR UPDATE 行锁更新 PG 单主表 + 血缘表 ----------
+            Map<String, UUID> normToEntityId = new HashMap<>();
+            int insertedRelations = 0;
+
+            final int[] relCountHolder = new int[]{0};
+            executeInTransaction(() -> {
+                if (cleanupBeforeWrite) {
+                    cleanupPgDocumentArtifactsSync(userId, doc.getId());
+                }
+
+                Instant now = Instant.now();
+
+                // 1) 来源文档摘要写入 wiki_index（不再写本地 wiki_vault 磁盘文件）
+                String safeSummaryName = sanitizeFilename(doc.getFilename(), "source-" + shortId(doc.getId()));
+                String summaryPath = validateSafeRelativePath("sources/" + safeSummaryName + "-summary.md");
+                upsertWikiIndexSync(
+                        userId,
+                        summaryPath,
+                        doc.getFilename(),
+                        "source",
+                        new String[]{doc.getFileType()},
+                        summary,
+                        sourceRefId,
+                        now);
+
+                // 2) 按 normalizedName 字典序逐个获取行锁并写入 wiki_entities + wiki_entity_sources + wiki_index
+                for (PreparedEntityCompile prep : finalPrepped) {
+                    WikiEntity locked = wikiEntityMapper.selectByUserAndNormalizedNameForUpdate(
+                            userId, prep.normalizedName());
+
+                    UUID entityId;
+                    String effectivePagePath;
+                    String effectiveStatus = prep.status();
+                    String effectiveVersionTag = prep.versionTag();
+                    String effectiveCompiled = prep.compiledContent();
+                    String effectiveDesc = prep.mergedDescription();
+
+                    if (locked != null && locked.getId() != null) {
+                        entityId = locked.getId();
+                        effectivePagePath = (locked.getPagePath() != null && !locked.getPagePath().isBlank())
+                                ? locked.getPagePath()
+                                : prep.candidatePagePath();
+                        // 若并发另一事务刚写入了冲突态，保留 conflicting 警示绝不静默降回 active
+                        if ("conflicting".equalsIgnoreCase(locked.getStatus())
+                                && !"deprecated".equalsIgnoreCase(effectiveStatus)) {
+                            effectiveStatus = "conflicting";
+                        }
+                        if (locked.getCompiledContent() != null
+                                && !locked.getCompiledContent().isBlank()
+                                && !effectiveCompiled.contains(doc.getFilename())) {
+                            effectiveCompiled = appendCompiledSection(
+                                    locked.getCompiledContent(), doc.getFilename(), prep.mergedDescription(),
+                                    effectiveStatus, effectiveVersionTag);
+                        }
+                        UnifiedTextPreprocessor.WeightedIndexTokens refreshedTsv =
+                                unifiedTextPreprocessor.buildWeightedIndexTokens(prep.rawName(), effectiveCompiled);
+
+                        int updatedRows = wikiEntityMapper.updateCompiledEntityById(
+                                entityId,
+                                prep.rawName(),
+                                prep.type(),
+                                effectiveDesc,
+                                sourceRefId,
+                                effectiveCompiled,
+                                effectiveVersionTag,
+                                effectiveStatus,
+                                false,
+                                refreshedTsv.weightATokens(),
+                                refreshedTsv.weightBTokens(),
+                                refreshedTsv.weightCTokens(),
+                                prep.embeddingLiteral(),
+                                now);
+                        if (updatedRows == 0) {
+                            // 兼容未打桩自定义 SQL 的轻量 Mock 单测
+                            locked.setName(prep.rawName());
+                            locked.setNormalizedName(prep.normalizedName());
+                            locked.setType(prep.type());
+                            locked.setDescription(effectiveDesc);
+                            locked.setDocId(sourceRefId);
+                            locked.setCompiledContent(effectiveCompiled);
+                            locked.setVersionTag(effectiveVersionTag);
+                            locked.setStatus(effectiveStatus);
+                            locked.setStale(false);
+                            locked.setEmbedding(prep.embeddingLiteral());
+                            locked.setUpdatedAt(now);
+                            wikiEntityMapper.updateById(locked);
+                        }
+                    } else {
+                        entityId = UUID.randomUUID();
+                        effectivePagePath = prep.candidatePagePath();
+                        int upserted = wikiEntityMapper.upsertCompiledEntity(
+                                entityId,
+                                userId,
+                                prep.rawName(),
+                                prep.normalizedName(),
+                                prep.type(),
+                                effectiveDesc,
+                                effectivePagePath,
+                                sourceRefId,
+                                effectiveCompiled,
+                                effectiveVersionTag,
+                                effectiveStatus,
+                                false,
+                                prep.weightedTokens().weightATokens(),
+                                prep.weightedTokens().weightBTokens(),
+                                prep.weightedTokens().weightCTokens(),
+                                prep.embeddingLiteral(),
+                                now,
+                                now);
+                        if (upserted == 0) {
+                            // 兼容未打桩 upsertCompiledEntity 的既有 Mock 单测（如 Phase01HardeningTest）
+                            WikiEntity fallbackEntity = new WikiEntity();
+                            fallbackEntity.setId(entityId);
+                            fallbackEntity.setUserId(userId);
+                            fallbackEntity.setName(prep.rawName());
+                            fallbackEntity.setNormalizedName(prep.normalizedName());
+                            fallbackEntity.setType(prep.type());
+                            fallbackEntity.setDescription(effectiveDesc);
+                            fallbackEntity.setPagePath(effectivePagePath);
+                            fallbackEntity.setDocId(sourceRefId);
+                            fallbackEntity.setCompiledContent(effectiveCompiled);
+                            fallbackEntity.setVersionTag(effectiveVersionTag);
+                            fallbackEntity.setStatus(effectiveStatus);
+                            fallbackEntity.setStale(false);
+                            fallbackEntity.setEmbedding(prep.embeddingLiteral());
+                            fallbackEntity.setCreatedAt(now);
+                            fallbackEntity.setUpdatedAt(now);
+                            wikiEntityMapper.insert(fallbackEntity);
+                        } else {
+                            WikiEntity persisted = wikiEntityMapper.selectByUserAndNormalizedName(
+                                    userId, prep.normalizedName());
+                            if (persisted != null && persisted.getId() != null) {
+                                entityId = persisted.getId();
+                            }
+                        }
+                    }
+
+                    normToEntityId.put(prep.normalizedName(), entityId);
+
+                    // 3) 写入实体-知识库文档/章节血缘（ON CONFLICT DO UPDATE）
+                    if (kbDocId != null && wikiEntitySourceMapper != null) {
+                        wikiEntitySourceMapper.upsert(entityId, kbDocId, prep.matchedSectionId());
+                    }
+
+                    // 4) 幂等同步 wiki_index 导航目录
+                    upsertWikiIndexSync(
+                            userId,
+                            effectivePagePath,
+                            prep.rawName(),
+                            "entity",
+                            prep.type() != null ? new String[]{prep.type()} : new String[0],
+                            effectiveDesc,
+                            sourceRefId,
+                            now);
+                }
+
+                // 5) 幂等写入实体关系（不重复插入相同 source-target-relation 边）
+                for (WikiLlmService.RelationInfo rel : rawRelations) {
+                    if (rel == null) continue;
+                    UUID sourceId = normToEntityId.get(normalizeEntityName(rel.getSource()));
+                    UUID targetId = normToEntityId.get(normalizeEntityName(rel.getTarget()));
+                    if (sourceId == null || targetId == null || sourceId.equals(targetId)) {
+                        continue;
+                    }
+                    String relType = (rel.getRelation() != null && !rel.getRelation().isBlank())
+                            ? rel.getRelation().trim()
+                            : "related_to";
+                    List<WikiRelation> existingEdges = wikiRelationMapper.selectList(
+                            new LambdaQueryWrapper<WikiRelation>()
+                                    .eq(WikiRelation::getUserId, userId)
+                                    .eq(WikiRelation::getSourceId, sourceId)
+                                    .eq(WikiRelation::getTargetId, targetId)
+                                    .eq(WikiRelation::getRelation, relType)
+                                    .last("LIMIT 1"));
+                    if (existingEdges != null && !existingEdges.isEmpty()) {
+                        WikiRelation edge = existingEdges.get(0);
+                        edge.setDescription(rel.getDescription());
+                        edge.setStrength(rel.getStrength());
+                        wikiRelationMapper.updateById(edge);
+                    } else {
+                        WikiRelation relation = new WikiRelation();
+                        relation.setId(UUID.randomUUID());
+                        relation.setUserId(userId);
+                        relation.setSourceId(sourceId);
+                        relation.setTargetId(targetId);
+                        relation.setRelation(relType);
+                        relation.setDescription(rel.getDescription());
+                        relation.setStrength(rel.getStrength());
+                        relation.setCreatedAt(now);
+                        wikiRelationMapper.insert(relation);
+                    }
+                    relCountHolder[0]++;
+                }
+
+                // 6) 使用 LambdaUpdateWrapper 显式将文档置为 ready 并清空 errorMsg
+                wikiDocumentMapper.update(null, new LambdaUpdateWrapper<WikiDocument>()
+                        .eq(WikiDocument::getId, doc.getId())
+                        .set(WikiDocument::getStatus, "ready")
+                        .set(WikiDocument::getErrorMsg, null));
+                doc.setStatus("ready");
+                doc.setErrorMsg(null);
+                doc.setContent(null);
+            });
+
+            insertedRelations = relCountHolder[0];
+            log.info("PG 单主 Wiki 编译落库完成: file={}, kbDocId={}, entities={}, relations={}",
+                    doc.getFilename(), kbDocId, finalPrepped.size(), insertedRelations);
+            return new CompileOutcome(doc, kbDocId, estimatedTokens, finalPrepped.size(), insertedRelations);
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private List<PreparedEntityCompile> attachEntityEmbeddingsOutsideLock(
+            UUID userId, List<PreparedEntityCompile> drafts) {
+        if (drafts.isEmpty() || embeddingConfigService == null || embeddingService == null || encryptionService == null) {
+            return drafts;
+        }
+        UserEmbeddingConfig embedConfig = embeddingConfigService.getActiveConfig(userId);
+        if (embedConfig == null) {
+            return drafts;
+        }
+        try {
+            String apiKey = encryptionService.decrypt(embedConfig.getApiKey());
+            String model = (embedConfig.getModelName() != null && !embedConfig.getModelName().isBlank())
+                    ? embedConfig.getModelName().trim()
+                    : "text-embedding-3-small";
+
+            List<String> texts = drafts.stream()
+                    .map(d -> d.rawName() + " (" + d.type() + "): " + d.mergedDescription())
+                    .toList();
+
+            List<String> vectorLiterals = new ArrayList<>(texts.size());
+            int totalPromptTokens = 0;
+            for (int i = 0; i < texts.size(); i += 10) {
+                List<String> batch = texts.subList(i, Math.min(i + 10, texts.size()));
+                EmbeddingService.EmbeddingResult res = embeddingService.embedBatch(
+                        batch, embedConfig.getBaseUrl(), apiKey, model, EmbeddingService.VECTOR_DIMENSION);
+                totalPromptTokens += res.promptTokens();
+                for (float[] vec : res.vectors()) {
+                    vectorLiterals.add(EmbeddingService.vectorToString(vec));
+                }
+            }
+            if (totalPromptTokens > 0 && embeddingUsageService != null) {
+                embeddingUsageService.recordUsage(userId, embedConfig.getId(), totalPromptTokens);
+            }
+
+            List<PreparedEntityCompile> withEmb = new ArrayList<>(drafts.size());
+            for (int i = 0; i < drafts.size(); i++) {
+                PreparedEntityCompile d = drafts.get(i);
+                String vecLit = i < vectorLiterals.size() ? vectorLiterals.get(i) : null;
+                withEmb.add(new PreparedEntityCompile(
+                        d.rawName(), d.normalizedName(), d.type(), d.mergedDescription(),
+                        d.candidatePagePath(), d.compiledContent(), d.versionTag(), d.status(),
+                        d.weightedTokens(), vecLit, d.matchedSectionId()));
+            }
+            return withEmb;
+        } catch (Exception e) {
+            log.warn("Wiki 实体向量化降级跳过（保留 PG 词法与图谱编译结果）: {}",
+                    SensitiveDataSanitizer.sanitize(e.getMessage()));
+            return drafts;
+        }
+    }
+
+    private void upsertWikiIndexSync(UUID userId,
+                                     String pagePath,
+                                     String title,
+                                     String category,
+                                     String[] tags,
+                                     String summary,
+                                     UUID docRefId,
+                                     Instant now) {
+        List<WikiIndex> existingList = wikiIndexMapper.selectList(
+                new LambdaQueryWrapper<WikiIndex>()
+                        .eq(WikiIndex::getUserId, userId)
+                        .eq(WikiIndex::getPagePath, pagePath)
+                        .last("LIMIT 1"));
+        if (existingList != null && !existingList.isEmpty()) {
+            WikiIndex existing = existingList.get(0);
+            existing.setTitle(title);
+            existing.setCategory(category);
+            existing.setTags(tags);
+            existing.setSummary(summary);
+            if (docRefId != null) {
+                Set<UUID> mergedDocIds = new LinkedHashSet<>();
+                if (existing.getDocIds() != null) {
+                    mergedDocIds.addAll(Arrays.asList(existing.getDocIds()));
+                }
+                mergedDocIds.add(docRefId);
+                existing.setDocIds(mergedDocIds.toArray(UUID[]::new));
+            }
+            existing.setUpdatedAt(now);
+            wikiIndexMapper.updateById(existing);
+            return;
+        }
+        WikiIndex idx = new WikiIndex();
+        idx.setId(UUID.randomUUID());
+        idx.setUserId(userId);
+        idx.setPagePath(pagePath);
+        idx.setTitle(title);
+        idx.setCategory(category);
+        idx.setTags(tags);
+        idx.setSummary(summary);
+        idx.setDocIds(docRefId != null ? new UUID[]{docRefId} : new UUID[0]);
+        idx.setUpdatedAt(now);
+        wikiIndexMapper.insert(idx);
+    }
+
+    private UUID matchBestSectionId(List<KbSection> sections, String rawName, String normalizedName) {
+        if (sections == null || sections.isEmpty()) {
+            return null;
+        }
+        String rawLower = rawName != null ? rawName.toLowerCase(Locale.ROOT) : "";
+        String compactNorm = normalizedName.replace("-", " ");
+        for (KbSection sec : sections) {
+            if (sec == null || sec.getId() == null) continue;
+            String heading = (sec.getHeadingPath() != null ? sec.getHeadingPath() : "")
+                    .toLowerCase(Locale.ROOT);
+            if ((!rawLower.isEmpty() && heading.contains(rawLower))
+                    || (!normalizedName.isEmpty() && heading.contains(normalizedName))
+                    || (!compactNorm.isEmpty() && heading.contains(compactNorm))) {
+                return sec.getId();
+            }
+        }
+        for (KbSection sec : sections) {
+            if (sec == null || sec.getId() == null || sec.getContent() == null) continue;
+            String body = sec.getContent().toLowerCase(Locale.ROOT);
+            if ((!rawLower.isEmpty() && body.contains(rawLower))
+                    || (!normalizedName.isEmpty() && body.contains(normalizedName))) {
+                return sec.getId();
+            }
+        }
+        return sections.get(0).getId();
+    }
+
+    public static String normalizeEntityName(String rawName) {
+        if (rawName == null) {
+            return "";
+        }
+        return rawName.trim().replaceAll("\\s+", "-").toLowerCase(Locale.ROOT);
+    }
+
+    private static String mergeEntityDescription(WikiEntity existing, String newDesc, String filename) {
+        String cleanNew = newDesc != null ? newDesc.trim() : "";
+        if (existing == null || existing.getDescription() == null || existing.getDescription().isBlank()) {
+            return cleanNew;
+        }
+        String oldDesc = existing.getDescription().trim();
+        if (cleanNew.isEmpty() || oldDesc.contains(cleanNew)) {
+            return oldDesc;
+        }
+        if (cleanNew.contains(oldDesc)) {
+            return cleanNew;
+        }
+        String combined = oldDesc + "；[" + filename + "] " + cleanNew;
+        return combined.length() <= 500 ? combined : combined.substring(0, 497) + "...";
+    }
+
+    private static String deriveEntityStatus(String normalizedName,
+                                             String newDescription,
+                                             WikiEntity existing,
+                                             Set<String> contradictingNorms) {
+        String desc = newDescription != null ? newDescription : "";
+        if (contradictingNorms.contains(normalizedName) || CONFLICT_CUE_PATTERN.matcher(desc).find()) {
+            return "conflicting";
+        }
+        if (DEPRECATED_CUE_PATTERN.matcher(desc).find()) {
+            return "deprecated";
+        }
+        if (existing != null && "conflicting".equalsIgnoreCase(existing.getStatus())) {
+            return "conflicting";
+        }
+        return "active";
+    }
+
+    private static String deriveNextVersionTag(String entityName,
+                                               String description,
+                                               String filename,
+                                               WikiEntity existing) {
+        String combined = (entityName != null ? entityName : "") + " "
+                + (description != null ? description : "") + " "
+                + (filename != null ? filename : "");
+        Matcher m = VERSION_HINT_PATTERN.matcher(combined);
+        if (m.find()) {
+            return m.group(1).trim().replaceAll("\\s+", "-").toLowerCase(Locale.ROOT);
+        }
+        if (existing != null && existing.getVersionTag() != null && existing.getVersionTag().matches("v\\d+")) {
+            try {
+                int prev = Integer.parseInt(existing.getVersionTag().substring(1));
+                return "v" + (prev + 1);
+            } catch (NumberFormatException ignored) {
+                return existing.getVersionTag();
+            }
+        }
+        return "v1";
+    }
+
+    private String mergeOrSynthesizeCompiledMarkdown(WikiEntity existing,
+                                                     String name,
+                                                     String type,
+                                                     String description,
+                                                     String status,
+                                                     String versionTag,
+                                                     UUID sourceId,
+                                                     String sourceFilename,
+                                                     List<String> relatedLinks) {
+        if (existing != null && existing.getCompiledContent() != null && !existing.getCompiledContent().isBlank()) {
+            return appendCompiledSection(existing.getCompiledContent(), sourceFilename, description, status, versionTag);
+        }
+        return synthesizeEntityMarkdown(name, type, description, status, versionTag, false, sourceId, relatedLinks);
+    }
+
+    private String synthesizeEntityMarkdown(String name,
+                                            String type,
+                                            String description,
+                                            String status,
+                                            String versionTag,
+                                            boolean stale,
+                                            UUID sourceId,
+                                            List<String> relatedLinks) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("---\n");
+        sb.append("type: entity\n");
+        sb.append("category: ").append(type != null ? type : "concept").append("\n");
+        sb.append("status: ").append(status != null ? status : "active").append("\n");
+        sb.append("versionTag: ").append(versionTag != null ? versionTag : "v1").append("\n");
+        sb.append("stale: ").append(stale).append("\n");
+        if (sourceId != null) {
+            sb.append("sources: [").append(sourceId).append("]\n");
+        }
+        sb.append("updated: ").append(Instant.now().toString().substring(0, 10)).append("\n");
+        sb.append("---\n\n");
+        sb.append("# ").append(name != null ? name : "未命名概念").append("\n\n");
+        if ("conflicting".equalsIgnoreCase(status)) {
+            sb.append("> ⚠️ **多源冲突提示**：不同知识库文档对该实体的描述或选型建议存在冲突，请结合下方来源核实版本边界。\n\n");
+        } else if ("deprecated".equalsIgnoreCase(status)) {
+            sb.append("> ℹ️ **过时声明**：该 API 或方案在最新知识库文档中已被标记为过时/废弃。\n\n");
+        }
+        if (stale) {
+            sb.append("> 🔄 **待重编提醒**：关联的知识库源文档已变更或删除，当前概念页可能滞后。\n\n");
+        }
+        sb.append("## 核心定义\n\n");
+        sb.append(description != null && !description.isBlank() ? description : "暂无详细描述").append("\n\n");
+        if (relatedLinks != null && !relatedLinks.isEmpty()) {
+            sb.append("## 关联概念\n\n");
+            for (String rel : new LinkedHashSet<>(relatedLinks)) {
+                if (rel != null && !rel.isBlank()) {
+                    sb.append("- [[").append(rel.trim()).append("]]\n");
+                }
+            }
+            sb.append("\n");
+        }
+        return sb.toString();
+    }
+
+    private static String appendCompiledSection(String existingMarkdown,
+                                                String sourceFilename,
+                                                String newDescription,
+                                                String status,
+                                                String versionTag) {
+        String body = stripFrontmatter(existingMarkdown);
+        StringBuilder sb = new StringBuilder();
+        sb.append("---\n");
+        sb.append("type: entity\n");
+        sb.append("status: ").append(status != null ? status : "active").append("\n");
+        sb.append("versionTag: ").append(versionTag != null ? versionTag : "v1").append("\n");
+        sb.append("stale: false\n");
+        sb.append("updated: ").append(Instant.now().toString().substring(0, 10)).append("\n");
+        sb.append("---\n\n");
+        sb.append(body).append("\n\n");
+        sb.append("### 增量编译来源：").append(sourceFilename != null ? sourceFilename : "知识库文档").append("\n\n");
+        sb.append(newDescription != null ? newDescription : "").append("\n");
+        return sb.toString();
+    }
+
+    private static String decorateFrontmatterWithLiveState(WikiEntity entity) {
+        String raw = entity.getCompiledContent() != null ? entity.getCompiledContent() : "";
+        String body = stripFrontmatter(raw);
+        String status = entity.getStatus() != null ? entity.getStatus() : "active";
+        String versionTag = entity.getVersionTag() != null ? entity.getVersionTag() : "v1";
+        boolean stale = Boolean.TRUE.equals(entity.getStale());
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("---\n");
+        sb.append("type: entity\n");
+        sb.append("category: ").append(entity.getType() != null ? entity.getType() : "concept").append("\n");
+        sb.append("status: ").append(status).append("\n");
+        sb.append("versionTag: ").append(versionTag).append("\n");
+        sb.append("stale: ").append(stale).append("\n");
+        sb.append("---\n\n");
+        sb.append(body);
+        return sb.toString();
+    }
+
+    private static String stripFrontmatter(String content) {
+        if (content == null) return "";
+        String trimmed = content.trim();
+        if (trimmed.startsWith("---")) {
+            int endIdx = trimmed.indexOf("\n---", 3);
+            if (endIdx > 0) {
+                return trimmed.substring(endIdx + 4).trim();
+            }
+        }
+        return trimmed;
+    }
+
+    private void executeInTransaction(Runnable action) {
+        if (transactionTemplate != null) {
+            transactionTemplate.executeWithoutResult(status -> action.run());
+        } else {
+            action.run();
+        }
+    }
+
+    private static <T> List<T> safeList(List<T> list) {
+        return list != null ? list : List.of();
     }
 
     private boolean containsBinaryGarbage(String content) {
@@ -171,254 +1101,15 @@ public class WikiIngestService {
         return sampleLen > 0 && ((double) badCount / sampleLen) > 0.1;
     }
 
-    /**
-     * 深度分析：先完成 LLM 分析，成功后才原子清理旧实体/关系/索引并写入新结果，避免失败丢数据或重复堆积
-     */
-    public Mono<WikiDocument> deepAnalyze(UUID userId, UUID docId) {
-        return Mono.fromCallable(() -> {
-            WikiDocument doc = wikiDocumentMapper.selectById(docId);
-            if (doc == null) {
-                throw new NoSuchElementException("文档不存在");
-            }
-            if (userId == null || !userId.equals(doc.getUserId())) {
-                throw new AccessDeniedException("无权操作此文档");
-            }
-            if (doc.getContent() == null || doc.getContent().isBlank()) {
-                throw new IllegalArgumentException("文档正文为空，无法进行深度分析");
-            }
-            return doc;
-        })
-        .subscribeOn(Schedulers.boundedElastic())
-        .flatMap(doc -> wikiLlmService.analyzeEntities(userId, doc.getContent(), doc.getFilename())
-                .flatMap(analysis -> processAnalysisResult(userId, doc, analysis, true)));
-    }
-
-    /**
-     * 删除文档及相关 wiki 内容（校验归属权 + 数据库 + 磁盘文件）
-     */
-    public Mono<Void> deleteDocument(UUID userId, UUID docId) {
-        return Mono.fromCallable(() -> {
-            WikiDocument doc = wikiDocumentMapper.selectById(docId);
-            if (doc == null) {
-                throw new NoSuchElementException("文档不存在");
-            }
-            if (userId == null || !userId.equals(doc.getUserId())) {
-                throw new AccessDeniedException("无权删除此文档");
-            }
-            return doc;
-        }).subscribeOn(Schedulers.boundedElastic())
-        .flatMap(doc -> cleanupDocumentArtifacts(userId, docId)
-                .then(Mono.<Void>fromRunnable(() -> {
-                    wikiDocumentMapper.deleteById(docId);
-                    log.info("删除 wiki 文档: {}", docId);
-                }).subscribeOn(Schedulers.boundedElastic())));
-    }
-
-    /**
-     * 清理指定文档生成的实体、关系、索引记录及磁盘页面（纯响应式链，无 block）
-     */
-    private Mono<Void> cleanupDocumentArtifacts(UUID userId, UUID docId) {
-        return Mono.fromCallable(() -> {
-            List<String> pathsToDelete = new ArrayList<>();
-
-            List<WikiEntity> entities = wikiEntityMapper.selectList(
-                    new LambdaQueryWrapper<WikiEntity>()
-                            .eq(WikiEntity::getUserId, userId)
-                            .eq(WikiEntity::getDocId, docId));
-
-            for (WikiEntity entity : entities) {
-                wikiRelationMapper.delete(
-                        new LambdaQueryWrapper<WikiRelation>()
-                                .eq(WikiRelation::getUserId, userId)
-                                .and(w -> w.eq(WikiRelation::getSourceId, entity.getId())
-                                        .or().eq(WikiRelation::getTargetId, entity.getId())));
-                if (entity.getPagePath() != null && !entity.getPagePath().isBlank()) {
-                    pathsToDelete.add(entity.getPagePath());
-                }
-            }
-
-            wikiEntityMapper.delete(
-                    new LambdaQueryWrapper<WikiEntity>()
-                            .eq(WikiEntity::getUserId, userId)
-                            .eq(WikiEntity::getDocId, docId));
-
-            List<WikiIndex> indices = wikiIndexMapper.selectList(
-                    new LambdaQueryWrapper<WikiIndex>().eq(WikiIndex::getUserId, userId));
-            for (WikiIndex idx : indices) {
-                UUID[] docIds = idx.getDocIds();
-                if (docIds != null && Arrays.asList(docIds).contains(docId)) {
-                    if (idx.getPagePath() != null && !idx.getPagePath().isBlank()) {
-                        pathsToDelete.add(idx.getPagePath());
-                    }
-                    wikiIndexMapper.deleteById(idx.getId());
-                }
-            }
-            return pathsToDelete;
-        }).subscribeOn(Schedulers.boundedElastic())
-        .flatMapMany(Flux::fromIterable)
-        .concatMap(path -> {
-            try {
-                validateRelativePath(userId, path);
-            } catch (SecurityException se) {
-                log.warn("跳过非法历史 wiki 路径清理: {}", path);
-                return Mono.empty();
-            }
-            return wikiFileService.deletePage(userId, path)
-                    .onErrorResume(e -> {
-                        log.warn("删除 wiki 页面文件失败: path={}, error={}", path, SensitiveDataSanitizer.sanitize(e.getMessage()));
-                        return Mono.empty();
-                    });
-        })
-        .then();
-    }
-
-    /**
-     * 处理 LLM 分析结果：可选先清理旧记录，再写入摘要/实体/关系/索引（纯响应式链，无 block 调用）
-     */
-    private Mono<WikiDocument> processAnalysisResult(UUID userId, WikiDocument doc,
-                                                       WikiLlmService.AnalysisResult analysis,
-                                                       boolean cleanupBeforeWrite) {
-        List<WikiLlmService.EntityInfo> entities = analysis.getEntities() != null
-                ? analysis.getEntities() : List.of();
-        List<WikiLlmService.RelationInfo> relations = analysis.getRelations() != null
-                ? analysis.getRelations() : List.of();
-        String summary = analysis.getSummary() != null ? analysis.getSummary() : "";
-
-        Mono<Void> cleanupStep = cleanupBeforeWrite
-                ? cleanupDocumentArtifacts(userId, doc.getId())
-                : Mono.empty();
-
-        return cleanupStep
-        .then(Mono.fromCallable(() -> {
-            // 生成来源摘要页面并校验不越出 vaultRoot
-            String safeSummaryName = sanitizeFilename(doc.getFilename(), "source-" + shortId(doc.getId()));
-            String summaryPath = validateRelativePath(userId, "sources/" + safeSummaryName + "-summary.md");
-            String summaryContent = generateSummaryPage(doc.getFilename(), summary, doc.getId());
-
-            WikiIndex sourceIndex = new WikiIndex();
-            sourceIndex.setId(UUID.randomUUID());
-            sourceIndex.setUserId(userId);
-            sourceIndex.setPagePath(summaryPath);
-            sourceIndex.setTitle(doc.getFilename());
-            sourceIndex.setCategory("source");
-            sourceIndex.setTags(new String[]{doc.getFileType()});
-            sourceIndex.setSummary(summary);
-            sourceIndex.setDocIds(new UUID[]{doc.getId()});
-            sourceIndex.setUpdatedAt(Instant.now());
-
-            return new Object[]{summaryPath, summaryContent, sourceIndex};
-        }).subscribeOn(Schedulers.boundedElastic()))
-        // 写入摘要页面并插入来源索引
-        .flatMap(data -> {
-            String summaryPath = (String) data[0];
-            String summaryContent = (String) data[1];
-            WikiIndex sourceIndex = (WikiIndex) data[2];
-            return Mono.fromRunnable(() -> wikiIndexMapper.insert(sourceIndex))
-                    .subscribeOn(Schedulers.boundedElastic())
-                    .then(wikiFileService.writePage(userId, summaryPath, summaryContent))
-                    .thenReturn(analysis);
-        })
-        // 逐个创建实体页面和索引
-        .flatMap(analysisResult -> {
-            Map<String, UUID> entityNameToId = new HashMap<>();
-            Set<String> usedEntityPaths = new HashSet<>();
-
-            return Flux.fromIterable(entities)
-                    .concatMap(entity -> Mono.fromCallable(() -> {
-                        UUID entityId = UUID.randomUUID();
-                        String rawEntityName = entity.getName() != null ? entity.getName() : "";
-                        String safeEntityName = sanitizeFilename(rawEntityName, "entity-" + shortId(entityId));
-                        String candidatePath = "entities/" + safeEntityName + ".md";
-                        if (!usedEntityPaths.add(candidatePath)) {
-                            candidatePath = "entities/" + safeEntityName + "-" + shortId(entityId) + ".md";
-                            usedEntityPaths.add(candidatePath);
-                        }
-                        String entityPath = validateRelativePath(userId, candidatePath);
-                        String entityPage = generateEntityPage(entity, doc.getId());
-
-                        WikiEntity wikiEntity = new WikiEntity();
-                        wikiEntity.setId(entityId);
-                        wikiEntity.setUserId(userId);
-                        wikiEntity.setName(entity.getName());
-                        wikiEntity.setType(entity.getType());
-                        wikiEntity.setDescription(entity.getDescription());
-                        wikiEntity.setPagePath(entityPath);
-                        wikiEntity.setDocId(doc.getId());
-                        wikiEntity.setCreatedAt(Instant.now());
-                        wikiEntity.setUpdatedAt(Instant.now());
-                        wikiEntityMapper.insert(wikiEntity);
-                        if (entity.getName() != null) {
-                            entityNameToId.put(entity.getName(), wikiEntity.getId());
-                        }
-
-                        WikiIndex entityIndex = new WikiIndex();
-                        entityIndex.setId(UUID.randomUUID());
-                        entityIndex.setUserId(userId);
-                        entityIndex.setPagePath(entityPath);
-                        entityIndex.setTitle(entity.getName());
-                        entityIndex.setCategory("entity");
-                        entityIndex.setTags(entity.getType() != null ? new String[]{entity.getType()} : new String[0]);
-                        entityIndex.setSummary(entity.getDescription());
-                        entityIndex.setDocIds(new UUID[]{doc.getId()});
-                        entityIndex.setUpdatedAt(Instant.now());
-                        wikiIndexMapper.insert(entityIndex);
-
-                        return new Object[]{entityPath, entityPage, wikiEntity};
-                    }).subscribeOn(Schedulers.boundedElastic())
-                    .flatMap(tuple -> wikiFileService.writePage(userId, (String) tuple[0], (String) tuple[1])
-                            .thenReturn((WikiEntity) tuple[2])))
-                    .collectList()
-                    .thenReturn(entityNameToId);
-        })
-        // 存储关系
-        .flatMap(entityNameToId -> Mono.fromRunnable(() -> {
-            for (WikiLlmService.RelationInfo rel : relations) {
-                UUID sourceId = entityNameToId.get(rel.getSource());
-                UUID targetId = entityNameToId.get(rel.getTarget());
-                if (sourceId != null && targetId != null) {
-                    WikiRelation relation = new WikiRelation();
-                    relation.setId(UUID.randomUUID());
-                    relation.setUserId(userId);
-                    relation.setSourceId(sourceId);
-                    relation.setTargetId(targetId);
-                    relation.setRelation(rel.getRelation());
-                    relation.setDescription(rel.getDescription());
-                    relation.setStrength(rel.getStrength());
-                    relation.setCreatedAt(Instant.now());
-                    wikiRelationMapper.insert(relation);
-                }
-            }
-        }).subscribeOn(Schedulers.boundedElastic()))
-        // 更新文档状态 + 写入日志
-        .then(Mono.fromCallable(() -> {
-            doc.setStatus("ready");
-            doc.setErrorMsg(null);
-            doc.setContent(null); // 清除内存中的内容（MyBatis Plus NOT_NULL 策略保留数据库原文供深度分析）
-            wikiDocumentMapper.updateById(doc);
-
-            log.info("文档摄取完成: {} -> {} 实体, {} 关系",
-                    doc.getFilename(), entities.size(), relations.size());
-            return doc;
-        }).subscribeOn(Schedulers.boundedElastic()))
-        // 异步串行写入日志（不影响主流程）
-        .doOnSuccess(d -> appendToLog(userId, cleanupBeforeWrite ? "reanalyze" : "ingest", d.getFilename(),
-                "文档类型: " + d.getFileType() +
-                "\n- 提取实体: " + entities.size() + " 个" +
-                "\n- 建立关系: " + relations.size() + " 条").subscribe());
-    }
-
     private String extractFileType(String filename) {
         int dot = filename.lastIndexOf('.');
-        return dot > 0 ? filename.substring(dot + 1).toLowerCase() : "txt";
+        return dot > 0 ? filename.substring(dot + 1).toLowerCase(Locale.ROOT) : "txt";
     }
 
     private String shortId(UUID id) {
         return id.toString().substring(0, 8);
     }
 
-    /**
-     * 清洗文件名/实体名，剔除路径分隔符、..、非法字符并限制长度，防范路径穿越。
-     */
     private String sanitizeFilename(String rawName, String fallback) {
         if (rawName == null || rawName.isBlank()) {
             return fallback;
@@ -438,64 +1129,34 @@ public class WikiIngestService {
     }
 
     /**
-     * 校验相对路径解析后严格位于用户 vaultRoot 内，绝不允许逃逸。
+     * 校验 Wiki 逻辑页面路径安全性（禁止 ..、NUL 字节、绝对路径与根目录本身）。
      */
-    private String validateRelativePath(UUID userId, String relativePath) {
-        if (relativePath == null || relativePath.isBlank() || relativePath.contains("\0")) {
+    static String validateSafeRelativePath(String relativePath) {
+        if (relativePath == null || relativePath.isBlank() || relativePath.indexOf('\0') >= 0) {
             throw new SecurityException("非法 Wiki 页面路径");
         }
-        Path vaultRoot = wikiFileService.getUserVaultPath(userId).toAbsolutePath().normalize();
-        Path resolved = vaultRoot.resolve(relativePath).toAbsolutePath().normalize();
-        if (!resolved.startsWith(vaultRoot) || resolved.equals(vaultRoot)) {
+        String normalizedSlash = relativePath.trim().replace('\\', '/');
+        if (normalizedSlash.startsWith("/") || normalizedSlash.contains("..")) {
             throw new SecurityException("检测到路径穿越风险，已拦截: " + relativePath);
         }
-        return relativePath;
+        Path root = Path.of("wiki_root").toAbsolutePath().normalize();
+        Path resolved = root.resolve(normalizedSlash).toAbsolutePath().normalize();
+        if (!resolved.startsWith(root) || resolved.equals(root)) {
+            throw new SecurityException("检测到路径穿越风险，已拦截: " + relativePath);
+        }
+        return normalizedSlash;
     }
 
     private String generateSummaryPage(String filename, String summary, UUID docId) {
         return "---\n" +
                 "type: source\n" +
                 "category: summary\n" +
-                "sources: [" + docId + "]\n" +
+                (docId != null ? "sources: [" + docId + "]\n" : "") +
                 "created: " + Instant.now().toString().substring(0, 10) + "\n" +
                 "---\n\n" +
                 "# " + filename + "\n\n" +
                 "> 来源文档摘要\n\n" +
                 "## 摘要\n\n" +
                 summary + "\n";
-    }
-
-    private String generateEntityPage(WikiLlmService.EntityInfo entity, UUID docId) {
-        return "---\n" +
-                "type: entity\n" +
-                "category: " + entity.getType() + "\n" +
-                "sources: [" + docId + "]\n" +
-                "created: " + Instant.now().toString().substring(0, 10) + "\n" +
-                "---\n\n" +
-                "# " + entity.getName() + "\n\n" +
-                "> " + entity.getDescription() + "\n\n" +
-                "## 相关链接\n\n" +
-                "- 来源文档\n";
-    }
-
-    /**
-     * 按用户串行追加 log.md，防止并发覆盖写入。
-     */
-    private Mono<Void> appendToLog(UUID userId, String action, String title, String details) {
-        String logEntry = "\n## [" + Instant.now().toString().substring(0, 16).replace("T", " ") + "] " +
-                action + " | " + title + "\n- " + details + "\n";
-
-        return Mono.fromRunnable(() -> {
-            Object lock = logLocks.computeIfAbsent(userId, k -> new Object());
-            synchronized (lock) {
-                try {
-                    String existing = wikiFileService.readPage(userId, "log.md").block();
-                    String base = (existing != null && !existing.isEmpty()) ? existing : "# Wiki Log\n";
-                    wikiFileService.writePage(userId, "log.md", base + logEntry).block();
-                } catch (Exception e) {
-                    log.warn("写入 wiki log.md 失败: {}", SensitiveDataSanitizer.sanitize(e.getMessage()));
-                }
-            }
-        }).subscribeOn(Schedulers.boundedElastic()).then();
     }
 }

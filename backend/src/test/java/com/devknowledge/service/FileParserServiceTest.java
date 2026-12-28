@@ -1,13 +1,19 @@
 package com.devknowledge.service;
 
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.apache.poi.xwpf.usermodel.XWPFParagraph;
+import org.apache.poi.xwpf.usermodel.XWPFTable;
+import org.apache.poi.xwpf.usermodel.XWPFTableRow;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -126,6 +132,122 @@ class FileParserServiceTest {
             String result = parser.parseFromStream("large.txt", is);
             assertThat(result).contains("Stream line 0");
             assertThat(result).contains("Stream line 9999");
+        }
+    }
+
+    // ==================== DOCX 保序解析与 Markdown 表格转写 ====================
+
+    @Nested
+    @DisplayName("DOCX Heading1-6 与 XWPFTable 保序转写")
+    class DocxStructuredParsing {
+
+        @Test
+        @DisplayName("按 bodyElements 原始顺序转写 Heading1-6、正文与对齐转义的 Markdown 表格")
+        void parseDocxPreservesOrderHeadingsAndMarkdownTables() throws IOException {
+            byte[] docxBytes = createSampleDocxBytes();
+
+            String parsed = parser.parse("architecture.docx", docxBytes);
+            String parsedFromStream = parser.parseFromStream("architecture.docx", new ByteArrayInputStream(docxBytes));
+
+            assertThat(parsed).isEqualTo(parsedFromStream);
+
+            // 验证 Heading1 / Heading2 / outlineLvl Heading3 正确转为 Markdown 标题
+            assertThat(parsed).contains("# 1. 系统总览");
+            assertThat(parsed).contains("## 1.1 组件对比");
+            assertThat(parsed).contains("### 1.1.1 关键约束");
+
+            // 验证表格转义管道符 | -> \|、多段落/换行 -> <br>、不齐列补齐与表头分隔行
+            assertThat(parsed).contains("| 模块 | 协议 | 说明 |");
+            assertThat(parsed).contains("| --- | --- | --- |");
+            assertThat(parsed).contains("| Gateway | HTTP\\|SSE | 第一行<br>第二行 |");
+            // 第 3 行只有 2 个单元格，自动补齐第 3 列为空单元格
+            assertThat(parsed).contains("| Worker | Async |  |");
+
+            // 验证严格保序：H1 -> 导语 -> H2 -> 表格 -> H3 -> 结尾段落
+            int idxH1 = parsed.indexOf("# 1. 系统总览");
+            int idxIntro = parsed.indexOf("这是系统架构导语段落。");
+            int idxH2 = parsed.indexOf("## 1.1 组件对比");
+            int idxTable = parsed.indexOf("| 模块 | 协议 | 说明 |");
+            int idxH3 = parsed.indexOf("### 1.1.1 关键约束");
+            int idxTail = parsed.indexOf("结尾补充说明。");
+
+            assertThat(idxH1).isGreaterThanOrEqualTo(0);
+            assertThat(idxIntro).isGreaterThan(idxH1);
+            assertThat(idxH2).isGreaterThan(idxIntro);
+            assertThat(idxTable).isGreaterThan(idxH2);
+            assertThat(idxH3).isGreaterThan(idxTable);
+            assertThat(idxTail).isGreaterThan(idxH3);
+        }
+
+        @Test
+        @DisplayName("DOCX 转写产物可直接接入 MarkdownChunker.chunkHierarchical 解析 TOC 与表格块")
+        void parsedDocxIntegratesWithAstChunker() throws IOException {
+            byte[] docxBytes = createSampleDocxBytes();
+            String markdown = parser.parse("architecture.docx", docxBytes);
+
+            MarkdownChunker chunker = new MarkdownChunker();
+            MarkdownChunker.HierarchicalChunkResult result =
+                    chunker.chunkHierarchical("architecture.docx", markdown);
+
+            assertThat(result.tocTree()).hasSize(1);
+            assertThat(result.tocTree().get(0).title()).isEqualTo("1. 系统总览");
+            assertThat(result.tocTree().get(0).children()).hasSize(1);
+            assertThat(result.tocTree().get(0).children().get(0).children()).hasSize(1);
+            assertThat(result.chunks().stream().anyMatch(MarkdownChunker.ChildChunk::hasTable)).isTrue();
+            assertThat(result.chunks()).allSatisfy(c ->
+                    assertThat(c.content()).startsWith(c.headingPath() + "\n\n"));
+        }
+
+        private byte[] createSampleDocxBytes() throws IOException {
+            try (XWPFDocument doc = new XWPFDocument();
+                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                // H1 via style Heading1
+                XWPFParagraph h1 = doc.createParagraph();
+                h1.setStyle("Heading1");
+                h1.createRun().setText("1. 系统总览");
+
+                // Normal paragraph
+                XWPFParagraph intro = doc.createParagraph();
+                intro.createRun().setText("这是系统架构导语段落。");
+
+                // H2 via style "Heading 2"
+                XWPFParagraph h2 = doc.createParagraph();
+                h2.setStyle("Heading 2");
+                h2.createRun().setText("1.1 组件对比");
+
+                // Table with 3 columns, pipe char, multiline cell, and a short 2-cell row
+                XWPFTable table = doc.createTable(1, 3);
+                XWPFTableRow header = table.getRow(0);
+                header.getCell(0).setText("模块");
+                header.getCell(1).setText("协议");
+                header.getCell(2).setText("说明");
+
+                XWPFTableRow row1 = table.createRow();
+                row1.getCell(0).setText("Gateway");
+                row1.getCell(1).setText("HTTP|SSE");
+                // 多段落模拟单元格内换行
+                row1.getCell(2).setText("第一行");
+                row1.getCell(2).addParagraph().createRun().setText("第二行");
+
+                // 手动构造不齐列（仅 2 列）的行，验证自动对齐补空
+                XWPFTableRow shortRow = table.createRow();
+                while (shortRow.getTableCells().size() > 2) {
+                    shortRow.removeCell(shortRow.getTableCells().size() - 1);
+                }
+                shortRow.getCell(0).setText("Worker");
+                shortRow.getCell(1).setText("Async");
+
+                // H3 via OOXML outlineLvl = 2 (0-based -> level 3)
+                XWPFParagraph h3 = doc.createParagraph();
+                h3.getCTP().addNewPPr().addNewOutlineLvl().setVal(BigInteger.valueOf(2));
+                h3.createRun().setText("1.1.1 关键约束");
+
+                XWPFParagraph tail = doc.createParagraph();
+                tail.createRun().setText("结尾补充说明。");
+
+                doc.write(out);
+                return out.toByteArray();
+            }
         }
     }
 }

@@ -1,15 +1,22 @@
 package com.devknowledge.service;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.devknowledge.mapper.KbChunkMapper;
 import com.devknowledge.mapper.KbDocumentMapper;
 import com.devknowledge.mapper.KnowledgeBaseMapper;
 import com.devknowledge.model.KbDocument;
 import com.devknowledge.model.KnowledgeBase;
+import com.devknowledge.model.UuidTypeHandler;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -51,6 +58,15 @@ class KbServiceRetryTest {
     private UUID kbId;
     private UUID docId;
 
+    @BeforeAll
+    static void initMyBatisLambdaCache() {
+        MybatisConfiguration configuration = new MybatisConfiguration();
+        configuration.setMapUnderscoreToCamelCase(true);
+        configuration.getTypeHandlerRegistry().register(UUID.class, UuidTypeHandler.class);
+        MapperBuilderAssistant assistant = new MapperBuilderAssistant(configuration, "");
+        TableInfoHelper.initTableInfo(assistant, KbDocument.class);
+    }
+
     @BeforeEach
     void setUp() {
         userId = UUID.randomUUID();
@@ -65,7 +81,8 @@ class KbServiceRetryTest {
     class RetrySuccess {
 
         @Test
-        @DisplayName("error 状态文档可触发重试，状态变为 processing")
+        @DisplayName("error 状态文档可触发重试，通过 LambdaUpdateWrapper 显式置空 errorMessage")
+        @SuppressWarnings("unchecked")
         void retryErrorDocument() throws Exception {
             // 准备数据
             KbDocument doc = createErrorDoc();
@@ -79,11 +96,31 @@ class KbServiceRetryTest {
             // 执行
             KbDocument result = kbService.retryDocument(docId, userId).block();
 
-            // 验证
+            // 验证：通过 LambdaUpdateWrapper 显式置空，避免 updateById 忽略 null
             assertThat(result).isNotNull();
             assertThat(result.getStatus()).isEqualTo("processing");
             assertThat(result.getErrorMessage()).isNull();
-            verify(docMapper, atLeastOnce()).updateById(any(KbDocument.class));
+            ArgumentCaptor<LambdaUpdateWrapper<KbDocument>> wrapperCaptor =
+                    ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+            verify(docMapper, atLeastOnce()).update(isNull(), wrapperCaptor.capture());
+            assertThat(wrapperCaptor.getValue().getSqlSet()).contains("error_message");
+        }
+
+        @Test
+        @DisplayName("uploadDocument 入库前预检文件名合法性，拦截 .. 与 NUL 防止污染 kb_documents")
+        void uploadDocumentRejectsTraversalFilenameBeforeDbInsert() {
+            when(kbMapper.selectById(kbId)).thenReturn(createKb());
+
+            assertThatThrownBy(() -> kbService.uploadDocument(
+                    userId, kbId, "../../etc/passwd.md", 16, "hello".getBytes(), null, null).block())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("..");
+
+            assertThatThrownBy(() -> kbService.uploadDocument(
+                    userId, kbId, "bad\0name.md", 16, "hello".getBytes(), null, null).block())
+                    .isInstanceOf(IllegalArgumentException.class);
+
+            verify(docMapper, never()).insert(any(KbDocument.class));
         }
     }
 

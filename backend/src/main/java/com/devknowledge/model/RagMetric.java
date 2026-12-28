@@ -60,6 +60,9 @@ public class RagMetric {
     /** 是否经过 Reranker 精排 */
     private Boolean rerankUsed;
 
+    /** Reranker 精排最高分（未启用精排时为 null） */
+    private Double maxRerankScore;
+
     /** 检索耗时（毫秒） */
     private Integer retrievalMs;
 

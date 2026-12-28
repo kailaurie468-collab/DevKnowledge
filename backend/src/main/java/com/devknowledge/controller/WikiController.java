@@ -18,30 +18,33 @@ import com.devknowledge.service.WikiGraphService;
 import com.devknowledge.service.WikiIngestService;
 import com.devknowledge.service.WikiLlmService;
 import lombok.RequiredArgsConstructor;
-import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.http.codec.multipart.FilePart;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
-import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.stream.Collectors;
 
 /**
- * Wiki 知识图谱 REST 控制器
+ * Wiki 知识图谱 REST 控制器（P2-T04 PG 单主知识库派生视图）
  */
 @RestController
 @RequestMapping("/api/wiki")
 @RequiredArgsConstructor
 public class WikiController {
+
+    private static final String UPLOAD_DEPRECATED_MESSAGE =
+            "独立文件直传已停用（HTTP 410）：Wiki 已升级为知识库派生视图，请先在知识库（/api/kb）上传文档就绪后，调用 POST /api/wiki/compile/{kbDocId} 显式触发编译。";
 
     private final WikiIngestService wikiIngestService;
     private final WikiFileService wikiFileService;
@@ -53,126 +56,187 @@ public class WikiController {
     private final KnowledgeBaseMapper knowledgeBaseMapper;
 
     /**
-     * 上传单个文档到 wiki
+     * 独立二进制单文件上传已停用：返回 410 Gone，引导先入知识库再显式编译
      */
-    @PostMapping(value = "/upload", consumes = "multipart/form-data")
-    public Mono<ResponseEntity<WikiUploadResponse>> uploadDocument(
-            @RequestPart("file") Mono<FilePart> file) {
+    @PostMapping(value = "/upload")
+    public Mono<ResponseEntity<WikiUploadResponse>> uploadDocument() {
         return resolveCurrentUserId()
-                .flatMap(userId -> file.flatMap(fp -> DataBufferUtils.join(fp.content())
-                        .map(dataBuffer -> {
-                            byte[] bytes = new byte[dataBuffer.readableByteCount()];
-                            dataBuffer.read(bytes);
-                            DataBufferUtils.release(dataBuffer);
-                            return bytes;
-                        })
-                        .flatMap(bytes -> wikiIngestService.ingestDocument(userId, fp.filename(), bytes))
-                        .map(doc -> {
-                            WikiUploadResponse resp = new WikiUploadResponse();
-                            resp.setDocId(doc.getId());
-                            resp.setFilename(doc.getFilename());
-                            resp.setStatus(doc.getStatus());
-                            resp.setMessage("error".equals(doc.getStatus())
-                                    ? "文档处理失败: " + doc.getErrorMsg()
-                                    : "文档上传成功，正在处理");
-                            return ResponseEntity.ok(resp);
-                        }))
-                        .onErrorResume(e -> {
-                            WikiUploadResponse resp = new WikiUploadResponse();
-                            resp.setStatus("error");
-                            resp.setMessage("上传失败: " + SensitiveDataSanitizer.sanitize(e.getMessage()));
-                            return Mono.just(ResponseEntity.badRequest().body(resp));
-                        }));
-    }
-
-    /**
-     * 上传 Obsidian vault 目录
-     */
-    @PostMapping(value = "/upload-vault", consumes = "multipart/form-data")
-    public Mono<ResponseEntity<List<WikiUploadResponse>>> uploadVault(
-            @RequestPart("files") Flux<FilePart> files) {
-        return resolveCurrentUserId()
-                .flatMap(userId -> files.flatMap(fp -> DataBufferUtils.join(fp.content())
-                        .map(dataBuffer -> {
-                            byte[] bytes = new byte[dataBuffer.readableByteCount()];
-                            dataBuffer.read(bytes);
-                            DataBufferUtils.release(dataBuffer);
-                            return new Object[]{fp.filename(), bytes};
-                        }))
-                        .filter(fileData -> ((String) fileData[0]).endsWith(".md"))
-                        // 并发限制为 3，避免同时发起过多 LLM 调用
-                        .flatMap(fileData -> {
-                            String filename = (String) fileData[0];
-                            byte[] bytes = (byte[]) fileData[1];
-                            return wikiIngestService.ingestDocument(userId, filename, bytes)
-                                    .map(doc -> {
-                                        WikiUploadResponse resp = new WikiUploadResponse();
-                                        resp.setDocId(doc.getId());
-                                        resp.setFilename(doc.getFilename());
-                                        resp.setStatus(doc.getStatus());
-                                        resp.setMessage("error".equals(doc.getStatus())
-                                                ? "文档处理失败: " + doc.getErrorMsg()
-                                                : "摄取完成");
-                                        return resp;
-                                    })
-                                    .onErrorResume(e -> {
-                                        WikiUploadResponse resp = new WikiUploadResponse();
-                                        resp.setFilename(filename);
-                                        resp.setStatus("error");
-                                        resp.setMessage("文档处理失败: " + SensitiveDataSanitizer.sanitize(e.getMessage()));
-                                        return Mono.just(resp);
-                                    });
-                        }, 3)
-                        .collectList()
-                        .map(ResponseEntity::ok));
-    }
-
-    /**
-     * 从知识库导入文档（仅接收 kbDocId，验权后直接从 kb_documents 读取正文）
-     */
-    @PostMapping("/import/{kbDocId}")
-    public Mono<ResponseEntity<WikiUploadResponse>> importFromKb(@PathVariable UUID kbDocId) {
-        return resolveCurrentUserId()
-                .flatMap(userId -> Mono.fromCallable(() -> {
-                    KbDocument kbDoc = kbDocumentMapper.selectById(kbDocId);
-                    if (kbDoc == null) {
-                        throw new NoSuchElementException("知识库文档不存在");
-                    }
-                    KnowledgeBase kb = knowledgeBaseMapper.selectById(kbDoc.getKbId());
-                    if (kb == null || !userId.equals(kb.getUserId())) {
-                        throw new AccessDeniedException("无权访问该知识库文档");
-                    }
-                    if (!"ready".equals(kbDoc.getStatus()) || kbDoc.getContent() == null || kbDoc.getContent().isBlank()) {
-                        throw new IllegalArgumentException("文档尚未解析完成或正文为空");
-                    }
-                    return kbDoc;
-                }).subscribeOn(Schedulers.boundedElastic())
-                .flatMap(kbDoc -> wikiIngestService.importFromKb(userId, kbDoc.getFilename(), kbDoc.getContent())))
-                .map(doc -> {
+                .map(userId -> {
                     WikiUploadResponse resp = new WikiUploadResponse();
-                    resp.setDocId(doc.getId());
-                    resp.setFilename(doc.getFilename());
-                    resp.setStatus(doc.getStatus());
-                    resp.setMessage("error".equals(doc.getStatus())
-                            ? "导入失败: " + doc.getErrorMsg()
-                            : "导入成功");
-                    return ResponseEntity.ok(resp);
+                    resp.setStatus("deprecated");
+                    resp.setMessage(UPLOAD_DEPRECATED_MESSAGE);
+                    return ResponseEntity.status(HttpStatus.GONE).body(resp);
                 });
     }
 
     /**
-     * 获取 wiki 页面列表（从索引表）
+     * 独立目录批量上传已停用：返回 410 Gone
      */
-    @GetMapping("/pages")
-    public Mono<ResponseEntity<List<WikiIndex>>> getPages(
-            @RequestParam(required = false) String category) {
+    @PostMapping(value = "/upload-vault")
+    public Mono<ResponseEntity<List<WikiUploadResponse>>> uploadVault() {
         return resolveCurrentUserId()
-                .flatMap(userId -> wikiGraphService.getIndexEntries(userId, category))
-                .map(ResponseEntity::ok);
+                .map(userId -> {
+                    WikiUploadResponse resp = new WikiUploadResponse();
+                    resp.setStatus("deprecated");
+                    resp.setMessage(UPLOAD_DEPRECATED_MESSAGE);
+                    return ResponseEntity.status(HttpStatus.GONE).body(List.of(resp));
+                });
     }
 
     /**
-     * 获取用户的文档列表（含摄取失败的文档，供前端展示错误与重试）
+     * 预估编译知识库文档所需的 Token 预算（零 LLM 调用，避免 BYOK 静默扣费）
+     */
+    @GetMapping("/compile/{kbDocId}/estimate")
+    public Mono<ResponseEntity<WikiUploadResponse>> estimateCompileFromKb(@PathVariable UUID kbDocId) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> loadOwnedReadyKbDoc(userId, kbDocId)
+                        .map(kbDoc -> {
+                            int estimated = wikiIngestService.estimateCompileTokens(kbDoc);
+                            WikiUploadResponse resp = new WikiUploadResponse();
+                            resp.setKbDocId(kbDoc.getId());
+                            resp.setFilename(kbDoc.getFilename());
+                            resp.setStatus("estimated");
+                            resp.setEstimatedTokens(estimated);
+                            resp.setMessage("预计消耗约 " + estimated + " Tokens，确认后将执行 LLM 知识图谱编译");
+                            return ResponseEntity.ok(resp);
+                        }));
+    }
+
+    /**
+     * 显式将知识库已就绪文档编译入 PG 单主 Wiki（支持 dryRun=true 仅返回预估 Token 不扣费；保留 import / import-from-kb 兼容别名）
+     */
+    @PostMapping({"/compile/{kbDocId}", "/import/{kbDocId}", "/import-from-kb/{kbDocId}"})
+    public Mono<ResponseEntity<WikiUploadResponse>> compileFromKb(
+            @PathVariable UUID kbDocId,
+            @RequestParam(name = "dryRun", defaultValue = "false") boolean dryRun) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> loadOwnedReadyKbDoc(userId, kbDocId)
+                        .flatMap(kbDoc -> {
+                            int estimated = wikiIngestService.estimateCompileTokens(kbDoc);
+                            if (dryRun) {
+                                WikiUploadResponse preview = new WikiUploadResponse();
+                                preview.setKbDocId(kbDoc.getId());
+                                preview.setFilename(kbDoc.getFilename());
+                                preview.setStatus("estimated");
+                                preview.setEstimatedTokens(estimated);
+                                preview.setMessage("预计消耗约 " + estimated + " Tokens（dryRun 预览未扣费）");
+                                return Mono.just(ResponseEntity.ok(preview));
+                            }
+                            return wikiIngestService.compileFromKbDocument(userId, kbDoc)
+                                    .map(outcome -> {
+                                        WikiDocument doc = outcome.document();
+                                        WikiUploadResponse resp = new WikiUploadResponse();
+                                        resp.setDocId(doc.getId());
+                                        resp.setKbDocId(kbDoc.getId());
+                                        resp.setFilename(doc.getFilename());
+                                        resp.setStatus(doc.getStatus());
+                                        resp.setEstimatedTokens(outcome.estimatedTokens());
+                                        resp.setEntityCount(outcome.entityCount());
+                                        resp.setRelationCount(outcome.relationCount());
+                                        resp.setMessage("error".equals(doc.getStatus())
+                                                ? "编译失败: " + doc.getErrorMsg()
+                                                : String.format("已编译入 Wiki（%d 个实体，%d 条关系，预估 %d Tokens）",
+                                                        outcome.entityCount(), outcome.relationCount(), outcome.estimatedTokens()));
+                                        return ResponseEntity.ok(resp);
+                                    });
+                        }));
+    }
+
+    private Mono<KbDocument> loadOwnedReadyKbDoc(UUID userId, UUID kbDocId) {
+        return Mono.fromCallable(() -> {
+            KbDocument kbDoc = kbDocumentMapper.selectById(kbDocId);
+            if (kbDoc == null) {
+                throw new NoSuchElementException("知识库文档不存在");
+            }
+            KnowledgeBase kb = knowledgeBaseMapper.selectById(kbDoc.getKbId());
+            if (kb == null || !userId.equals(kb.getUserId())) {
+                throw new AccessDeniedException("无权访问该知识库文档");
+            }
+            if (!"ready".equals(kbDoc.getStatus()) || kbDoc.getContent() == null || kbDoc.getContent().isBlank()) {
+                throw new IllegalArgumentException("文档尚未解析完成或正文为空");
+            }
+            return kbDoc;
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    /**
+     * 获取 Wiki 页面列表（从 PG 融合 wiki_index 与 wiki_entities 的 versionTag / status / stale，严格只显不藏）
+     */
+    @GetMapping("/pages")
+    public Mono<ResponseEntity<List<Map<String, Object>>>> getPages(
+            @RequestParam(required = false) String category) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> Mono.zip(
+                        wikiGraphService.getIndexEntries(userId, category),
+                        Mono.fromCallable(() -> wikiEntityMapper.selectList(
+                                new LambdaQueryWrapper<WikiEntity>().eq(WikiEntity::getUserId, userId)))
+                                .subscribeOn(Schedulers.boundedElastic())
+                ).map(tuple -> mergeIndexWithEntityMeta(tuple.getT1(), tuple.getT2())))
+                .map(ResponseEntity::ok);
+    }
+
+    private List<Map<String, Object>> mergeIndexWithEntityMeta(List<WikiIndex> indices, List<WikiEntity> entities) {
+        Map<String, WikiEntity> entityByPath = new HashMap<>();
+        if (entities != null) {
+            for (WikiEntity e : entities) {
+                if (e != null && e.getPagePath() != null && !e.getPagePath().isBlank()) {
+                    entityByPath.putIfAbsent(e.getPagePath(), e);
+                }
+            }
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        Set<String> coveredPaths = new HashSet<>();
+        if (indices != null) {
+            for (WikiIndex idx : indices) {
+                if (idx == null) continue;
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("id", idx.getId());
+                item.put("userId", idx.getUserId());
+                item.put("pagePath", idx.getPagePath());
+                item.put("title", idx.getTitle());
+                item.put("category", idx.getCategory());
+                item.put("tags", idx.getTags() != null ? idx.getTags() : new String[0]);
+                item.put("summary", idx.getSummary());
+                item.put("docIds", idx.getDocIds() != null ? idx.getDocIds() : new UUID[0]);
+                item.put("updatedAt", idx.getUpdatedAt());
+
+                WikiEntity matched = idx.getPagePath() != null ? entityByPath.get(idx.getPagePath()) : null;
+                if (matched != null) {
+                    item.put("versionTag", matched.getVersionTag());
+                    item.put("status", matched.getStatus() != null ? matched.getStatus() : "active");
+                    item.put("stale", Boolean.TRUE.equals(matched.getStale()));
+                    coveredPaths.add(idx.getPagePath());
+                }
+                out.add(item);
+            }
+        }
+        // 补齐已落库 wiki_entities 但可能尚无 wiki_index 行的实体（严格只显不藏，包括 deprecated / conflicting / stale）
+        if (entities != null) {
+            for (WikiEntity e : entities) {
+                if (e == null || e.getPagePath() == null || coveredPaths.contains(e.getPagePath())) {
+                    continue;
+                }
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("id", e.getId());
+                item.put("userId", e.getUserId());
+                item.put("pagePath", e.getPagePath());
+                item.put("title", e.getName());
+                item.put("category", "entity");
+                item.put("tags", e.getType() != null ? new String[]{e.getType()} : new String[0]);
+                item.put("summary", e.getDescription());
+                item.put("docIds", e.getDocId() != null ? new UUID[]{e.getDocId()} : new UUID[0]);
+                item.put("updatedAt", e.getUpdatedAt() != null ? e.getUpdatedAt() : e.getCreatedAt());
+                item.put("versionTag", e.getVersionTag());
+                item.put("status", e.getStatus() != null ? e.getStatus() : "active");
+                item.put("stale", Boolean.TRUE.equals(e.getStale()));
+                out.add(item);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 获取用户的编译任务记录（含失败记录）
      */
     @GetMapping("/documents")
     public Mono<ResponseEntity<List<Map<String, Object>>>> getDocuments(
@@ -183,7 +247,6 @@ public class WikiController {
                             new LambdaQueryWrapper<WikiDocument>()
                                     .eq(WikiDocument::getUserId, userId)
                                     .orderByDesc(WikiDocument::getCreatedAt);
-                    // 默认只查失败的；status=all 返回全部
                     if (status == null || !"all".equals(status)) {
                         wrapper.eq(WikiDocument::getStatus, "error");
                     }
@@ -203,12 +266,12 @@ public class WikiController {
     }
 
     /**
-     * 读取 wiki 页面内容
+     * 从 PG 单主读取 Wiki 概念页面正文（旧存量 compiled_content 为空时懒回读一次旧 vault 镜像）
      */
     @GetMapping("/page")
     public Mono<ResponseEntity<String>> getPage(@RequestParam String path) {
         return resolveCurrentUserId()
-                .flatMap(userId -> wikiFileService.readPage(userId, path)
+                .flatMap(userId -> wikiIngestService.readCompiledPage(userId, path)
                         .map(ResponseEntity::ok)
                         .defaultIfEmpty(ResponseEntity.notFound().build())
                         .onErrorResume(SecurityException.class,
@@ -216,8 +279,29 @@ public class WikiController {
     }
 
     /**
-     * 获取图谱数据（实体 + 关系）
+     * 只读导出单篇 Wiki 概念页为 Markdown 文件（从 PG 单主读取，零磁盘副作用）
      */
+    @GetMapping("/export")
+    public Mono<ResponseEntity<byte[]>> exportMarkdown(@RequestParam String path) {
+        return resolveCurrentUserId()
+                .flatMap(userId -> wikiIngestService.readCompiledPage(userId, path)
+                        .map(md -> {
+                            String filename = path.contains("/")
+                                    ? path.substring(path.lastIndexOf('/') + 1)
+                                    : path;
+                            if (!filename.endsWith(".md")) {
+                                filename = filename + ".md";
+                            }
+                            return ResponseEntity.ok()
+                                    .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"")
+                                    .contentType(new MediaType("text", "markdown", StandardCharsets.UTF_8))
+                                    .body(md.getBytes(StandardCharsets.UTF_8));
+                        })
+                        .defaultIfEmpty(ResponseEntity.notFound().build())
+                        .onErrorResume(SecurityException.class,
+                                e -> Mono.error(new AccessDeniedException("非法页面路径"))));
+    }
+
     @GetMapping("/graph")
     public Mono<ResponseEntity<WikiGraphResponse>> getGraph() {
         return resolveCurrentUserId()
@@ -225,9 +309,6 @@ public class WikiController {
                 .map(ResponseEntity::ok);
     }
 
-    /**
-     * 手动触发深度分析
-     */
     @PostMapping("/analyze/{docId}")
     public Mono<ResponseEntity<WikiUploadResponse>> analyzeDocument(@PathVariable UUID docId) {
         return resolveCurrentUserId()
@@ -253,9 +334,6 @@ public class WikiController {
                 });
     }
 
-    /**
-     * Wiki 健康检查
-     */
     @PostMapping("/lint")
     public Mono<ResponseEntity<WikiLlmService.LintResult>> lintWiki() {
         return resolveCurrentUserId()
@@ -269,16 +347,15 @@ public class WikiController {
                             .map(p -> "- " + p.getTitle() + " (" + p.getCategory() + ")")
                             .collect(Collectors.joining("\n"));
                     String entitiesSummary = tuple.getT2().stream()
-                            .map(e -> "- " + e.getName() + " (" + e.getType() + ")")
+                            .map(e -> "- " + e.getName() + " (" + e.getType()
+                                    + ", status=" + (e.getStatus() != null ? e.getStatus() : "active")
+                                    + (Boolean.TRUE.equals(e.getStale()) ? ", stale=true" : "") + ")")
                             .collect(Collectors.joining("\n"));
                     return wikiLlmService.lintWiki(userId, pagesSummary, entitiesSummary);
                 }))
                 .map(ResponseEntity::ok);
     }
 
-    /**
-     * 删除 wiki 文档及相关内容
-     */
     @DeleteMapping("/doc/{docId}")
     public Mono<ResponseEntity<Void>> deleteDocument(@PathVariable UUID docId) {
         return resolveCurrentUserId()
