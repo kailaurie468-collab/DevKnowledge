@@ -211,11 +211,14 @@ class LlmUsageServiceTest {
             assertThat(overview.getByModule().get(1).getEstimatedTokens()).isEqualTo(150);
 
             UUID userId = UUID.randomUUID();
-            LlmUsage today = new LlmUsage();
-            today.setUserId(userId);
-            today.setTotalTokens(321);
-            today.setCreatedAt(Instant.now());
-            when(llmUsageMapper.selectList(any())).thenReturn(List.of(today));
+            LlmUsageMapper.DailyTokenAggregate today = new LlmUsageMapper.DailyTokenAggregate();
+            today.setDate(Instant.now().atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString());
+            today.setTokens(321L);
+            when(llmUsageMapper.sumUserDailyTokens(
+                    org.mockito.ArgumentMatchers.eq(userId),
+                    any(Instant.class),
+                    org.mockito.ArgumentMatchers.anyString()))
+                    .thenReturn(List.of(today));
 
             List<AiConfigResponse.TokenUsage> daily = llmUsageService.getUserDailyUsage(userId, 7)
                     .block(Duration.ofSeconds(2));
@@ -581,12 +584,15 @@ class LlmUsageServiceTest {
             Instant now = Instant.now();
             Instant yesterday = now.minus(Duration.ofDays(1));
 
-            // 模拟 llm_usage 今天才启用（记录了 400 tokens）
-            LlmUsage todayUsage = new LlmUsage();
-            todayUsage.setUserId(userId);
-            todayUsage.setTotalTokens(400);
-            todayUsage.setCreatedAt(now);
-            when(llmUsageMapper.selectList(any())).thenReturn(List.of(todayUsage));
+            // 模拟 llm_usage 今天才启用（SQL GROUP BY 返回 400 tokens）
+            LlmUsageMapper.DailyTokenAggregate todayUsage = new LlmUsageMapper.DailyTokenAggregate();
+            todayUsage.setDate(now.atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString());
+            todayUsage.setTokens(400L);
+            when(llmUsageMapper.sumUserDailyTokens(
+                    org.mockito.ArgumentMatchers.eq(userId),
+                    any(Instant.class),
+                    org.mockito.ArgumentMatchers.anyString()))
+                    .thenReturn(List.of(todayUsage));
             when(llmUsageMapper.findEarliestCreatedAtByUserId(userId)).thenReturn(now);
 
             // 模拟昨天的存量 Demo（早于 llm_usage 最早记录）有 5661 tokens

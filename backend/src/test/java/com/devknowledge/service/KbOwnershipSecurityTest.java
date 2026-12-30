@@ -323,5 +323,25 @@ class KbOwnershipSecurityTest {
                     .extracting(KbChunkSearchResult::getId)
                     .containsExactly(docId1, docId2);
         }
+
+        @Test
+        @DisplayName("B11：searchKb 空白查询直接返回空列表，非空查询转义 % / _ / \\ 通配符")
+        void searchKbSkipsBlankQueryAndEscapesLikeWildcards() {
+            when(kbMapper.selectById(kbId)).thenReturn(ownerKb);
+
+            assertThat(kbService.searchKb(ownerId, kbId, null).block()).isEmpty();
+            assertThat(kbService.searchKb(ownerId, kbId, "   ").block()).isEmpty();
+            verify(docMapper, never()).searchReadyDocumentsPreview(any(), anyString(), anyInt());
+
+            KbDocument hit = new KbDocument();
+            hit.setId(docId);
+            hit.setFilename("wildcard.md");
+            when(docMapper.searchReadyDocumentsPreview(kbId, "%100\\%\\_a\\\\b%", 20))
+                    .thenReturn(List.of(hit));
+
+            List<KbDocument> results = kbService.searchKb(ownerId, kbId, " 100%_a\\b ").block();
+            assertThat(results).hasSize(1);
+            verify(docMapper).searchReadyDocumentsPreview(kbId, "%100\\%\\_a\\\\b%", 20);
+        }
     }
 }

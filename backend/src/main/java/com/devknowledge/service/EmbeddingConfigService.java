@@ -7,30 +7,97 @@ import com.devknowledge.dto.EmbeddingConfigResponse;
 import com.devknowledge.mapper.UserEmbeddingConfigMapper;
 import com.devknowledge.model.UserEmbeddingConfig;
 import com.devknowledge.security.EncryptionService;
-import lombok.RequiredArgsConstructor;
+import com.devknowledge.service.redis.ReactiveCacheClient;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
 @Service
-@RequiredArgsConstructor
 public class EmbeddingConfigService {
+
+    private static final Logger log = LoggerFactory.getLogger(EmbeddingConfigService.class);
+    private static final Duration CONFIG_CACHE_TTL = Duration.ofMinutes(3);
+    private static final Duration CONFIG_NULL_TTL = Duration.ofSeconds(30);
+    private static final Duration SYNC_CACHE_TIMEOUT = Duration.ofSeconds(3);
+    private static final String ACTIVE_CONFIG_CACHE_PREFIX = "emb:config:active:";
 
     private final UserEmbeddingConfigMapper configMapper;
     private final EmbeddingService embeddingService;
     private final EmbeddingUsageService usageService;
     private final EncryptionService encryptionService;
+    private final ReactiveCacheClient reactiveCacheClient;
 
+    /** 保留 4 参构造兼容既有单元测试 */
+    public EmbeddingConfigService(UserEmbeddingConfigMapper configMapper,
+                                  EmbeddingService embeddingService,
+                                  EmbeddingUsageService usageService,
+                                  EncryptionService encryptionService) {
+        this(configMapper, embeddingService, usageService, encryptionService, null);
+    }
+
+    @Autowired
+    public EmbeddingConfigService(UserEmbeddingConfigMapper configMapper,
+                                  EmbeddingService embeddingService,
+                                  EmbeddingUsageService usageService,
+                                  EncryptionService encryptionService,
+                                  @Autowired(required = false) ReactiveCacheClient reactiveCacheClient) {
+        this.configMapper = configMapper;
+        this.embeddingService = embeddingService;
+        this.usageService = usageService;
+        this.encryptionService = encryptionService;
+        this.reactiveCacheClient = reactiveCacheClient;
+    }
+
+    /**
+     * 获取用户当前激活的 Embedding 配置（仅缓存数据库原始密文实体，绝不缓存明文 API Key）。
+     */
     public UserEmbeddingConfig getActiveConfig(UUID userId) {
+        if (userId == null) {
+            return null;
+        }
+        if (reactiveCacheClient == null || Schedulers.isInNonBlockingThread()) {
+            return loadActiveConfigFromDb(userId);
+        }
+        try {
+            return getActiveConfigReactive(userId).block(SYNC_CACHE_TIMEOUT);
+        } catch (Exception e) {
+            log.debug("读取激活 Embedding 配置缓存降级直查库: userId={}, err={}", userId, e.getMessage());
+            return loadActiveConfigFromDb(userId);
+        }
+    }
+
+    private UserEmbeddingConfig loadActiveConfigFromDb(UUID userId) {
         return configMapper.selectOne(
                 new LambdaQueryWrapper<UserEmbeddingConfig>()
                         .eq(UserEmbeddingConfig::getUserId, userId)
                         .eq(UserEmbeddingConfig::getIsActive, true));
+    }
+
+    private Mono<UserEmbeddingConfig> getActiveConfigReactive(UUID userId) {
+        if (userId == null) {
+            return Mono.empty();
+        }
+        if (reactiveCacheClient == null) {
+            return Mono.fromCallable(() -> loadActiveConfigFromDb(userId))
+                    .subscribeOn(Schedulers.boundedElastic());
+        }
+        // 仅缓存数据库原始密文实体，绝不写入明文 API Key
+        return reactiveCacheClient.getOrLoad(
+                ACTIVE_CONFIG_CACHE_PREFIX + userId,
+                UserEmbeddingConfig.class,
+                CONFIG_CACHE_TTL,
+                CONFIG_NULL_TTL,
+                () -> Mono.fromCallable(() -> loadActiveConfigFromDb(userId))
+                        .subscribeOn(Schedulers.boundedElastic()));
     }
 
     /**
@@ -102,7 +169,8 @@ public class EmbeddingConfigService {
 
             activateConfig(userId, target.getId());
             return toResponse(target);
-        }).subscribeOn(Schedulers.boundedElastic());
+        }).subscribeOn(Schedulers.boundedElastic())
+                .flatMap(resp -> evictActiveConfigCache(userId).thenReturn(resp));
     }
 
     public Mono<Void> switchConfig(UUID userId, UUID configId) {
@@ -112,7 +180,8 @@ public class EmbeddingConfigService {
                 throw new AccessDeniedException("配置不存在或无权操作");
             }
             activateConfig(userId, configId);
-        }).subscribeOn(Schedulers.boundedElastic()).then();
+        }).subscribeOn(Schedulers.boundedElastic())
+                .then(Mono.defer(() -> evictActiveConfigCache(userId)));
     }
 
     public Mono<Void> deleteConfig(UUID userId, UUID configId) {
@@ -136,7 +205,15 @@ public class EmbeddingConfigService {
                                 .last("LIMIT 1"));
                 if (next != null) activateConfig(userId, next.getId());
             }
-        }).subscribeOn(Schedulers.boundedElastic()).then();
+        }).subscribeOn(Schedulers.boundedElastic())
+                .then(Mono.defer(() -> evictActiveConfigCache(userId)));
+    }
+
+    private Mono<Void> evictActiveConfigCache(UUID userId) {
+        if (reactiveCacheClient == null || userId == null) {
+            return Mono.empty();
+        }
+        return reactiveCacheClient.evict(ACTIVE_CONFIG_CACHE_PREFIX + userId);
     }
 
     public Mono<EmbeddingConfigResponse.TestResult> testConfig(UUID userId) {

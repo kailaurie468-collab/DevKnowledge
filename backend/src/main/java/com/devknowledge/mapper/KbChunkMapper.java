@@ -9,6 +9,7 @@ import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.SelectProvider;
 import org.apache.ibatis.annotations.Update;
+import org.apache.ibatis.annotations.UpdateProvider;
 
 import java.time.Instant;
 import java.util.List;
@@ -227,6 +228,13 @@ public interface KbChunkMapper extends BaseMapper<KbChunk> {
             @Param("weightC") String weightC);
 
     /**
+     * 按 PostgreSQL UPDATE ... FROM (VALUES ...) 单 SQL 批量更新 chunk 的 setweight A/B/C tsv，
+     * 消除 reindexBm25 事务内逐行循环 UPDATE 往返。
+     */
+    @UpdateProvider(type = UpdateWeightedTsvBatchProvider.class, method = "provide")
+    int updateWeightedTsvBatch(@Param("rows") List<WeightedTsvUpdate> rows);
+
+    /**
      * 批量插入 chunk（保留原有签名兼容）
      */
     @InsertProvider(type = InsertBatchProvider.class, method = "provide")
@@ -239,6 +247,13 @@ public interface KbChunkMapper extends BaseMapper<KbChunk> {
     void insertBatchWithWeightedTsv(@Param("rows") List<WeightedChunkInsert> rows);
 
     record TermDfRow(String term, Integer df) {}
+
+    record WeightedTsvUpdate(
+            UUID id,
+            String weightATokens,
+            String weightBTokens,
+            String weightCTokens
+    ) {}
 
     /**
      * 带 A/B/C 三级分词权重与 V26 层级字段的批量写入行对象（同时保留 10 参构造向后兼容）
@@ -330,6 +345,26 @@ public interface KbChunkMapper extends BaseMapper<KbChunk> {
             return "INSERT INTO kb_chunks ("
                     + "id, kb_id, doc_id, section_id, chunk_index, heading_path, token_count, metadata, "
                     + "content, embedding, created_at, tsv) VALUES " + values;
+        }
+    }
+
+    class UpdateWeightedTsvBatchProvider {
+        public static String provide(@Param("rows") List<WeightedTsvUpdate> rows) {
+            if (rows == null || rows.isEmpty()) {
+                return "UPDATE kb_chunks SET tsv = tsv WHERE FALSE";
+            }
+            String values = IntStream.range(0, rows.size())
+                    .mapToObj(i -> String.format(
+                            "(#{rows[%d].id}::uuid, #{rows[%d].weightATokens}::text, " +
+                            "#{rows[%d].weightBTokens}::text, #{rows[%d].weightCTokens}::text)",
+                            i, i, i, i))
+                    .collect(Collectors.joining(", "));
+            return "UPDATE kb_chunks AS c SET tsv = "
+                    + "setweight(to_tsvector('simple', COALESCE(v.weight_a, '')), 'A') || "
+                    + "setweight(to_tsvector('simple', COALESCE(v.weight_b, '')), 'B') || "
+                    + "setweight(to_tsvector('simple', COALESCE(v.weight_c, '')), 'C') "
+                    + "FROM (VALUES " + values + ") AS v(id, weight_a, weight_b, weight_c) "
+                    + "WHERE c.id = v.id";
         }
     }
 }

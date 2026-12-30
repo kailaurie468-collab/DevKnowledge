@@ -8,21 +8,25 @@ import com.devknowledge.model.ErrorReport;
 import com.devknowledge.model.RequestSpan;
 import com.devknowledge.model.RequestTrace;
 import com.devknowledge.model.UserFeedback;
-import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /**
  * 请求观测、错误上报和用户反馈记录服务。
- * MyBatis 是阻塞式 ORM，所有数据库写入都放到 boundedElastic 线程执行。
+ * MyBatis 是阻塞式 ORM，所有数据库写入都放到 boundedElastic 线程执行；
+ * 请求 trace + 批量 spans 写入使用单次短事务包裹，降低连接池与 WAL 提交开销。
  */
 @Service
-@RequiredArgsConstructor
 public class RequestObservabilityService {
 
     private static final Logger log = LoggerFactory.getLogger(RequestObservabilityService.class);
@@ -34,6 +38,35 @@ public class RequestObservabilityService {
     private final ErrorReportMapper errorReportMapper;
     private final UserFeedbackMapper userFeedbackMapper;
     private final NotificationService notificationService;
+    private final TransactionTemplate transactionTemplate;
+
+    /** 保留 5 参构造兼容既有单元测试 */
+    public RequestObservabilityService(
+            RequestTraceMapper requestTraceMapper,
+            RequestSpanMapper requestSpanMapper,
+            ErrorReportMapper errorReportMapper,
+            UserFeedbackMapper userFeedbackMapper,
+            NotificationService notificationService) {
+        this(requestTraceMapper, requestSpanMapper, errorReportMapper, userFeedbackMapper, notificationService, null);
+    }
+
+    @Autowired
+    public RequestObservabilityService(
+            RequestTraceMapper requestTraceMapper,
+            RequestSpanMapper requestSpanMapper,
+            ErrorReportMapper errorReportMapper,
+            UserFeedbackMapper userFeedbackMapper,
+            NotificationService notificationService,
+            @Autowired(required = false) PlatformTransactionManager transactionManager) {
+        this.requestTraceMapper = requestTraceMapper;
+        this.requestSpanMapper = requestSpanMapper;
+        this.errorReportMapper = errorReportMapper;
+        this.userFeedbackMapper = userFeedbackMapper;
+        this.notificationService = notificationService;
+        this.transactionTemplate = transactionManager != null
+                ? new TransactionTemplate(transactionManager)
+                : null;
+    }
 
     /**
      * 异步保存请求快照，不能让观测写库阻塞用户响应。
@@ -58,8 +91,8 @@ public class RequestObservabilityService {
                     trace.setUserAgent(snapshot.userAgent());
                     trace.setClientVersion(snapshot.clientVersion());
                     trace.setCreatedAt(snapshot.createdAt());
-                    requestTraceMapper.insert(trace);
 
+                    List<RequestSpan> spans = new ArrayList<>(snapshot.spans().size());
                     for (RequestTiming.StageSnapshot stage : snapshot.spans()) {
                         RequestSpan span = new RequestSpan();
                         span.setId(UUID.randomUUID());
@@ -68,32 +101,47 @@ public class RequestObservabilityService {
                         span.setStatus(stage.status());
                         span.setDurationMs(stage.durationMs());
                         span.setCreatedAt(stage.createdAt());
-                        requestSpanMapper.insert(span);
+                        spans.add(span);
                     }
 
                     // 4xx 鉴权/参数错误通常是预期业务结果，不自动发邮件；只上报有明确异常上下文的错误
+                    ErrorReport errorReport = null;
                     if (snapshot.errorCode() != null
                             && ("ERROR".equals(snapshot.outcome()) || "TIMEOUT".equals(snapshot.outcome()))) {
-                        ErrorReport report = new ErrorReport();
-                        report.setId(UUID.randomUUID());
-                        report.setRequestId(snapshot.requestId());
-                        report.setUserId(snapshot.userId());
-                        report.setSource("BACKEND");
-                        report.setStage(lastStage(snapshot));
-                        report.setErrorType(snapshot.errorCode());
-                        report.setErrorSummary(SensitiveDataSanitizer.sanitize(snapshot.errorMessage()));
-                        report.setErrorDetail(SensitiveDataSanitizer.sanitizeDetail(snapshot.errorStackTrace()));
-                        report.setMethod(snapshot.method());
-                        report.setPath(snapshot.path());
-                        report.setAppVersion(snapshot.clientVersion());
-                        report.setUserAgent(snapshot.userAgent());
-                        report.setEnvironment("server");
-                        report.setDurationMs(snapshot.totalMs());
-                        report.setCreatedAt(snapshot.createdAt());
-                        errorReportMapper.insert(report);
+                        errorReport = new ErrorReport();
+                        errorReport.setId(UUID.randomUUID());
+                        errorReport.setRequestId(snapshot.requestId());
+                        errorReport.setUserId(snapshot.userId());
+                        errorReport.setSource("BACKEND");
+                        errorReport.setStage(lastStage(snapshot));
+                        errorReport.setErrorType(snapshot.errorCode());
+                        errorReport.setErrorSummary(SensitiveDataSanitizer.sanitize(snapshot.errorMessage()));
+                        errorReport.setErrorDetail(SensitiveDataSanitizer.sanitizeDetail(snapshot.errorStackTrace()));
+                        errorReport.setMethod(snapshot.method());
+                        errorReport.setPath(snapshot.path());
+                        errorReport.setAppVersion(snapshot.clientVersion());
+                        errorReport.setUserAgent(snapshot.userAgent());
+                        errorReport.setEnvironment("server");
+                        errorReport.setDurationMs(snapshot.totalMs());
+                        errorReport.setCreatedAt(snapshot.createdAt());
+                    }
+
+                    final ErrorReport reportToInsert = errorReport;
+                    executeInTransaction(() -> {
+                        requestTraceMapper.insert(trace);
+                        if (!spans.isEmpty()) {
+                            requestSpanMapper.insertBatch(spans);
+                        }
+                        if (reportToInsert != null) {
+                            errorReportMapper.insert(reportToInsert);
+                        }
+                    });
+
+                    // 邮件异步发送置于事务外，避免占用 JDBC 连接
+                    if (reportToInsert != null) {
                         notificationService.sendAsync(
                                 "DevKnowledge 错误上报 [BACKEND]",
-                                buildErrorMail(report));
+                                buildErrorMail(reportToInsert));
                     }
                 })
                 .subscribeOn(Schedulers.boundedElastic())
@@ -102,6 +150,14 @@ public class RequestObservabilityService {
                         },
                         error -> log.warn("保存请求观测失败: requestId={}, reason={}",
                                 snapshot.requestId(), error.getMessage()));
+    }
+
+    private void executeInTransaction(Runnable action) {
+        if (transactionTemplate != null) {
+            transactionTemplate.executeWithoutResult(status -> action.run());
+        } else {
+            action.run();
+        }
     }
 
     /**

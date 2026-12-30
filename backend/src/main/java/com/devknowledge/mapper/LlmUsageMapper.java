@@ -80,6 +80,29 @@ public interface LlmUsageMapper extends BaseMapper<LlmUsage> {
     @Select("SELECT MIN(created_at) FROM llm_usage WHERE user_id = #{userId}")
     Instant findEarliestCreatedAtByUserId(@Param("userId") UUID userId);
 
+    /**
+     * 按用户与时区在 PostgreSQL 侧直接按自然日 GROUP BY 聚合 LLM Token，避免拉取近 N 天明细行到 JVM 累加。
+     */
+    @Select("""
+            SELECT to_char(created_at AT TIME ZONE #{zoneId}, 'YYYY-MM-DD') AS date,
+                   COALESCE(SUM(COALESCE(total_tokens, 0)), 0) AS tokens
+            FROM llm_usage
+            WHERE user_id = #{userId}::uuid
+              AND created_at >= #{since}
+            GROUP BY 1
+            ORDER BY 1 ASC
+            """)
+    List<DailyTokenAggregate> sumUserDailyTokens(
+            @Param("userId") UUID userId,
+            @Param("since") Instant since,
+            @Param("zoneId") String zoneId);
+
+    @Data
+    class DailyTokenAggregate {
+        private String date;
+        private long tokens;
+    }
+
     @Data
     class UsageAggregate {
         private long callCount;

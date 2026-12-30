@@ -1,6 +1,7 @@
 package com.devknowledge.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.devknowledge.dto.WikiGraphResponse;
 import com.devknowledge.dto.WikiUploadResponse;
 import com.devknowledge.mapper.KbDocumentMapper;
@@ -169,7 +170,11 @@ public class WikiController {
                 .flatMap(userId -> Mono.zip(
                         wikiGraphService.getIndexEntries(userId, category),
                         Mono.fromCallable(() -> wikiEntityMapper.selectList(
-                                new LambdaQueryWrapper<WikiEntity>().eq(WikiEntity::getUserId, userId)))
+                                new QueryWrapper<WikiEntity>()
+                                        .select("id", "user_id", "name", "type", "description", "page_path",
+                                                "doc_id", "version_tag", "status", "stale", "created_at", "updated_at")
+                                        .lambda()
+                                        .eq(WikiEntity::getUserId, userId)))
                                 .subscribeOn(Schedulers.boundedElastic())
                 ).map(tuple -> mergeIndexWithEntityMeta(tuple.getT1(), tuple.getT2())))
                 .map(ResponseEntity::ok);
@@ -244,7 +249,9 @@ public class WikiController {
         return resolveCurrentUserId()
                 .flatMap(userId -> Mono.fromCallable(() -> {
                     LambdaQueryWrapper<WikiDocument> wrapper =
-                            new LambdaQueryWrapper<WikiDocument>()
+                            new QueryWrapper<WikiDocument>()
+                                    .select("id", "filename", "status", "error_msg", "created_at")
+                                    .lambda()
                                     .eq(WikiDocument::getUserId, userId)
                                     .orderByDesc(WikiDocument::getCreatedAt);
                     if (status == null || !"all".equals(status)) {
@@ -340,7 +347,10 @@ public class WikiController {
                 .flatMap(userId -> Mono.zip(
                         wikiGraphService.getIndexEntries(userId, null),
                         Mono.fromCallable(() -> wikiEntityMapper.selectList(
-                                new LambdaQueryWrapper<WikiEntity>().eq(WikiEntity::getUserId, userId)))
+                                new QueryWrapper<WikiEntity>()
+                                        .select("id", "name", "type", "status", "stale")
+                                        .lambda()
+                                        .eq(WikiEntity::getUserId, userId)))
                                 .subscribeOn(Schedulers.boundedElastic())
                 ).flatMap(tuple -> {
                     String pagesSummary = tuple.getT1().stream()

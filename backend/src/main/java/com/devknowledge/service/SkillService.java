@@ -1,6 +1,7 @@
 package com.devknowledge.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.devknowledge.dto.CreateSkillRequest;
 import com.devknowledge.dto.SkillUpdateRequest;
 import com.devknowledge.mapper.SkillMapper;
@@ -92,7 +93,11 @@ public class SkillService {
             com.baomidou.mybatisplus.extension.plugins.pagination.Page<Skill> pageParam =
                     new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(page, size);
 
-            LambdaQueryWrapper<Skill> wrapper = new LambdaQueryWrapper<Skill>()
+            // 列表查询显式排除 exported_content 大文本字段
+            LambdaQueryWrapper<Skill> wrapper = new QueryWrapper<Skill>()
+                    .select("id", "user_id", "name", "description", "category", "framework_id",
+                            "trigger_description", "version", "is_public", "is_deleted", "created_at", "updated_at")
+                    .lambda()
                     .eq(Skill::getUserId, userId)
                     .eq(Skill::getIsDeleted, false)
                     .orderByDesc(Skill::getUpdatedAt);

@@ -1,12 +1,13 @@
 package com.devknowledge.service;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.devknowledge.dto.AiConfigResponse;
 import com.devknowledge.mapper.LlmUsageMapper;
 import com.devknowledge.model.LlmUsage;
 import com.devknowledge.service.ai.LlmUsageCapture;
 import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.NoArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -119,6 +120,13 @@ public class LlmUsageService {
     }
 
     /**
+     * 同步查询全局 LLM Token 聚合指标（单 SQL，供 AdminService.getOverview 复用，调用方需在 boundedElastic 中执行）。
+     */
+    public LlmUsageMapper.UsageAggregate getGlobalStatsSync() {
+        return llmUsageMapper.sumGlobalStats();
+    }
+
+    /**
      * 查询全局 LLM Token 聚合账单（区分真实 vs 估算，并按 module 拆解）。
      */
     public Mono<UsageOverview> getGlobalSummary() {
@@ -159,19 +167,40 @@ public class LlmUsageService {
         }
 
         if (userId != null) {
-            List<LlmUsage> records = llmUsageMapper.selectList(
-                    new LambdaQueryWrapper<LlmUsage>()
-                            .eq(LlmUsage::getUserId, userId)
-                            .ge(LlmUsage::getCreatedAt, since)
-                            .orderByAsc(LlmUsage::getCreatedAt));
-            if (records != null) {
-                for (LlmUsage rec : records) {
-                    if (rec == null || rec.getCreatedAt() == null) {
-                        continue;
+            boolean aggregatedViaSql = false;
+            try {
+                List<LlmUsageMapper.DailyTokenAggregate> rows =
+                        llmUsageMapper.sumUserDailyTokens(userId, since, resolvePgZoneId(zone));
+                if (rows != null) {
+                    aggregatedViaSql = true;
+                    for (LlmUsageMapper.DailyTokenAggregate row : rows) {
+                        if (row != null && row.getDate() != null && dailyUsage.containsKey(row.getDate())) {
+                            dailyUsage.merge(row.getDate(), Math.max(0L, row.getTokens()), Long::sum);
+                        }
                     }
-                    String date = rec.getCreatedAt().atZone(zone).toLocalDate().toString();
-                    long tokens = rec.getTotalTokens() != null ? rec.getTotalTokens().longValue() : 0L;
-                    dailyUsage.merge(date, tokens, Long::sum);
+                }
+            } catch (Exception e) {
+                log.debug("LLM 每日用量 SQL GROUP BY 降级为列投影明细聚合: {}", e.getMessage());
+            }
+            if (!aggregatedViaSql) {
+                List<LlmUsage> records = llmUsageMapper.selectList(
+                        new QueryWrapper<LlmUsage>()
+                                .select("created_at", "total_tokens")
+                                .lambda()
+                                .eq(LlmUsage::getUserId, userId)
+                                .ge(LlmUsage::getCreatedAt, since)
+                                .orderByAsc(LlmUsage::getCreatedAt));
+                if (records != null) {
+                    for (LlmUsage rec : records) {
+                        if (rec == null || rec.getCreatedAt() == null) {
+                            continue;
+                        }
+                        String date = rec.getCreatedAt().atZone(zone).toLocalDate().toString();
+                        long tokens = rec.getTotalTokens() != null ? rec.getTotalTokens().longValue() : 0L;
+                        if (dailyUsage.containsKey(date)) {
+                            dailyUsage.merge(date, tokens, Long::sum);
+                        }
+                    }
                 }
             }
         }
@@ -231,6 +260,17 @@ public class LlmUsageService {
         return new UsageOverview(0, 0, 0, 0, 0, 0, 0, 0, 0, List.of());
     }
 
+    private static String resolvePgZoneId(ZoneId zone) {
+        if (zone == null) {
+            return "UTC";
+        }
+        String id = zone.getId();
+        if ("Z".equals(id)) {
+            return "UTC";
+        }
+        return id;
+    }
+
     private static String truncate(String value, int maxLen) {
         if (value == null) {
             return null;
@@ -255,6 +295,7 @@ public class LlmUsageService {
     }
 
     @Data
+    @NoArgsConstructor
     @AllArgsConstructor
     public static class ModuleUsageSummary {
         private String module;

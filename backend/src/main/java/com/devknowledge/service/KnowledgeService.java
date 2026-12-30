@@ -6,7 +6,9 @@ import com.devknowledge.mapper.FrameworkMapper;
 import com.devknowledge.mapper.KnowledgeLinkMapper;
 import com.devknowledge.model.Framework;
 import com.devknowledge.model.KnowledgeLink;
+import com.devknowledge.service.redis.ReactiveCacheClient;
 import com.devknowledge.service.search.UnifiedTextPreprocessor;
+import com.fasterxml.jackson.core.type.TypeReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,6 +18,7 @@ import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.HashMap;
@@ -36,28 +39,42 @@ public class KnowledgeService {
 
     private static final Logger log = LoggerFactory.getLogger(KnowledgeService.class);
     private static final int DEFAULT_SEARCH_LIMIT = 20;
+    private static final String CACHE_KEY_FRAMEWORKS = "knowledge:frameworks:all:v1";
+    private static final Duration FRAMEWORKS_CACHE_TTL = Duration.ofMinutes(10);
+    private static final TypeReference<List<Framework>> FRAMEWORK_LIST_TYPE = new TypeReference<>() {};
 
     private final FrameworkMapper frameworkMapper;
     private final KnowledgeLinkMapper knowledgeLinkMapper;
     private final UnifiedTextPreprocessor textPreprocessor;
+    private final ReactiveCacheClient reactiveCacheClient;
 
     @Autowired
     public KnowledgeService(
             FrameworkMapper frameworkMapper,
             KnowledgeLinkMapper knowledgeLinkMapper,
-            UnifiedTextPreprocessor textPreprocessor) {
+            UnifiedTextPreprocessor textPreprocessor,
+            @Autowired(required = false) ReactiveCacheClient reactiveCacheClient) {
         this.frameworkMapper = frameworkMapper;
         this.knowledgeLinkMapper = knowledgeLinkMapper;
         this.textPreprocessor = textPreprocessor != null
                 ? textPreprocessor
                 : UnifiedTextPreprocessor.getSharedInstance();
+        this.reactiveCacheClient = reactiveCacheClient;
+    }
+
+    /** 保留 3 参构造兼容既有测试 */
+    public KnowledgeService(
+            FrameworkMapper frameworkMapper,
+            KnowledgeLinkMapper knowledgeLinkMapper,
+            UnifiedTextPreprocessor textPreprocessor) {
+        this(frameworkMapper, knowledgeLinkMapper, textPreprocessor, null);
     }
 
     /**
      * 兼容历史双参构造
      */
     public KnowledgeService(FrameworkMapper frameworkMapper, KnowledgeLinkMapper knowledgeLinkMapper) {
-        this(frameworkMapper, knowledgeLinkMapper, UnifiedTextPreprocessor.getSharedInstance());
+        this(frameworkMapper, knowledgeLinkMapper, UnifiedTextPreprocessor.getSharedInstance(), null);
     }
 
     /**
@@ -78,9 +95,18 @@ public class KnowledgeService {
     }
 
     /**
-     * 获取所有框架列表（按分类排序）
+     * 获取所有框架列表（按分类排序，低频变更静态目录通过 ReactiveCacheClient 缓存 10 分钟）
      */
     public Mono<List<Framework>> getFrameworks() {
+        if (reactiveCacheClient != null) {
+            return reactiveCacheClient.getOrLoad(
+                    CACHE_KEY_FRAMEWORKS,
+                    FRAMEWORK_LIST_TYPE,
+                    FRAMEWORKS_CACHE_TTL,
+                    () -> Mono.fromCallable(() ->
+                            frameworkMapper.selectList(new LambdaQueryWrapper<Framework>().orderByAsc(Framework::getCategory))
+                    ).subscribeOn(Schedulers.boundedElastic()));
+        }
         return Mono.fromCallable(() ->
                 frameworkMapper.selectList(new LambdaQueryWrapper<Framework>().orderByAsc(Framework::getCategory))
         ).subscribeOn(Schedulers.boundedElastic());

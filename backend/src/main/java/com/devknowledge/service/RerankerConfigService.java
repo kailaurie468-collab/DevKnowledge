@@ -6,34 +6,95 @@ import com.devknowledge.dto.RerankerConfigResponse;
 import com.devknowledge.mapper.UserRerankerConfigMapper;
 import com.devknowledge.model.UserRerankerConfig;
 import com.devknowledge.security.EncryptionService;
-import lombok.RequiredArgsConstructor;
+import com.devknowledge.service.redis.ReactiveCacheClient;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
 /**
  * Reranker 配置管理服务
- * 复用 EmbeddingConfig 的 CRUD 模式
+ * 复用 EmbeddingConfig 的 CRUD 模式；活跃密文配置经 ReactiveCacheClient 缓存并随变更失效（严禁缓存明文 Key）。
  */
 @Service
-@RequiredArgsConstructor
 public class RerankerConfigService {
+
+    private static final Logger log = LoggerFactory.getLogger(RerankerConfigService.class);
+    private static final Duration CONFIG_CACHE_TTL = Duration.ofMinutes(3);
+    private static final Duration CONFIG_NULL_TTL = Duration.ofSeconds(30);
+    private static final Duration SYNC_CACHE_TIMEOUT = Duration.ofSeconds(3);
+    private static final String ACTIVE_CONFIG_CACHE_PREFIX = "rerank:config:active:";
 
     private final UserRerankerConfigMapper configMapper;
     private final RerankerService rerankerService;
     private final EncryptionService encryptionService;
+    private final ReactiveCacheClient reactiveCacheClient;
 
-    /** 获取用户当前激活的 Reranker 配置（阻塞调用，供检索流程内部使用） */
+    /** 保留 3 参构造兼容既有单元测试 */
+    public RerankerConfigService(UserRerankerConfigMapper configMapper,
+                                 RerankerService rerankerService,
+                                 EncryptionService encryptionService) {
+        this(configMapper, rerankerService, encryptionService, null);
+    }
+
+    @Autowired
+    public RerankerConfigService(UserRerankerConfigMapper configMapper,
+                                 RerankerService rerankerService,
+                                 EncryptionService encryptionService,
+                                 @Autowired(required = false) ReactiveCacheClient reactiveCacheClient) {
+        this.configMapper = configMapper;
+        this.rerankerService = rerankerService;
+        this.encryptionService = encryptionService;
+        this.reactiveCacheClient = reactiveCacheClient;
+    }
+
+    /** 获取用户当前激活的 Reranker 配置（阻塞调用，供检索流程内部使用；仅缓存密文实体，严禁缓存明文 Key） */
     public UserRerankerConfig getActiveConfig(UUID userId) {
+        if (userId == null) {
+            return null;
+        }
+        if (reactiveCacheClient == null || Schedulers.isInNonBlockingThread()) {
+            return loadActiveConfigFromDb(userId);
+        }
+        try {
+            return getActiveConfigReactive(userId).block(SYNC_CACHE_TIMEOUT);
+        } catch (Exception e) {
+            log.debug("读取激活 Reranker 配置缓存降级直查库: userId={}, err={}", userId, e.getMessage());
+            return loadActiveConfigFromDb(userId);
+        }
+    }
+
+    private UserRerankerConfig loadActiveConfigFromDb(UUID userId) {
         return configMapper.selectOne(
                 new LambdaQueryWrapper<UserRerankerConfig>()
                         .eq(UserRerankerConfig::getUserId, userId)
                         .eq(UserRerankerConfig::getIsActive, true));
+    }
+
+    private Mono<UserRerankerConfig> getActiveConfigReactive(UUID userId) {
+        if (userId == null) {
+            return Mono.empty();
+        }
+        if (reactiveCacheClient == null) {
+            return Mono.fromCallable(() -> loadActiveConfigFromDb(userId))
+                    .subscribeOn(Schedulers.boundedElastic());
+        }
+        // 仅缓存数据库原始密文实体，绝不写入明文 API Key
+        return reactiveCacheClient.getOrLoad(
+                ACTIVE_CONFIG_CACHE_PREFIX + userId,
+                UserRerankerConfig.class,
+                CONFIG_CACHE_TTL,
+                CONFIG_NULL_TTL,
+                () -> Mono.fromCallable(() -> loadActiveConfigFromDb(userId))
+                        .subscribeOn(Schedulers.boundedElastic()));
     }
 
     public Mono<RerankerConfigResponse> getActiveConfigResponse(UUID userId) {
@@ -96,7 +157,8 @@ public class RerankerConfigService {
 
             activateConfig(userId, target.getId());
             return toResponse(target);
-        }).subscribeOn(Schedulers.boundedElastic());
+        }).subscribeOn(Schedulers.boundedElastic())
+                .flatMap(resp -> evictActiveConfigCache(userId).thenReturn(resp));
     }
 
     public Mono<Void> switchConfig(UUID userId, UUID configId) {
@@ -106,7 +168,8 @@ public class RerankerConfigService {
                 throw new AccessDeniedException("配置不存在或无权操作");
             }
             activateConfig(userId, configId);
-        }).subscribeOn(Schedulers.boundedElastic()).then();
+        }).subscribeOn(Schedulers.boundedElastic())
+                .then(Mono.defer(() -> evictActiveConfigCache(userId)));
     }
 
     public Mono<Void> deleteConfig(UUID userId, UUID configId) {
@@ -130,7 +193,15 @@ public class RerankerConfigService {
                                 .last("LIMIT 1"));
                 if (next != null) activateConfig(userId, next.getId());
             }
-        }).subscribeOn(Schedulers.boundedElastic()).then();
+        }).subscribeOn(Schedulers.boundedElastic())
+                .then(Mono.defer(() -> evictActiveConfigCache(userId)));
+    }
+
+    private Mono<Void> evictActiveConfigCache(UUID userId) {
+        if (reactiveCacheClient == null || userId == null) {
+            return Mono.empty();
+        }
+        return reactiveCacheClient.evict(ACTIVE_CONFIG_CACHE_PREFIX + userId);
     }
 
     /** 测试当前激活的 Reranker 配置连通性 */

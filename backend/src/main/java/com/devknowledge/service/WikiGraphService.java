@@ -1,6 +1,7 @@
 package com.devknowledge.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.devknowledge.dto.WikiGraphResponse;
 import com.devknowledge.mapper.WikiEntityMapper;
 import com.devknowledge.mapper.WikiIndexMapper;
@@ -32,13 +33,19 @@ public class WikiGraphService {
      */
     public Mono<WikiGraphResponse> getGraphData(UUID userId) {
         return Mono.fromCallable(() -> {
-            // 查询实体
+            // 查询实体（仅投影图谱节点所需的 5 个元数据列，跳过 compiled_content 大正文与 embedding 向量）
             List<WikiEntity> entities = wikiEntityMapper.selectList(
-                    new LambdaQueryWrapper<WikiEntity>().eq(WikiEntity::getUserId, userId));
+                    new QueryWrapper<WikiEntity>()
+                            .select("id", "name", "type", "description", "page_path")
+                            .lambda()
+                            .eq(WikiEntity::getUserId, userId));
 
-            // 查询关系
+            // 查询关系（仅投影边构建所需列）
             List<WikiRelation> relations = wikiRelationMapper.selectList(
-                    new LambdaQueryWrapper<WikiRelation>().eq(WikiRelation::getUserId, userId));
+                    new QueryWrapper<WikiRelation>()
+                            .select("source_id", "target_id", "relation", "description", "strength")
+                            .lambda()
+                            .eq(WikiRelation::getUserId, userId));
 
             // 构建响应
             WikiGraphResponse response = new WikiGraphResponse();

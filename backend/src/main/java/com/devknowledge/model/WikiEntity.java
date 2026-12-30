@@ -47,8 +47,8 @@ public class WikiEntity {
     @TableField(exist = false)
     private String tsv;
 
-    /** 实体语义向量（"[0.1, 0.2, ...]" 格式，1024 维 pgvector） */
-    @TableField(typeHandler = VectorTypeHandler.class)
+    /** 实体语义向量（"[0.1, 0.2, ...]" 格式，1024 维 pgvector，默认不参与普通查询列投影） */
+    @TableField(select = false, typeHandler = VectorTypeHandler.class)
     private String embedding;
 
     private Instant createdAt;

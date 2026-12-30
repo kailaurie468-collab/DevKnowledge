@@ -1,6 +1,7 @@
 package com.devknowledge.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.devknowledge.dto.KbChunkSearchResult;
 import com.devknowledge.dto.KbCreateRequest;
@@ -23,6 +24,7 @@ import com.devknowledge.service.redis.ReactiveCacheClient;
 import com.devknowledge.service.search.LexicalSearchRepository;
 import com.devknowledge.service.search.PgNativeLexicalSearchRepository;
 import com.devknowledge.service.search.UnifiedTextPreprocessor;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
@@ -463,19 +465,36 @@ public class KbService {
             return;
         }
         try {
-            List<KbDocument> readyDocs = docMapper.selectList(
-                    new LambdaQueryWrapper<KbDocument>()
-                            .select(KbDocument::getId, KbDocument::getKbId, KbDocument::getTotalTokens, KbDocument::getContent)
-                            .in(KbDocument::getKbId, kbIds)
-                            .eq(KbDocument::getStatus, "ready"));
-            if (readyDocs == null || readyDocs.isEmpty()) {
-                return;
-            }
+            // 1. 优先由 PostgreSQL GROUP BY 聚合 total_tokens > 0 的现代文档，避免拉取 content 触发 TOAST 解压
+            List<KbDocumentMapper.KbTokenSummary> summaries = docMapper.sumReadyTokensByKbIds(kbIds);
             Map<UUID, Integer> tokensByKb = new HashMap<>();
-            for (KbDocument doc : readyDocs) {
-                if (doc == null || doc.getKbId() == null) continue;
-                int docTokens = resolveDocumentTokens(doc);
-                tokensByKb.merge(doc.getKbId(), docTokens, Integer::sum);
+            List<UUID> legacyKbIds = new ArrayList<>();
+            if (summaries != null) {
+                for (KbDocumentMapper.KbTokenSummary s : summaries) {
+                    if (s == null || s.getKbId() == null) continue;
+                    int summed = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, s.getTotalTokens()));
+                    tokensByKb.put(s.getKbId(), summed);
+                    if (s.getLegacyCount() > 0) {
+                        legacyKbIds.add(s.getKbId());
+                    }
+                }
+            }
+            // 2. 仅对确实存在 total_tokens IS NULL 或 <= 0 的存量老文档按需回查 content 估算
+            if (!legacyKbIds.isEmpty()) {
+                List<KbDocument> legacyDocs = docMapper.selectList(
+                        new QueryWrapper<KbDocument>()
+                                .select("id", "kb_id", "total_tokens", "content")
+                                .lambda()
+                                .in(KbDocument::getKbId, legacyKbIds)
+                                .eq(KbDocument::getStatus, "ready")
+                                .and(w -> w.isNull(KbDocument::getTotalTokens).or().le(KbDocument::getTotalTokens, 0)));
+                if (legacyDocs != null) {
+                    for (KbDocument doc : legacyDocs) {
+                        if (doc == null || doc.getKbId() == null) continue;
+                        int docTokens = resolveDocumentTokens(doc);
+                        tokensByKb.merge(doc.getKbId(), docTokens, Integer::sum);
+                    }
+                }
             }
             for (KnowledgeBase kb : kbs) {
                 if (kb != null && kb.getId() != null) {
@@ -784,8 +803,12 @@ public class KbService {
     public Mono<List<KbDocument>> getDocuments(UUID userId, UUID kbId) {
         return Mono.fromCallable(() -> {
             requireKbOwnership(kbId, userId);
+            // 列表查询排除 content 大原文与 tocTree（前端按需调用 /docs/{docId}/toc），避免每 3s 轮询传输 MB 级 BLOB
             return docMapper.selectList(
-                    new LambdaQueryWrapper<KbDocument>()
+                    new QueryWrapper<KbDocument>()
+                            .select("id", "kb_id", "filename", "file_type", "file_size", "status",
+                                    "error_message", "warning_message", "chunk_count", "total_tokens", "created_at")
+                            .lambda()
                             .eq(KbDocument::getKbId, kbId)
                             .orderByDesc(KbDocument::getCreatedAt));
         }).subscribeOn(Schedulers.boundedElastic());
@@ -825,13 +848,20 @@ public class KbService {
     public Mono<List<KbDocument>> searchKb(UUID userId, UUID kbId, String query) {
         return Mono.fromCallable(() -> {
             requireKbOwnership(kbId, userId);
-            return docMapper.selectList(
-                    new LambdaQueryWrapper<KbDocument>()
-                            .eq(KbDocument::getKbId, kbId)
-                            .eq(KbDocument::getStatus, "ready")
-                            .like(KbDocument::getContent, query)
-                            .last("LIMIT 20"));
+            if (query == null || query.isBlank()) {
+                return List.<KbDocument>of();
+            }
+            String likePattern = "%" + escapeLikeWildcards(query.trim()) + "%";
+            List<KbDocument> matches = docMapper.searchReadyDocumentsPreview(kbId, likePattern, 20);
+            return matches != null ? matches : List.<KbDocument>of();
         }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    static String escapeLikeWildcards(String input) {
+        return input
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
     }
 
     private String getExtension(String filename) {
@@ -1323,8 +1353,10 @@ public class KbService {
     // ==================== 混合检索（四分值解耦 + pgvector 事务包裹 + 子块精排回查父块 + semantic_cache） ====================
 
     /**
-     * 混合检索结果 + 通道统计（兼容 5 参 / 9 参构造，新增真实 vectorScore、maxRerankScore 与缓存命中遥测）
+     * 混合检索结果 + 通道统计（兼容 5 参 / 9 参 / 12 参构造，新增真实 vectorScore、maxRerankScore 与缓存命中遥测；
+     * embeddingConfigured 用于通知调用方是否已配置 Embedding，避免前置重复查询）。
      */
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record HybridSearchOutcome(
             List<KbChunkSearchResult> results,
             int bm25Count,
@@ -1337,7 +1369,8 @@ public class KbService {
             Double maxRerankScore,
             boolean embeddingQueried,
             boolean embeddingCacheHit,
-            boolean semanticCacheHit
+            boolean semanticCacheHit,
+            Boolean embeddingConfigured
     ) {
         public HybridSearchOutcome(
                 List<KbChunkSearchResult> results,
@@ -1346,7 +1379,7 @@ public class KbService {
                 int mergedCount,
                 boolean rerankUsed) {
             this(results, bm25Count, vectorCount, mergedCount, rerankUsed,
-                    null, null, null, null, false, false, false);
+                    null, null, null, null, false, false, false, null);
         }
 
         public HybridSearchOutcome(
@@ -1361,7 +1394,25 @@ public class KbService {
                 Double maxRerankScore) {
             this(results, bm25Count, vectorCount, mergedCount, rerankUsed,
                     avgVectorSimilarity, maxVectorSimilarity, minVectorSimilarity, maxRerankScore,
-                    false, false, false);
+                    false, false, false, null);
+        }
+
+        public HybridSearchOutcome(
+                List<KbChunkSearchResult> results,
+                int bm25Count,
+                int vectorCount,
+                int mergedCount,
+                boolean rerankUsed,
+                Double avgVectorSimilarity,
+                Double maxVectorSimilarity,
+                Double minVectorSimilarity,
+                Double maxRerankScore,
+                boolean embeddingQueried,
+                boolean embeddingCacheHit,
+                boolean semanticCacheHit) {
+            this(results, bm25Count, vectorCount, mergedCount, rerankUsed,
+                    avgVectorSimilarity, maxVectorSimilarity, minVectorSimilarity, maxRerankScore,
+                    embeddingQueried, embeddingCacheHit, semanticCacheHit, null);
         }
 
         public HybridSearchOutcome withCacheTelemetry(boolean embeddingQueried,
@@ -1370,9 +1421,26 @@ public class KbService {
             return new HybridSearchOutcome(
                     results, bm25Count, vectorCount, mergedCount, rerankUsed,
                     avgVectorSimilarity, maxVectorSimilarity, minVectorSimilarity, maxRerankScore,
-                    embeddingQueried, embeddingCacheHit, semanticCacheHit);
+                    embeddingQueried, embeddingCacheHit, semanticCacheHit,
+                    embeddingQueried ? Boolean.TRUE : embeddingConfigured);
         }
     }
+
+    private record HybridSearchPrep(
+            UUID userId,
+            UUID kbId,
+            String query,
+            int effectiveTopK,
+            String versionHash,
+            UserEmbeddingConfig embedConfig,
+            UserRerankerConfig rerankerConfig,
+            String cacheMode,
+            String lockedEmbedModel,
+            String queryVectorStr,
+            boolean embeddingQueried,
+            boolean embeddingCacheHit,
+            HybridSearchOutcome cachedOutcome
+    ) {}
 
     public Mono<List<KbChunkSearchResult>> searchKbVector(UUID userId, UUID kbId, String query, int topK) {
         return searchKbVectorWithStats(userId, kbId, query, topK).map(HybridSearchOutcome::results);
@@ -1383,7 +1451,8 @@ public class KbService {
             RequestTiming timing = contextView.getOrDefault(RequestTiming.CONTEXT_KEY, null);
             RequestTiming.Stage ragStage = timing == null ? null : timing.startStage("rag");
 
-            return Mono.fromCallable(() -> {
+            // 阶段 1：鉴权、加载活跃配置、计算/读取缓存的 Query 向量并前置查询 semantic_cache
+            Mono<HybridSearchPrep> prepMono = Mono.fromCallable(() -> {
                 KnowledgeBase kb = requireKbAndGet(kbId, userId);
                 int effectiveTopK = topK > 0 ? Math.min(topK, 20) : 5;
                 String versionHash = (kb.getVersionHash() != null && !kb.getVersionHash().isBlank())
@@ -1399,7 +1468,6 @@ public class KbService {
                 boolean embeddingQueried = false;
                 boolean embeddingCacheHit = false;
 
-                // 1. 计算/读取缓存的 Query 1024 维向量，并前置查询 semantic_cache（余弦 >= 0.96 且 version_hash & model 一致）
                 if (embedConfig != null) {
                     embeddingQueried = true;
                     lockedEmbedModel = embeddingService.resolveKbEmbeddingModel(
@@ -1421,138 +1489,175 @@ public class KbService {
                     if (cachedSemantic != null) {
                         log.info("命中 semantic_cache 语义检索缓存: kbId={}, versionHash={}, topK={}, embeddingCacheHit={}",
                                 kbId, versionHash, effectiveTopK, embeddingCacheHit);
-                        return cachedSemantic.withCacheTelemetry(true, embeddingCacheHit, true);
+                        return new HybridSearchPrep(
+                                userId, kbId, query, effectiveTopK, versionHash,
+                                embedConfig, rerankerConfig, cacheMode, lockedEmbedModel, queryVectorStr,
+                                true, embeddingCacheHit,
+                                cachedSemantic.withCacheTelemetry(true, embeddingCacheHit, true));
                     }
                 }
 
-                // 2. 通道一：双 Profile 词法检索 SPI（全程基于子块 c.content 打分）
-                Supplier<List<KbChunkSearchResult>> lexicalSupplier = () ->
-                        executeLexicalSearch(kbId, query, 25, 40);
-                List<KbChunkSearchResult> bm25Results = timing == null
-                        ? lexicalSupplier.get()
-                        : timing.measureStage("bm25", lexicalSupplier);
-                log.info("词法通道 [{}] 召回 {} 条", resolveLexicalRepository().engineName(), bm25Results.size());
+                return new HybridSearchPrep(
+                        userId, kbId, query, effectiveTopK, versionHash,
+                        embedConfig, rerankerConfig, cacheMode, lockedEmbedModel, queryVectorStr,
+                        embeddingQueried, embeddingCacheHit, null);
+            }).subscribeOn(Schedulers.boundedElastic());
 
-                // 3. 通道二：pgvector 子块向量检索（boundedElastic 内只读事务包裹 SET LOCAL hnsw.iterative_scan）
-                List<KbChunkSearchResult> vectorResults;
-                if (embedConfig == null || queryVectorStr == null) {
-                    log.warn("用户未配置 Embedding AI，向量通道回退到 LIKE 搜索");
-                    vectorResults = timing == null
-                            ? searchKbFallback(kbId, query)
-                            : timing.measureStage("vector_fallback", () -> searchKbFallback(kbId, query));
-                } else {
-                    final String finalVectorStr = queryVectorStr;
-                    Supplier<List<KbChunkSearchResult>> vectorSupplier = () ->
-                            executeVectorSearchInReadOnlyTx(kbId, finalVectorStr, 20);
-                    vectorResults = timing == null
-                            ? vectorSupplier.get()
-                            : timing.measureStage("vector", vectorSupplier);
+            return prepMono.flatMap(prep -> {
+                if (prep.cachedOutcome() != null) {
+                    return Mono.just(prep.cachedOutcome());
                 }
-                log.info("向量通道召回 {} 条", vectorResults.size());
 
-                // 4. 加权 RRF 融合（保留独立 bm25Score / vectorScore / 归一化 rrfScore，绝不覆写）
-                boolean hasReranker = rerankerConfig != null;
-                int candidateSize = hasReranker ? Math.max(effectiveTopK * 5, 20) : effectiveTopK;
-                Supplier<List<KbChunkSearchResult>> mergeSupplier = () -> {
-                    List<KbChunkSearchResult> weighted = rrfRanker.mergeKbChunks(bm25Results, vectorResults, candidateSize);
-                    if (weighted.isEmpty() && (!bm25Results.isEmpty() || !vectorResults.isEmpty())) {
-                        // 兼容单测中将 RrfRanker 声明为未打桩 mergeKbChunks 的 @Mock 场景
-                        return rrfRanker.merge(bm25Results, vectorResults, 60, candidateSize, KbChunkSearchResult::getId);
+                // 阶段 2：semantic_cache 未命中后，在 boundedElastic 上并行执行词法与向量两通道检索
+                Mono<List<KbChunkSearchResult>> bm25Mono = Mono.fromCallable(() -> {
+                    Supplier<List<KbChunkSearchResult>> lexicalSupplier = () ->
+                            executeLexicalSearch(prep.kbId(), prep.query(), 25, 40);
+                    List<KbChunkSearchResult> res = timing == null
+                            ? lexicalSupplier.get()
+                            : timing.measureStage("bm25", lexicalSupplier);
+                    List<KbChunkSearchResult> safe = res != null ? res : List.of();
+                    log.info("词法通道 [{}] 召回 {} 条", resolveLexicalRepository().engineName(), safe.size());
+                    return safe;
+                }).subscribeOn(Schedulers.boundedElastic());
+
+                Mono<List<KbChunkSearchResult>> vectorMono = Mono.fromCallable(() -> {
+                    List<KbChunkSearchResult> res;
+                    if (prep.embedConfig() == null || prep.queryVectorStr() == null) {
+                        log.warn("用户未配置 Embedding AI，向量通道回退到 LIKE 搜索");
+                        res = timing == null
+                                ? searchKbFallback(prep.kbId(), prep.query())
+                                : timing.measureStage("vector_fallback", () -> searchKbFallback(prep.kbId(), prep.query()));
+                    } else {
+                        final String finalVectorStr = prep.queryVectorStr();
+                        Supplier<List<KbChunkSearchResult>> vectorSupplier = () ->
+                                executeVectorSearchInReadOnlyTx(prep.kbId(), finalVectorStr, 20);
+                        res = timing == null
+                                ? vectorSupplier.get()
+                                : timing.measureStage("vector", vectorSupplier);
                     }
-                    return weighted;
-                };
-                List<KbChunkSearchResult> merged = timing == null
-                        ? mergeSupplier.get()
-                        : timing.measureStage("rrf", mergeSupplier);
-                log.info("RRF 融合产出 {} 条候选（候选池上限={}）", merged.size(), candidateSize);
+                    List<KbChunkSearchResult> safe = res != null ? res : List.of();
+                    log.info("向量通道召回 {} 条", safe.size());
+                    return safe;
+                }).subscribeOn(Schedulers.boundedElastic());
 
-                // 5. 子块级 Reranker 精排 + 通道差异化低分截断门控
-                boolean rerankUsed = false;
-                List<KbChunkSearchResult> selected;
-                if (rerankerConfig != null && !merged.isEmpty()) {
-                    try {
-                        String rerankerApiKey = encryptionService.decrypt(rerankerConfig.getApiKey());
-                        List<String> subChunkTexts = merged.stream()
-                                .map(c -> c.getContent() != null ? c.getContent() : "")
-                                .toList();
-                        final int rerankTopN = Math.min(merged.size(), Math.max(effectiveTopK, 5));
-                        Supplier<List<RerankerService.RerankResult>> rerankSupplier = () ->
-                                rerankerService.rerank(
-                                        query, subChunkTexts, rerankerConfig.getBaseUrl(), rerankerApiKey,
-                                        rerankerConfig.getModel(), rerankTopN);
-                        List<RerankerService.RerankResult> reranked = timing == null
-                                ? rerankSupplier.get()
-                                : timing.measureStage("reranker", rerankSupplier);
-
-                        final List<KbChunkSearchResult> baseCandidates = merged;
-                        selected = reranked.stream()
-                                .filter(r -> r.index() >= 0 && r.index() < baseCandidates.size())
-                                // 开启精排截断门控：过滤 rerankScore < 0.15 的无关噪声
-                                .filter(r -> r.score() >= RERANK_MIN_SCORE_CUTOFF)
-                                .limit(effectiveTopK)
-                                .map(r -> {
-                                    KbChunkSearchResult copy = baseCandidates.get(r.index()).copy();
-                                    copy.setRerankScore(r.score());
-                                    copy.setScoreChannel("RERANK");
-                                    return copy;
-                                })
-                                .toList();
-                        rerankUsed = true;
-                        log.info("Reranker 子块精排完成: 保留 {} 条（阈值 >={}，原候选 {} 条）",
-                                selected.size(), RERANK_MIN_SCORE_CUTOFF, baseCandidates.size());
-                    } catch (Exception e) {
-                        log.warn("Reranker 精排超时或异常，优雅降级使用 RRF 结果: {}",
-                                SensitiveDataSanitizer.sanitize(e.getMessage()));
-                        selected = applyNonRerankCutoff(merged, effectiveTopK);
-                    }
-                } else {
-                    selected = applyNonRerankCutoff(merged, effectiveTopK);
-                }
-
-                // 6. 精排选出 Top-K 后，按非空 section_id 批量去重回查 kb_sections 填充完整父章节 parentContent
-                List<KbChunkSearchResult> enriched = enrichParentSectionsForTopK(selected);
-
-                // 7. 严格仅从真实 vectorScore 汇总余弦相似度指标，并独立记录 maxRerankScore
-                DoubleSummaryStatistics vecStats = enriched.stream()
-                        .map(KbChunkSearchResult::getVectorScore)
-                        .filter(v -> v != null && Double.isFinite(v))
-                        .mapToDouble(Double::doubleValue)
-                        .summaryStatistics();
-                Double avgVecSim = vecStats.getCount() > 0 ? vecStats.getAverage() : null;
-                Double maxVecSim = vecStats.getCount() > 0 ? vecStats.getMax() : null;
-                Double minVecSim = vecStats.getCount() > 0 ? vecStats.getMin() : null;
-
-                OptionalDouble maxRerankOpt = enriched.stream()
-                        .map(KbChunkSearchResult::getRerankScore)
-                        .filter(v -> v != null && Double.isFinite(v))
-                        .mapToDouble(Double::doubleValue)
-                        .max();
-                Double maxRerankScore = maxRerankOpt.isPresent() ? maxRerankOpt.getAsDouble() : null;
-
-                HybridSearchOutcome outcome = new HybridSearchOutcome(
-                        enriched,
-                        bm25Results.size(),
-                        vectorResults.size(),
-                        enriched.size(),
-                        rerankUsed,
-                        avgVecSim,
-                        maxVecSim,
-                        minVecSim,
-                        maxRerankScore,
-                        embeddingQueried,
-                        embeddingCacheHit,
-                        false
-                );
-
-                // 8. 写入 semantic_cache（仅缓存检索精排结果，防多轮上下文与模型生成参数串味）
-                if (embedConfig != null && lockedEmbedModel != null && queryVectorStr != null) {
-                    storeSemanticCache(userId, kbId, versionHash, lockedEmbedModel,
-                            cacheMode, effectiveTopK, query, queryVectorStr, outcome);
-                }
-
-                return outcome;
+                return Mono.zip(bm25Mono, vectorMono)
+                        .flatMap(tuple -> Mono.fromCallable(() ->
+                                finalizeHybridSearchSync(prep, tuple.getT1(), tuple.getT2(), timing))
+                                .subscribeOn(Schedulers.boundedElastic()));
             }).doFinally(signal -> finishStage(ragStage, signal.name()));
-        }).subscribeOn(Schedulers.boundedElastic());
+        });
+    }
+
+    private HybridSearchOutcome finalizeHybridSearchSync(
+            HybridSearchPrep prep,
+            List<KbChunkSearchResult> bm25Results,
+            List<KbChunkSearchResult> vectorResults,
+            RequestTiming timing) {
+        int effectiveTopK = prep.effectiveTopK();
+        UserRerankerConfig rerankerConfig = prep.rerankerConfig();
+
+        // 4. 加权 RRF 融合（保留独立 bm25Score / vectorScore / 归一化 rrfScore，绝不覆写）
+        boolean hasReranker = rerankerConfig != null;
+        int candidateSize = hasReranker ? Math.max(effectiveTopK * 5, 20) : effectiveTopK;
+        Supplier<List<KbChunkSearchResult>> mergeSupplier = () -> {
+            List<KbChunkSearchResult> weighted = rrfRanker.mergeKbChunks(bm25Results, vectorResults, candidateSize);
+            if (weighted.isEmpty() && (!bm25Results.isEmpty() || !vectorResults.isEmpty())) {
+                // 兼容单测中将 RrfRanker 声明为未打桩 mergeKbChunks 的 @Mock 场景
+                return rrfRanker.merge(bm25Results, vectorResults, 60, candidateSize, KbChunkSearchResult::getId);
+            }
+            return weighted;
+        };
+        List<KbChunkSearchResult> merged = timing == null
+                ? mergeSupplier.get()
+                : timing.measureStage("rrf", mergeSupplier);
+        log.info("RRF 融合产出 {} 条候选（候选池上限={}）", merged.size(), candidateSize);
+
+        // 5. 子块级 Reranker 精排 + 通道差异化低分截断门控
+        boolean rerankUsed = false;
+        List<KbChunkSearchResult> selected;
+        if (rerankerConfig != null && !merged.isEmpty()) {
+            try {
+                String rerankerApiKey = encryptionService.decrypt(rerankerConfig.getApiKey());
+                List<String> subChunkTexts = merged.stream()
+                        .map(c -> c.getContent() != null ? c.getContent() : "")
+                        .toList();
+                final int rerankTopN = Math.min(merged.size(), Math.max(effectiveTopK, 5));
+                Supplier<List<RerankerService.RerankResult>> rerankSupplier = () ->
+                        rerankerService.rerank(
+                                prep.query(), subChunkTexts, rerankerConfig.getBaseUrl(), rerankerApiKey,
+                                rerankerConfig.getModel(), rerankTopN);
+                List<RerankerService.RerankResult> reranked = timing == null
+                        ? rerankSupplier.get()
+                        : timing.measureStage("reranker", rerankSupplier);
+
+                final List<KbChunkSearchResult> baseCandidates = merged;
+                selected = reranked.stream()
+                        .filter(r -> r.index() >= 0 && r.index() < baseCandidates.size())
+                        // 开启精排截断门控：过滤 rerankScore < 0.15 的无关噪声
+                        .filter(r -> r.score() >= RERANK_MIN_SCORE_CUTOFF)
+                        .limit(effectiveTopK)
+                        .map(r -> {
+                            KbChunkSearchResult copy = baseCandidates.get(r.index()).copy();
+                            copy.setRerankScore(r.score());
+                            copy.setScoreChannel("RERANK");
+                            return copy;
+                        })
+                        .toList();
+                rerankUsed = true;
+                log.info("Reranker 子块精排完成: 保留 {} 条（阈值 >={}，原候选 {} 条）",
+                        selected.size(), RERANK_MIN_SCORE_CUTOFF, baseCandidates.size());
+            } catch (Exception e) {
+                log.warn("Reranker 精排超时或异常，优雅降级使用 RRF 结果: {}",
+                        SensitiveDataSanitizer.sanitize(e.getMessage()));
+                selected = applyNonRerankCutoff(merged, effectiveTopK);
+            }
+        } else {
+            selected = applyNonRerankCutoff(merged, effectiveTopK);
+        }
+
+        // 6. 精排选出 Top-K 后，按非空 section_id 批量去重回查 kb_sections 填充完整父章节 parentContent
+        List<KbChunkSearchResult> enriched = enrichParentSectionsForTopK(selected);
+
+        // 7. 严格仅从真实 vectorScore 汇总余弦相似度指标，并独立记录 maxRerankScore
+        DoubleSummaryStatistics vecStats = enriched.stream()
+                .map(KbChunkSearchResult::getVectorScore)
+                .filter(v -> v != null && Double.isFinite(v))
+                .mapToDouble(Double::doubleValue)
+                .summaryStatistics();
+        Double avgVecSim = vecStats.getCount() > 0 ? vecStats.getAverage() : null;
+        Double maxVecSim = vecStats.getCount() > 0 ? vecStats.getMax() : null;
+        Double minVecSim = vecStats.getCount() > 0 ? vecStats.getMin() : null;
+
+        OptionalDouble maxRerankOpt = enriched.stream()
+                .map(KbChunkSearchResult::getRerankScore)
+                .filter(v -> v != null && Double.isFinite(v))
+                .mapToDouble(Double::doubleValue)
+                .max();
+        Double maxRerankScore = maxRerankOpt.isPresent() ? maxRerankOpt.getAsDouble() : null;
+
+        HybridSearchOutcome outcome = new HybridSearchOutcome(
+                enriched,
+                bm25Results.size(),
+                vectorResults.size(),
+                enriched.size(),
+                rerankUsed,
+                avgVecSim,
+                maxVecSim,
+                minVecSim,
+                maxRerankScore,
+                prep.embeddingQueried(),
+                prep.embeddingCacheHit(),
+                false,
+                prep.embedConfig() != null
+        );
+
+        // 8. 写入 semantic_cache（仅缓存检索精排结果，防多轮上下文与模型生成参数串味）
+        if (prep.embedConfig() != null && prep.lockedEmbedModel() != null && prep.queryVectorStr() != null) {
+            storeSemanticCache(prep.userId(), prep.kbId(), prep.versionHash(), prep.lockedEmbedModel(),
+                    prep.cacheMode(), effectiveTopK, prep.query(), prep.queryVectorStr(), outcome);
+        }
+
+        return outcome;
     }
 
     /**
@@ -1758,8 +1863,9 @@ public class KbService {
         return Mono.fromCallable(() -> {
             requireKbOwnership(kbId, userId);
             List<KbDocument> docs = docMapper.selectList(
-                    new LambdaQueryWrapper<KbDocument>()
-                            .select(KbDocument::getId, KbDocument::getFilename)
+                    new QueryWrapper<KbDocument>()
+                            .select("id", "filename")
+                            .lambda()
                             .eq(KbDocument::getKbId, kbId));
             Map<UUID, String> docTitleMap = new HashMap<>();
             if (docs != null) {
@@ -1770,29 +1876,40 @@ public class KbService {
                 }
             }
             List<KbChunk> chunks = chunkMapper.selectList(
-                    new LambdaQueryWrapper<KbChunk>()
-                            .select(KbChunk::getId, KbChunk::getDocId, KbChunk::getHeadingPath, KbChunk::getContent)
+                    new QueryWrapper<KbChunk>()
+                            .select("id", "doc_id", "heading_path", "content")
+                            .lambda()
                             .eq(KbChunk::getKbId, kbId));
             UnifiedTextPreprocessor preprocessor = resolvePreprocessor();
 
-            executeInTransaction(() -> {
+            // 事务外完成所有 chunk 的分词预处理，避免持有数据库连接进行 CPU 密集分词
+            List<KbChunkMapper.WeightedTsvUpdate> updates = new ArrayList<>(chunks != null ? chunks.size() : 0);
+            if (chunks != null) {
                 for (KbChunk chunk : chunks) {
+                    if (chunk == null || chunk.getId() == null) continue;
                     String heading = (chunk.getHeadingPath() != null && !chunk.getHeadingPath().isBlank())
                             ? chunk.getHeadingPath()
                             : docTitleMap.getOrDefault(chunk.getDocId(), "");
                     UnifiedTextPreprocessor.WeightedIndexTokens weighted =
                             preprocessor.buildWeightedIndexTokens(heading, chunk.getContent());
-                    chunkMapper.updateWeightedTsvById(
+                    updates.add(new KbChunkMapper.WeightedTsvUpdate(
                             chunk.getId(),
                             weighted.weightATokens(),
                             weighted.weightBTokens(),
-                            weighted.weightCTokens());
+                            weighted.weightCTokens()));
+                }
+            }
+
+            // 事务内按 50 条分批 UPDATE ... FROM (VALUES ...) 批量写库并原子刷新 kb_term_df 与 version_hash
+            executeInTransaction(() -> {
+                for (List<KbChunkMapper.WeightedTsvUpdate> batch : partition(updates, DB_INSERT_BATCH_SIZE)) {
+                    chunkMapper.updateWeightedTsvBatch(batch);
                 }
                 refreshKbVersionAndTermDfInTx(kbId, "reindex_bm25", true);
             });
 
-            log.info("BM25 setweight + kb_term_df + version_hash 重建完成: kbId={}, {} 个 chunk", kbId, chunks.size());
-            return chunks.size();
+            log.info("BM25 setweight + kb_term_df + version_hash 批量重建完成: kbId={}, {} 个 chunk", kbId, updates.size());
+            return updates.size();
         }).subscribeOn(Schedulers.boundedElastic());
     }
 

@@ -157,8 +157,23 @@ public class WikiRetrievalService {
             return retrieveFromLegacyIndex(userId, query, effectiveTopK);
         }
 
-        return Mono.fromCallable(() -> executePgHybridGraphSearchSync(userId, query.trim(), effectiveTopK))
-                .subscribeOn(Schedulers.boundedElastic())
+        String trimmedQuery = query.trim();
+
+        // 1 & 2. 词法通道与远程 Embedding + 向量通道完全独立，在 boundedElastic 上并行执行缩短端到端延迟
+        Mono<List<WikiEntityMapper.WikiEntitySearchHit>> lexicalMono = Mono.fromCallable(() -> {
+            String orTsQuery = preprocessor.buildOrTsQuery(trimmedQuery);
+            String ilikePattern = "%" + escapeLike(trimmedQuery.length() > 40 ? trimmedQuery.substring(0, 40) : trimmedQuery) + "%";
+            return safeList(wikiEntityMapper.searchByLexical(userId, orTsQuery, ilikePattern, 15));
+        }).subscribeOn(Schedulers.boundedElastic());
+
+        Mono<List<WikiEntityMapper.WikiEntitySearchHit>> vectorMono = Mono.fromCallable(() ->
+                safeList(executeEntityVectorSearchSync(userId, trimmedQuery, 15))
+        ).subscribeOn(Schedulers.boundedElastic());
+
+        return Mono.zip(lexicalMono, vectorMono)
+                .flatMap(tuple -> Mono.fromCallable(() ->
+                        assemblePgHybridGraphSearchSync(userId, tuple.getT1(), tuple.getT2(), effectiveTopK))
+                        .subscribeOn(Schedulers.boundedElastic()))
                 .flatMap(pgOutcome -> {
                     if (pgOutcome != null && !pgOutcome.isEmpty()) {
                         return Mono.just(pgOutcome);
@@ -169,17 +184,11 @@ public class WikiRetrievalService {
 
     // ==================== PG 单主 RRF Top-3 种子 + 单 SQL 1-Hop Top-6 + 回查 kb_sections ====================
 
-    private WikiRetrievalOutcome executePgHybridGraphSearchSync(UUID userId, String query, int topK) {
-        String orTsQuery = preprocessor.buildOrTsQuery(query);
-        String ilikePattern = "%" + escapeLike(query.length() > 40 ? query.substring(0, 40) : query) + "%";
-
-        // 1. PG 词法通道召回
-        List<WikiEntityMapper.WikiEntitySearchHit> lexicalHits = safeList(
-                wikiEntityMapper.searchByLexical(userId, orTsQuery, ilikePattern, 15));
-
-        // 2. PG 向量通道召回（配置了 Embedding 时执行）
-        List<WikiEntityMapper.WikiEntitySearchHit> vectorHits = executeEntityVectorSearchSync(userId, query, 15);
-
+    private WikiRetrievalOutcome assemblePgHybridGraphSearchSync(
+            UUID userId,
+            List<WikiEntityMapper.WikiEntitySearchHit> lexicalHits,
+            List<WikiEntityMapper.WikiEntitySearchHit> vectorHits,
+            int topK) {
         if (lexicalHits.isEmpty() && vectorHits.isEmpty()) {
             return WikiRetrievalOutcome.empty();
         }
