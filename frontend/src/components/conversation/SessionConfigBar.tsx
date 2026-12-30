@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { Link } from 'react-router-dom'
 import { FiAlertTriangle, FiGitBranch, FiMenu } from 'react-icons/fi'
 import { Badge } from '@/components/ui'
@@ -94,7 +95,7 @@ export interface SessionConfigBarProps {
 /**
  * 右侧主对话区顶部配置条：移动端抽屉入口、会话标题、检索来源、知识库/Wiki、TopK 与显式 CAG 开关
  */
-export function SessionConfigBar({
+export const SessionConfigBar = memo(function SessionConfigBar({
   sessionTitle,
   retrievalSource,
   kbId,
@@ -298,4 +299,4 @@ export function SessionConfigBar({
       )}
     </div>
   )
-}
+})

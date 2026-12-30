@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { Suspense, useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import {
@@ -50,9 +50,14 @@ import {
   Button,
   Card,
   ConfirmDialog,
-  MarkdownView,
   type BadgeVariant,
 } from '@/components/ui'
+import { lazyWithRetry } from '@/utils/lazyWithRetry'
+
+/** 仅在打开章节精读抽屉时按需懒加载 MarkdownView（避免 KbPage 主 chunk 急切拉入 KaTeX） */
+const LazyMarkdownView = lazyWithRetry(() =>
+  import('@/components/ui/MarkdownView').then((m) => ({ default: m.MarkdownView }))
+)
 import type {
   KnowledgeBase,
   KbDocument,
@@ -294,7 +299,17 @@ function SectionPreviewDrawer({
               {error}
             </div>
           ) : detail?.content ? (
-            <MarkdownView content={detail.content} />
+            <Suspense
+              fallback={
+                <div className="py-8 space-y-3 animate-pulse">
+                  <div className="h-4 w-1/2 rounded bg-[var(--surface-subtle)]" />
+                  <div className="h-4 w-full rounded bg-[var(--surface-subtle)]" />
+                  <div className="h-4 w-5/6 rounded bg-[var(--surface-subtle)]" />
+                </div>
+              }
+            >
+              <LazyMarkdownView content={detail.content} />
+            </Suspense>
           ) : (
             <p className="text-sm text-[var(--text-muted)]">该章节暂无正文内容</p>
           )}
@@ -506,7 +521,7 @@ function SortableKbItem({
 }
 
 export function KbPage() {
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const { notify } = useNotify()
   const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -705,27 +720,77 @@ export function KbPage() {
     [documents]
   )
 
-  // 轮询：存在 processing / embedding 文档时每 3 秒静默刷新，附带 cancelled 与 kbId 竞态守卫
+  // 轮询：存在 processing / embedding 文档时采用递归 setTimeout（等上一请求 settle 后再排 3s，防并发堆积），
+  // 并在标签页进入后台时暂停、切回前台时立即刷新一次，附带 cancelled 与 kbId 竞态守卫
   useEffect(() => {
     if (!selectedKbId || !hasPendingDocs) return
     let cancelled = false
+    let inFlight = false
+    let timerId: ReturnType<typeof setTimeout> | null = null
     const pollingKbId = selectedKbId
 
-    const timer = setInterval(() => {
-      kbApi
-        .getDocuments(pollingKbId)
-        .then(latest => {
-          if (cancelled || activeKbIdRef.current !== pollingKbId) return
-          setDocuments(latest)
-        })
-        .catch(() => {
-          if (!cancelled) clearInterval(timer)
-        })
-    }, 3000)
+    const clearTimer = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId)
+        timerId = null
+      }
+    }
+
+    const isPageHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden'
+
+    const scheduleNext = () => {
+      clearTimer()
+      if (cancelled || isPageHidden()) return
+      timerId = setTimeout(() => {
+        timerId = null
+        void pollOnce()
+      }, 3000)
+    }
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight || isPageHidden()) return
+      inFlight = true
+      try {
+        const latest = await kbApi.getDocuments(pollingKbId)
+        if (cancelled || activeKbIdRef.current !== pollingKbId) return
+        setDocuments(latest)
+        const stillPending = latest.some(
+          (d) => d.status === 'processing' || d.status === 'embedding'
+        )
+        if (stillPending) {
+          scheduleNext()
+        }
+      } catch {
+        clearTimer()
+      } finally {
+        inFlight = false
+      }
+    }
+
+    const handleVisibilityChange = () => {
+      if (cancelled) return
+      if (isPageHidden()) {
+        clearTimer()
+      } else {
+        clearTimer()
+        void pollOnce()
+      }
+    }
+
+    if (!isPageHidden()) {
+      scheduleNext()
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange)
+    }
 
     return () => {
       cancelled = true
-      clearInterval(timer)
+      clearTimer()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+      }
     }
   }, [selectedKbId, hasPendingDocs])
 

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useMemo } from 'react'
+import { Suspense, memo, useState, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import {
   FiAlertCircle,
@@ -24,7 +24,8 @@ import {
   evalFeedbackApi,
   type EvalFeedbackReasonTag,
 } from '@/api/evalFeedback'
-import { Badge, Button, MarkdownView } from '@/components/ui'
+import { Badge, Button } from '@/components/ui'
+import { MarkdownView } from '@/components/ui/MarkdownView'
 import { sanitizeHttpUrl, type SSEChunk } from '@/hooks/useSSE'
 import { useNotify } from '@/stores/notify'
 import type { DemoSourceItem } from '@/types/api'
@@ -42,8 +43,9 @@ import {
   buildReasoningStepsFromTrajectory,
 } from '@/utils/reasoningSteps'
 import { ReActTrace } from './ReActTrace'
+import { lazyWithRetry } from '@/utils/lazyWithRetry'
 
-const SandpackPreview = lazy(() => import('@/components/demo/SandpackPreview'))
+const SandpackPreview = lazyWithRetry(() => import('@/components/demo/SandpackPreview'))
 
 const FEEDBACK_REASON_OPTIONS: Array<{ value: EvalFeedbackReasonTag; label: string }> = [
   { value: 'missed_doc', label: '未命中文档' },
@@ -202,7 +204,7 @@ export interface MessageBubbleProps {
  * - 用户气泡：原始问题 + 温和「已消解追问：...」小徽章
  * - 助手气泡：ReActTrace + MarkdownView + 引用来源胶囊 + 复制/重生成/点赞点踩
  */
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   message,
   isStreaming = false,
   liveContent,
@@ -902,4 +904,4 @@ export function MessageBubble({
       </div>
     </div>
   )
-}
+})

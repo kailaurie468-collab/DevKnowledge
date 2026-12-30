@@ -12,7 +12,7 @@ const SETTINGS_TABS = [
 ]
 
 export function SettingsPage() {
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const location = useLocation()
 
   // RAG 指标页包含宽表与趋势图，适度放宽至 1040px

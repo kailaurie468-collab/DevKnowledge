@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useEffect, useMemo, useCallback, useRef, type KeyboardEvent } from 'react'
+import { Suspense, useState, useEffect, useMemo, useCallback, useRef, type KeyboardEvent } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   FiAlertCircle,
@@ -75,16 +75,17 @@ import {
   Card,
   CollapsibleStep,
   ConfirmDialog,
-  MarkdownView,
 } from '@/components/ui'
+import { MarkdownView } from '@/components/ui/MarkdownView'
 import {
   SlashCommandMenu,
   matchSlashCommands,
   type SlashCommandOption,
 } from '@/components/ui/SlashCommandMenu'
 import type { Demo, DemoSourceItem, Framework, KnowledgeBase, Skill } from '@/types/api'
+import { lazyWithRetry } from '@/utils/lazyWithRetry'
 
-const SandpackPreview = lazy(() => import('@/components/demo/SandpackPreview'))
+const SandpackPreview = lazyWithRetry(() => import('@/components/demo/SandpackPreview'))
 
 type RetrievalSource = 'none' | 'rag' | 'wiki' | 'auto'
 type RightTab = 'result' | 'preview' | 'sources'
@@ -330,7 +331,7 @@ export function SourceCard({ item, index }: { item: DemoSourceItem; index: numbe
 }
 
 export function DemoPage() {
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const { notify } = useNotify()
   const navigate = useNavigate()
   const location = useLocation()
@@ -528,6 +529,23 @@ export function DemoPage() {
     </div>
   )
 
+  // 拉取 RAG 检索指标映射（仅首次挂载与生成完成后刷新，翻页/搜索历史记录不再重复拉取）
+  const fetchRagMetrics = useCallback(() => {
+    if (!isAuthenticated) return
+    settingsApi
+      .getRagMetrics()
+      .then((metrics) => {
+        const map: Record<string, number> = {}
+        metrics.forEach((m) => {
+          if (m.ragUsed && m.chunkCount > 0) {
+            map[m.demoId] = m.chunkCount
+          }
+        })
+        setRagChunkCounts(map)
+      })
+      .catch(() => {})
+  }, [isAuthenticated])
+
   // 加载历史 Demo 列表
   const fetchDemos = useCallback(
     (page = 1, keyword = demoKeyword) => {
@@ -539,18 +557,6 @@ export function DemoPage() {
           setDemoTotalPages(res.pages || 1)
           setDemoTotal(res.total || 0)
           setDemoPage(page)
-          settingsApi
-            .getRagMetrics()
-            .then((metrics) => {
-              const map: Record<string, number> = {}
-              metrics.forEach((m) => {
-                if (m.ragUsed && m.chunkCount > 0) {
-                  map[m.demoId] = m.chunkCount
-                }
-              })
-              setRagChunkCounts(map)
-            })
-            .catch(() => {})
         })
         .catch(console.error)
     },
@@ -565,6 +571,7 @@ export function DemoPage() {
       setSkills([])
       setDemos([])
       setDemoTotal(0)
+      setRagChunkCounts({})
       return
     }
     if (!searchParams.get('retrievalSource')) {
@@ -572,6 +579,7 @@ export function DemoPage() {
       setRetrievalSource(isValidRetrievalSource(savedSource) ? savedSource : 'auto')
     }
     fetchDemos(1, '')
+    fetchRagMetrics()
     kbApi
       .getKbs()
       .then((rawList) => {
@@ -830,9 +838,10 @@ export function DemoPage() {
             }
           },
           onDone: () => {
-            // 仅刷新历史列表；真实落库 demoId 仅信赖后端下发的 metadata 事件（已在 useDemoScopedSSE 写入 demoStore）
+            // 仅刷新历史列表与 RAG 指标；真实落库 demoId 仅信赖后端下发的 metadata 事件（已在 useDemoScopedSSE 写入 demoStore）
             if (isAuthenticated) {
               fetchDemos(1, demoKeyword)
+              fetchRagMetrics()
             }
           },
         }
@@ -940,17 +949,21 @@ export function DemoPage() {
     return output
   }, [output, selectedDemo])
 
+  // 流式输出期间跳过逐 Token 全量代码围栏正则解析与 Sandpack 模板推断，待流结束后一次性解析
   const extractedBlocks = useMemo(
-    () => extractCodeBlocks(displayedMarkdown),
-    [displayedMarkdown]
+    () => (!isStreaming && displayedMarkdown ? extractCodeBlocks(displayedMarkdown) : []),
+    [displayedMarkdown, isStreaming]
   )
   const sandpackConfig = useMemo(
-    () => buildSandpackConfig(extractedBlocks),
-    [extractedBlocks]
+    () => (!isStreaming && extractedBlocks.length > 0 ? buildSandpackConfig(extractedBlocks) : null),
+    [extractedBlocks, isStreaming]
   )
   const verifiableBlock = useMemo(
-    () => pickPrimaryVerifiableBlock(extractedBlocks),
-    [extractedBlocks]
+    () =>
+      !isStreaming && extractedBlocks.length > 0
+        ? pickPrimaryVerifiableBlock(extractedBlocks)
+        : null,
+    [extractedBlocks, isStreaming]
   )
 
   // 当代码不再包含可预览前端块时，自动回落至文档视图

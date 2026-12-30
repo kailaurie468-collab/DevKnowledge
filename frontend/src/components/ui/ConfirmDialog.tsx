@@ -47,7 +47,7 @@ export function ConfirmDialog({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[220] flex items-center justify-center p-4 bg-black/35 dark:bg-black/55 backdrop-blur-[2px] animate-editorial-in"
+      className="fixed inset-0 z-[235] flex items-center justify-center p-4 bg-black/35 dark:bg-black/55 backdrop-blur-[2px] animate-editorial-in"
       role="presentation"
       onMouseDown={() => {
         if (!loading) onCancel()

@@ -1,5 +1,6 @@
 import {
   isValidElement,
+  memo,
   useMemo,
   useState,
   type ComponentPropsWithoutRef,
@@ -370,7 +371,7 @@ export async function copyTextWithFallback(text: string): Promise<boolean> {
   }
 }
 
-function CodeBlock({ language, code }: { language: string; code: string }) {
+const CodeBlock = memo(function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false)
   const [copyFailed, setCopyFailed] = useState(false)
   const [wrapLines, setWrapLines] = useState(false)
@@ -537,7 +538,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
       </div>
     </div>
   )
-}
+})
 
 export interface MarkdownViewProps {
   content: string
@@ -550,12 +551,19 @@ export interface MarkdownViewProps {
   stripFrontmatter?: boolean
 }
 
-const REMARK_PLUGINS: ComponentPropsWithoutRef<typeof ReactMarkdown>['remarkPlugins'] = [
+const REMARK_PLUGINS_PLAIN: ComponentPropsWithoutRef<typeof ReactMarkdown>['remarkPlugins'] = [
+  remarkGfm,
+  remarkFixCjkStrong,
+]
+const REMARK_PLUGINS_MATH: ComponentPropsWithoutRef<typeof ReactMarkdown>['remarkPlugins'] = [
   remarkGfm,
   remarkMath,
   remarkFixCjkStrong,
 ]
-const REHYPE_PLUGINS: ComponentPropsWithoutRef<typeof ReactMarkdown>['rehypePlugins'] = [
+const REHYPE_PLUGINS_PLAIN: ComponentPropsWithoutRef<typeof ReactMarkdown>['rehypePlugins'] = [
+  [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
+]
+const REHYPE_PLUGINS_MATH: ComponentPropsWithoutRef<typeof ReactMarkdown>['rehypePlugins'] = [
   [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
   // 先执行 rehypeSanitize 彻底剥离恶意 HTML，再由 KaTeX 以 trust:false 安全模式渲染数学公式
   [rehypeKatex, { strict: 'ignore', throwOnError: false, trust: false }],
@@ -564,7 +572,7 @@ const REHYPE_PLUGINS: ComponentPropsWithoutRef<typeof ReactMarkdown>['rehypePlug
 /**
  * 安全 Markdown 阅读渲染原语（react-markdown + remark-gfm + remark-math + rehype-sanitize + rehype-katex）
  */
-export function MarkdownView({
+export const MarkdownView = memo(function MarkdownView({
   content,
   className = '',
   onWikiLinkClick,
@@ -576,6 +584,9 @@ export function MarkdownView({
     const withMath = preprocessLatexDelimiters(raw)
     return onWikiLinkClick ? preprocessWikiLinks(withMath) : withMath
   }, [content, onWikiLinkClick, stripFrontmatter])
+
+  // 无数学公式定界符时跳过 remarkMath / rehypeKatex AST 遍历（preprocessLatexDelimiters 已将 \(...\) / \[...\] 转为 $ / $$）
+  const hasMath = preparedContent.includes('$')
 
   const components = useMemo<Components>(
     () => ({
@@ -717,8 +728,8 @@ export function MarkdownView({
   return (
     <div className={`prose-editorial ${className}`.trim()}>
       <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
+        remarkPlugins={hasMath ? REMARK_PLUGINS_MATH : REMARK_PLUGINS_PLAIN}
+        rehypePlugins={hasMath ? REHYPE_PLUGINS_MATH : REHYPE_PLUGINS_PLAIN}
         urlTransform={safeMarkdownUrlTransform}
         components={components}
       >
@@ -726,4 +737,4 @@ export function MarkdownView({
       </ReactMarkdown>
     </div>
   )
-}
+})

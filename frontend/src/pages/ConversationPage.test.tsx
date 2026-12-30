@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { ConversationPage } from './ConversationPage'
+import { ApiError } from '@/api/client'
 import { conversationsApi } from '@/api/conversations'
 import { evalFeedbackApi } from '@/api/evalFeedback'
 import { kbApi } from '@/api/kb'
@@ -9,6 +10,7 @@ import { settingsApi } from '@/api/settings'
 import { NotifyProvider } from '@/stores/notify'
 import { useAuthStore } from '@/stores/authStore'
 import { useConversationStore } from '@/stores/conversationStore'
+import { emitAiConfigsChanged } from '@/utils/aiConfigEvents'
 import { abortAllSessionStreams } from '@/utils/conversationStreamManager'
 import type { DemoMessage, DemoSession } from '@/types/conversation'
 import type { SSEChunk } from '@/hooks/useSSE'
@@ -1272,5 +1274,155 @@ describe('ConversationPage 多轮对话双栏界面', () => {
     })
     expect(screen.queryByText('2 条')).not.toBeInTheDocument()
     expect(screen.queryByText('6 条')).not.toBeInTheDocument()
+  })
+
+  it('F4+F5: 监听 ai-configs-changed 实时更新托管状态徽章（ACTIVE/EXHAUSTED/EXPIRED/REVOKED），流结束刷新余额并在 402 时展示前往 /settings/ai 引导条', async () => {
+    useAuthStore.setState({ isAuthenticated: true })
+    vi.spyOn(kbApi, 'getKbs').mockResolvedValue([])
+    vi.spyOn(conversationsApi, 'listSessions').mockResolvedValue({
+      records: [SESSION_1],
+      total: 1,
+      pages: 1,
+      size: 20,
+      current: 1,
+    })
+    vi.spyOn(conversationsApi, 'getSession').mockResolvedValue({
+      session: SESSION_1,
+      messages: SESSION_1_MESSAGES,
+    })
+
+    const getAllConfigsSpy = vi
+      .spyOn(settingsApi, 'getAllConfigs')
+      .mockResolvedValueOnce([
+        {
+          id: 'cfg-active',
+          name: '官方赠额',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管',
+          baseUrl: '平台托管',
+          model: 'deepseek-chat',
+          maxTokens: 8192,
+          isActive: true,
+          sourceType: 'MANAGED_GRANT',
+          grantRemainingTokens: 500_000,
+          grantTotalTokens: 1_000_000,
+          grantStatus: 'ACTIVE',
+        },
+        {
+          id: 'cfg-expired',
+          name: '过期赠额',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管',
+          baseUrl: '平台托管',
+          model: 'deepseek-r1',
+          maxTokens: 8192,
+          isActive: false,
+          sourceType: 'MANAGED_GRANT',
+          grantRemainingTokens: 200_000,
+          grantTotalTokens: 200_000,
+          grantStatus: 'EXPIRED',
+        },
+        {
+          id: 'cfg-revoked',
+          name: '停用赠额',
+          provider: 'openai',
+          apiKeyMasked: '平台托管',
+          baseUrl: '平台托管',
+          model: 'gpt-4o-mini',
+          maxTokens: 8192,
+          isActive: false,
+          sourceType: 'MANAGED_GRANT',
+          grantRemainingTokens: 100_000,
+          grantTotalTokens: 100_000,
+          grantStatus: 'REVOKED',
+        },
+      ])
+      // 每轮流结束后静默刷新 -> 余额扣减为 450K
+      .mockResolvedValueOnce([
+        {
+          id: 'cfg-active',
+          name: '官方赠额',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管',
+          baseUrl: '平台托管',
+          model: 'deepseek-chat',
+          maxTokens: 8192,
+          isActive: true,
+          sourceType: 'MANAGED_GRANT',
+          grantRemainingTokens: 450_000,
+          grantTotalTokens: 1_000_000,
+          grantStatus: 'ACTIVE',
+        },
+      ])
+      // 收到 402 错误后静默刷新 -> 变为 EXHAUSTED
+      .mockResolvedValueOnce([
+        {
+          id: 'cfg-active',
+          name: '官方赠额',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管',
+          baseUrl: '平台托管',
+          model: 'deepseek-chat',
+          maxTokens: 8192,
+          isActive: true,
+          sourceType: 'MANAGED_GRANT',
+          grantRemainingTokens: 0,
+          grantTotalTokens: 1_000_000,
+          grantStatus: 'EXHAUSTED',
+        },
+      ])
+
+    const okStream = makeControlledStream()
+    vi.spyOn(conversationsApi, 'sendMessage')
+      .mockReturnValueOnce(okStream.generatorFn)
+      .mockImplementationOnce(() => async function* failingStream(): AsyncGenerator<SSEChunk> {
+        const err = new ApiError('官方托管赠送额度已用尽', 402, {
+          method: 'POST',
+          path: '/api/demo-sessions/sess-1/messages',
+        })
+        if (err) throw err
+        yield { event: 'done', data: '' }
+      })
+
+    renderPage()
+
+    // 1. 触发器展示「余500K」，下拉列表准确区分 EXPIRED（已过期）和 REVOKED（已停用）
+    await waitFor(() => {
+      expect(screen.getByTestId('session-ai-config-select')).toHaveTextContent('余500K')
+    })
+    fireEvent.click(screen.getByTestId('session-ai-config-select').querySelector('button')!)
+    expect(screen.getByText('已过期')).toBeInTheDocument()
+    expect(screen.getByText('已停用')).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+
+    // 2. 发一轮消息流结束后，自动静默刷新 aiConfigs 将余额更新为「余450K」
+    const input = screen.getByRole('textbox', { name: '多轮对话输入框' })
+    fireEvent.change(input, { target: { value: '第一轮扣费测试' } })
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false })
+    okStream.push({ event: 'text', data: '回答完成' })
+    okStream.end()
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-ai-config-select')).toHaveTextContent('余450K')
+    })
+    expect(getAllConfigsSpy).toHaveBeenCalledTimes(2)
+
+    // 3. 下一轮触发 402 额度用尽 -> 刷新显示「已用尽」并展示带 /settings/ai 链接的引导横幅
+    fireEvent.change(input, { target: { value: '触发 402 额度耗尽' } })
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false })
+
+    const guide = await screen.findByTestId('quota-exhausted-guide')
+    expect(guide).toHaveTextContent('官方托管赠送额度已用尽')
+    expect(screen.getByRole('link', { name: /前往 AI 设置切换配置/ })).toHaveAttribute(
+      'href',
+      '/settings/ai'
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('session-ai-config-select')).toHaveTextContent('已用尽')
+    })
+
+    // 4. 手动广播事件也会静默重拉
+    emitAiConfigsChanged()
+    await waitFor(() => expect(getAllConfigsSpy).toHaveBeenCalledTimes(4))
   })
 })

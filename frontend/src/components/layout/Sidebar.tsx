@@ -94,7 +94,9 @@ function BrandMark() {
 export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
   const location = useLocation()
   const navigate = useNavigate()
-  const { user, isAuthenticated, logout } = useAuthStore()
+  const user = useAuthStore((s) => s.user)
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const logout = useAuthStore((s) => s.logout)
   const isAdmin = user?.isAdmin === true
   const isSettingsActive = location.pathname.startsWith('/settings')
 

@@ -31,6 +31,53 @@ const EMPTY_SOURCES: DemoSourceItem[] = []
 
 /** 模块级保存跨页存活的 Demo 流 AbortController，避免 DemoPage 重挂载后 cancel 失效 */
 let activeDemoController: AbortController | null = null
+/** 模块级 Demo 流式文本按帧合批缓冲区（避免逐 Token 触发 Zustand 写入风暴） */
+let demoTextBuffer = ''
+let demoFlushRafId: number | null = null
+let demoFlushTimerId: ReturnType<typeof setTimeout> | null = null
+
+function cancelDemoScheduledFlush(): void {
+  if (
+    demoFlushRafId !== null &&
+    typeof window !== 'undefined' &&
+    typeof window.cancelAnimationFrame === 'function'
+  ) {
+    window.cancelAnimationFrame(demoFlushRafId)
+    demoFlushRafId = null
+  }
+  if (demoFlushTimerId !== null) {
+    clearTimeout(demoFlushTimerId)
+    demoFlushTimerId = null
+  }
+}
+
+function flushDemoTextBuffer(): void {
+  cancelDemoScheduledFlush()
+  if (!demoTextBuffer) return
+  const buffered = demoTextBuffer
+  demoTextBuffer = ''
+  useDemoStore.getState().appendOutput(buffered)
+}
+
+function discardDemoTextBuffer(): void {
+  cancelDemoScheduledFlush()
+  demoTextBuffer = ''
+}
+
+function enqueueDemoTextDelta(delta: string): void {
+  if (!delta) return
+  demoTextBuffer += delta
+  if (demoFlushRafId !== null || demoFlushTimerId !== null) return
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    demoFlushRafId = window.requestAnimationFrame(() => {
+      flushDemoTextBuffer()
+    })
+  } else {
+    demoFlushTimerId = setTimeout(() => {
+      flushDemoTextBuffer()
+    }, 16)
+  }
+}
 
 /** 仅放行 http / https 外链协议，拦截 javascript: / data: 等伪协议 */
 export function sanitizeHttpUrl(raw: unknown): string | undefined {
@@ -216,11 +263,12 @@ function useDemoScopedSSE(enabled: boolean) {
     const { onChunk, onDone, onError } = options
     const store = useDemoStore.getState()
 
-    // 若已有进行中的旧 Demo 流，先安全中止
+    // 若已有进行中的旧 Demo 流，先安全中止并丢弃旧帧缓冲
     if (activeDemoController) {
       activeDemoController.abort()
       activeDemoController = null
     }
+    discardDemoTextBuffer()
 
     const controller = new AbortController()
     activeDemoController = controller
@@ -233,9 +281,10 @@ function useDemoScopedSSE(enabled: boolean) {
         if (controller.signal.aborted) break
 
         if (isTextChunk(chunk.event)) {
-          // 文本增量只追加到 output 并标记末事件为文本，不再全量浅拷贝 events 数组（消除 O(N^2)）
-          useDemoStore.getState().appendOutput(chunk.data)
+          // 文本增量按帧合批写入 output，不再全量浅拷贝 events 数组或逐 Token 触发重渲染
+          enqueueDemoTextDelta(chunk.data)
         } else {
+          flushDemoTextBuffer()
           if (chunk.event === 'sources') {
             const parsedSources = parseSourcesChunk(chunk.data)
             if (parsedSources) {
@@ -255,11 +304,15 @@ function useDemoScopedSSE(enabled: boolean) {
         }
       }
 
-      if (!controller.signal.aborted && mountedRef.current) {
-        onDone?.()
+      if (!controller.signal.aborted) {
+        flushDemoTextBuffer()
+        if (mountedRef.current) {
+          onDone?.()
+        }
       }
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err)) return
+      flushDemoTextBuffer()
       const error = err instanceof Error ? err : new Error(String(err))
       const durationMs = Math.max(
         0,
@@ -282,6 +335,7 @@ function useDemoScopedSSE(enabled: boolean) {
       throw error
     } finally {
       if (activeDemoController === controller) {
+        flushDemoTextBuffer()
         activeDemoController = null
         useDemoStore.getState().setIsStreaming(false)
       }
@@ -289,6 +343,7 @@ function useDemoScopedSSE(enabled: boolean) {
   }, [])
 
   const cancel = useCallback(() => {
+    flushDemoTextBuffer()
     if (activeDemoController) {
       activeDemoController.abort()
       activeDemoController = null
@@ -297,6 +352,7 @@ function useDemoScopedSSE(enabled: boolean) {
   }, [])
 
   const reset = useCallback(() => {
+    discardDemoTextBuffer()
     if (activeDemoController) {
       activeDemoController.abort()
       activeDemoController = null
@@ -320,16 +376,71 @@ export function useLocalSSE() {
   const abortRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
   const lastEventIsTextRef = useRef(false)
+  const pendingTextRef = useRef('')
+  const flushRafRef = useRef<number | null>(null)
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const cancelScheduledFlush = useCallback(() => {
+    if (
+      flushRafRef.current !== null &&
+      typeof window !== 'undefined' &&
+      typeof window.cancelAnimationFrame === 'function'
+    ) {
+      window.cancelAnimationFrame(flushRafRef.current)
+      flushRafRef.current = null
+    }
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
+    }
+  }, [])
+
+  const flushBufferedText = useCallback(() => {
+    cancelScheduledFlush()
+    const buffered = pendingTextRef.current
+    if (!buffered) return
+    pendingTextRef.current = ''
+    if (!mountedRef.current) return
+    setOutput((prev) => prev + buffered)
+    if (!lastEventIsTextRef.current) {
+      lastEventIsTextRef.current = true
+      setLastEventIsText(true)
+    }
+  }, [cancelScheduledFlush])
+
+  const discardBufferedText = useCallback(() => {
+    cancelScheduledFlush()
+    pendingTextRef.current = ''
+  }, [cancelScheduledFlush])
+
+  const enqueueTextDelta = useCallback(
+    (delta: string) => {
+      if (!delta) return
+      pendingTextRef.current += delta
+      if (flushRafRef.current !== null || flushTimerRef.current !== null) return
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        flushRafRef.current = window.requestAnimationFrame(() => {
+          flushBufferedText()
+        })
+      } else {
+        flushTimerRef.current = setTimeout(() => {
+          flushBufferedText()
+        }, 16)
+      }
+    },
+    [flushBufferedText]
+  )
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      // 隔离流随组件卸载一并中止，避免连接与状态泄漏
+      // 隔离流随组件卸载一并中止并清理帧缓冲，避免连接与定时器泄漏
+      discardBufferedText()
       abortRef.current?.abort()
       abortRef.current = null
     }
-  }, [])
+  }, [discardBufferedText])
 
   const stream = useCallback(async (
     generatorFn: GeneratorFn,
@@ -341,6 +452,7 @@ export function useLocalSSE() {
       abortRef.current.abort()
       abortRef.current = null
     }
+    discardBufferedText()
 
     const controller = new AbortController()
     abortRef.current = controller
@@ -358,12 +470,9 @@ export function useLocalSSE() {
         if (controller.signal.aborted || !mountedRef.current) break
 
         if (isTextChunk(chunk.event)) {
-          setOutput((prev) => prev + chunk.data)
-          if (!lastEventIsTextRef.current) {
-            lastEventIsTextRef.current = true
-            setLastEventIsText(true)
-          }
+          enqueueTextDelta(chunk.data)
         } else {
+          flushBufferedText()
           if (lastEventIsTextRef.current) {
             lastEventIsTextRef.current = false
             setLastEventIsText(false)
@@ -381,10 +490,15 @@ export function useLocalSSE() {
       }
 
       if (!controller.signal.aborted && mountedRef.current) {
+        flushBufferedText()
         onDone?.()
       }
     } catch (err) {
-      if (controller.signal.aborted || isAbortError(err)) return
+      if (controller.signal.aborted || isAbortError(err)) {
+        discardBufferedText()
+        return
+      }
+      flushBufferedText()
       const error = err instanceof Error ? err : new Error(String(err))
       const durationMs = Math.max(
         0,
@@ -407,15 +521,17 @@ export function useLocalSSE() {
       throw error
     } finally {
       if (abortRef.current === controller) {
+        flushBufferedText()
         abortRef.current = null
         if (mountedRef.current) {
           setIsStreaming(false)
         }
       }
     }
-  }, [])
+  }, [discardBufferedText, enqueueTextDelta, flushBufferedText])
 
   const cancel = useCallback(() => {
+    flushBufferedText()
     if (abortRef.current) {
       abortRef.current.abort()
       abortRef.current = null
@@ -423,9 +539,10 @@ export function useLocalSSE() {
     if (mountedRef.current) {
       setIsStreaming(false)
     }
-  }, [])
+  }, [flushBufferedText])
 
   const reset = useCallback(() => {
+    discardBufferedText()
     if (abortRef.current) {
       abortRef.current.abort()
       abortRef.current = null
@@ -438,7 +555,7 @@ export function useLocalSSE() {
       setEvents([])
       setSources([])
     }
-  }, [])
+  }, [discardBufferedText])
 
   return { isStreaming, output, events, sources, lastEventIsText, stream, cancel, reset }
 }

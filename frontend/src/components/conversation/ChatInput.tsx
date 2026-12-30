@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { FiCheck, FiChevronDown, FiCpu, FiSend, FiSquare } from 'react-icons/fi'
 import { Button } from '@/components/ui'
@@ -8,6 +8,7 @@ import {
   type SlashCommandOption,
 } from '@/components/ui/SlashCommandMenu'
 import { formatCompactTokens } from './SessionConfigBar'
+import { formatGrantTokens, grantStatusMeta } from '@/api/tokenGrants'
 import type { AiConfig } from '@/types/api'
 import type { CacheEfficiencySummary, ContextUsageSummary } from '@/types/conversation'
 
@@ -36,6 +37,40 @@ function getSelectableModelsForConfig(config: AiConfig): string[] {
   }
   push(config.model)
   return result
+}
+
+/** 统一计算托管赠送配置在触发器与下拉列表中的状态徽章（复用 grantStatusMeta 区分 ACTIVE/EXHAUSTED/EXPIRED/REVOKED） */
+function getManagedGrantBadge(
+  cfg: AiConfig,
+  mode: 'trigger' | 'option' | 'group'
+): { text: string; className: string } | null {
+  if (cfg.sourceType !== 'MANAGED_GRANT') return null
+  const rawStatus = (cfg.grantStatus || '').toUpperCase()
+  const effectiveStatus =
+    rawStatus && rawStatus !== 'ACTIVE'
+      ? rawStatus
+      : cfg.grantRemainingTokens != null && cfg.grantRemainingTokens <= 0
+        ? 'EXHAUSTED'
+        : rawStatus || 'ACTIVE'
+  const meta = grantStatusMeta(effectiveStatus)
+  const toneClass: Record<typeof meta.variant, string> = {
+    sage: 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]',
+    danger: 'bg-[var(--accent-danger-soft)] text-[var(--accent-danger)]',
+    amber: 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]',
+    neutral: 'bg-[var(--surface-subtle)] text-[var(--text-muted)]',
+  }
+  if (effectiveStatus === 'ACTIVE') {
+    if (cfg.grantRemainingTokens == null) return null
+    const remaining = formatGrantTokens(cfg.grantRemainingTokens)
+    const text =
+      mode === 'trigger'
+        ? `余${remaining}`
+        : mode === 'group'
+          ? `赠 · 余${remaining}`
+          : `余 ${remaining}`
+    return { text, className: toneClass.sage }
+  }
+  return { text: meta.label, className: toneClass[meta.variant] }
 }
 
 /** 格式化输入框底栏触发器用的精简模型名（去冗保持克制） */
@@ -85,7 +120,7 @@ export interface ChatInputProps {
 /**
  * 底部自适应多行对话输入框（极简无框底栏：左侧轻模型切换、右侧迷你环形上下文与会话缓存效率浮层 + 发送按钮）
  */
-export function ChatInput({
+export const ChatInput = memo(function ChatInput({
   value,
   isStreaming,
   disabled = false,
@@ -125,6 +160,7 @@ export function ChatInput({
     [activeAiConfigId, selectableAiConfigs]
   )
   const effectiveActiveModel = (activeAiModel || '').trim() || (activeAiConfig?.model || '').trim()
+  const activeGrantBadge = activeAiConfig ? getManagedGrantBadge(activeAiConfig, 'trigger') : null
 
   useEffect(() => {
     if (!modelMenuOpen && !telemetryPinned) return
@@ -273,7 +309,10 @@ export function ChatInput({
             />
           )}
 
-          <div className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 pt-2 pb-1.5 shadow-[var(--shadow-card)] focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/15 transition-all">
+          <div
+            data-tour="conversation-composer"
+            className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-card)] px-3 pt-2 pb-1.5 shadow-[var(--shadow-card)] focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/15 transition-all"
+          >
             <textarea
               ref={textareaRef}
               rows={1}
@@ -333,6 +372,13 @@ export function ChatInput({
                             ? formatCompactModelName(activeAiConfig, effectiveActiveModel)
                             : '选择模型'}
                       </span>
+                      {activeGrantBadge && (
+                        <span
+                          className={`shrink-0 px-1 py-0.2 rounded text-[10px] font-mono tabular-nums ${activeGrantBadge.className}`}
+                        >
+                          {activeGrantBadge.text}
+                        </span>
+                      )}
                       <FiChevronDown
                         className={`w-3 h-3 shrink-0 opacity-70 transition-transform duration-150 ${
                           modelMenuOpen ? 'rotate-180' : ''
@@ -358,6 +404,7 @@ export function ChatInput({
                             if (!hasMultiModelConfig) {
                               const selected = cfg.id === activeAiConfigId
                               const label = formatAiConfigLabel(cfg)
+                              const optionBadge = getManagedGrantBadge(cfg, 'option')
                               return (
                                 <button
                                   key={cfg.id}
@@ -375,14 +422,24 @@ export function ChatInput({
                                   }`}
                                 >
                                   <span className="truncate">{label}</span>
-                                  {selected && (
-                                    <FiCheck className="w-3.5 h-3.5 shrink-0 text-[var(--accent-primary)]" />
-                                  )}
+                                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                                    {optionBadge && (
+                                      <span
+                                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded tabular-nums ${optionBadge.className}`}
+                                      >
+                                        {optionBadge.text}
+                                      </span>
+                                    )}
+                                    {selected && (
+                                      <FiCheck className="w-3.5 h-3.5 shrink-0 text-[var(--accent-primary)]" />
+                                    )}
+                                  </span>
                                 </button>
                               )
                             }
 
                             const groupTitle = (cfg.name || '').trim() || cfg.provider
+                            const groupBadge = getManagedGrantBadge(cfg, 'group')
                             return (
                               <div
                                 key={cfg.id}
@@ -396,11 +453,20 @@ export function ChatInput({
                                   <span className="text-[10.5px] font-medium text-[var(--text-muted)] truncate">
                                     {groupTitle}
                                   </span>
-                                  {cfgModels.length > 1 && (
-                                    <span className="text-[10px] font-mono tabular-nums text-[var(--text-muted)]/80 shrink-0">
-                                      {cfgModels.length}
-                                    </span>
-                                  )}
+                                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                                    {groupBadge && (
+                                      <span
+                                        className={`text-[10px] font-mono px-1.5 py-0.2 rounded tabular-nums ${groupBadge.className}`}
+                                      >
+                                        {groupBadge.text}
+                                      </span>
+                                    )}
+                                    {cfgModels.length > 1 && (
+                                      <span className="text-[10px] font-mono tabular-nums text-[var(--text-muted)]/80">
+                                        {cfgModels.length}
+                                      </span>
+                                    )}
+                                  </span>
                                 </div>
                                 <div className="space-y-0.5">
                                   {cfgModels.map((modelId) => {
@@ -682,4 +748,4 @@ export function ChatInput({
       </div>
     </div>
   )
-}
+})

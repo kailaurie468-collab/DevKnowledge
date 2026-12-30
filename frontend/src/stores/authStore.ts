@@ -32,12 +32,18 @@ interface AuthState {
   loadProfile: () => Promise<void>
 }
 
+/** 模块级单飞 Promise 与会话纪元，避免多处挂载并发重复请求 /api/user/profile 及登出竞态回写 */
+let inFlightProfilePromise: Promise<void> | null = null
+let authSessionVersion = 0
+
 export const useAuthStore = create<AuthState>((set) => ({
   user: null,
   isAuthenticated: !!tokenStore.get('accessToken'),
   isLoading: false,
 
   login: async (email, password, remember = false) => {
+    authSessionVersion += 1
+    inFlightProfilePromise = null
     const res = await authApi.login({ email, password })
     tokenStore.set('accessToken', res.accessToken, remember)
     tokenStore.set('refreshToken', res.refreshToken, remember)
@@ -47,6 +53,8 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   register: async (email, password, displayName) => {
+    authSessionVersion += 1
+    inFlightProfilePromise = null
     const res = await authApi.register({ email, password, displayName })
     // 注册默认记住（和登录行为一致）
     tokenStore.set('accessToken', res.accessToken, true)
@@ -57,29 +65,46 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   logout: () => {
+    authSessionVersion += 1
+    inFlightProfilePromise = null
     tokenStore.remove('accessToken')
     tokenStore.remove('refreshToken')
-    set({ user: null, isAuthenticated: false })
+    set({ user: null, isAuthenticated: false, isLoading: false })
   },
 
-  loadProfile: async () => {
-    set({ isLoading: true })
-    try {
-      const user = await authApi.getProfile()
-      set({ user, isAuthenticated: true })
-    } catch {
-      tokenStore.remove('accessToken')
-      tokenStore.remove('refreshToken')
-      set({ user: null, isAuthenticated: false })
-    } finally {
-      set({ isLoading: false })
+  loadProfile: () => {
+    if (inFlightProfilePromise) {
+      return inFlightProfilePromise
     }
+    const version = authSessionVersion
+    set({ isLoading: true })
+    const request = (async () => {
+      try {
+        const user = await authApi.getProfile()
+        if (version !== authSessionVersion) return
+        set({ user, isAuthenticated: true })
+      } catch {
+        if (version !== authSessionVersion) return
+        tokenStore.remove('accessToken')
+        tokenStore.remove('refreshToken')
+        set({ user: null, isAuthenticated: false })
+      } finally {
+        if (version === authSessionVersion) {
+          inFlightProfilePromise = null
+          set({ isLoading: false })
+        }
+      }
+    })()
+    inFlightProfilePromise = request
+    return request
   },
 }))
 
 // 订阅底层 ApiClient 派发的会话过期事件，确保内存登录态与存储同步清理
 if (typeof window !== 'undefined') {
   window.addEventListener('auth-session-expired', () => {
+    authSessionVersion += 1
+    inFlightProfilePromise = null
     tokenStore.remove('accessToken')
     tokenStore.remove('refreshToken')
     useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false })

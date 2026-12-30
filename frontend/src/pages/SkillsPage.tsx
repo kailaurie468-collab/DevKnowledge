@@ -28,8 +28,8 @@ import {
   Button,
   Card,
   ConfirmDialog,
-  MarkdownView,
 } from '@/components/ui'
+import { MarkdownView } from '@/components/ui/MarkdownView'
 import { SKILL_CATEGORIES } from '@/types/skills'
 import type {
   CreateSkillRequest,
@@ -78,7 +78,7 @@ function extractSavedSkillId(raw: string): string | null {
 }
 
 export function SkillsPage() {
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const { notify } = useNotify()
   const navigate = useNavigate()
   const location = useLocation()

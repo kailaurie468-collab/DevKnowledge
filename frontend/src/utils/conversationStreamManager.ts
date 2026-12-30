@@ -4,6 +4,7 @@ import {
   useConversationStore,
   type SessionStreamState,
 } from '@/stores/conversationStore'
+import { emitAiConfigsChanged } from '@/utils/aiConfigEvents'
 import { reportClientError } from '@/utils/errorReporting'
 import type {
   ConversationStreamMetadata,
@@ -22,6 +23,84 @@ type StreamGeneratorFn = (signal: AbortSignal) => AsyncGenerator<SSEChunk>
  */
 const activeSessionControllers = new Map<string, AbortController>()
 
+interface PendingTextBuffer {
+  buffer: string
+  rafId: number | null
+  timerId: ReturnType<typeof setTimeout> | null
+  startEpoch: number
+}
+
+/** 按 sessionId 隔离的流式文本帧合并缓冲区（按动画帧合批写入 Zustand，避免逐 Token 全树重渲染） */
+const pendingTextBuffers = new Map<string, PendingTextBuffer>()
+
+function cancelScheduledTextFlush(entry: PendingTextBuffer): void {
+  if (
+    entry.rafId !== null &&
+    typeof window !== 'undefined' &&
+    typeof window.cancelAnimationFrame === 'function'
+  ) {
+    window.cancelAnimationFrame(entry.rafId)
+    entry.rafId = null
+  }
+  if (entry.timerId !== null) {
+    clearTimeout(entry.timerId)
+    entry.timerId = null
+  }
+}
+
+function flushSessionTextBuffer(sessionId: string): void {
+  const entry = pendingTextBuffers.get(sessionId)
+  if (!entry) return
+  cancelScheduledTextFlush(entry)
+  pendingTextBuffers.delete(sessionId)
+  const buffered = entry.buffer
+  if (!buffered) return
+  const store = useConversationStore.getState()
+  if (store.storeEpoch !== entry.startEpoch) return
+  store.updateSessionStream(sessionId, (prev) => ({
+    ...prev,
+    output: prev.output + buffered,
+    lastEventIsText: true,
+  }))
+}
+
+function discardSessionTextBuffer(sessionId: string): void {
+  const entry = pendingTextBuffers.get(sessionId)
+  if (!entry) return
+  cancelScheduledTextFlush(entry)
+  pendingTextBuffers.delete(sessionId)
+}
+
+function discardAllSessionTextBuffers(): void {
+  for (const entry of pendingTextBuffers.values()) {
+    cancelScheduledTextFlush(entry)
+  }
+  pendingTextBuffers.clear()
+}
+
+function enqueueSessionTextDelta(sessionId: string, delta: string, startEpoch: number): void {
+  if (!delta) return
+  let entry = pendingTextBuffers.get(sessionId)
+  if (!entry) {
+    entry = { buffer: delta, rafId: null, timerId: null, startEpoch }
+    pendingTextBuffers.set(sessionId, entry)
+  } else {
+    entry.buffer += delta
+    entry.startEpoch = startEpoch
+  }
+  if (entry.rafId !== null || entry.timerId !== null) return
+
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    entry.rafId = window.requestAnimationFrame(() => {
+      flushSessionTextBuffer(sessionId)
+    })
+  } else {
+    entry.timerId = setTimeout(() => {
+      flushSessionTextBuffer(sessionId)
+    }, 16)
+  }
+}
+
 function isTextChunk(event: string): boolean {
   return event === 'text' || event === 'message'
 }
@@ -30,6 +109,21 @@ function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false
   const name = (err as { name?: string }).name
   return name === 'AbortError'
+}
+
+const QUOTA_ERROR_PATTERN =
+  /(额度.*(用尽|不足|耗尽|过期|停用|失效)|已用尽|已过期|已停用|托管.*(用尽|过期|停用|失效))/i
+
+function isQuotaError(status?: number, message?: string): boolean {
+  if (status === 402 || status === 403) return true
+  return Boolean(message && QUOTA_ERROR_PATTERN.test(message))
+}
+
+function formatQuotaNotifyMessage(errMsg: string): string {
+  if (errMsg.includes('/settings/ai') || errMsg.includes('AI 设置') || errMsg.includes('切换配置')) {
+    return errMsg
+  }
+  return `${errMsg}，请前往 AI 设置切换其他配置或模型`
 }
 
 export function parseMetadataEvent(raw: string): ConversationStreamMetadata | null {
@@ -105,6 +199,7 @@ export interface StartSendStreamParams {
   generatorFn: StreamGeneratorFn
   notify?: NotifyFn
   onRefreshSessions?: () => void
+  onQuotaError?: (info: { status?: number; message: string }) => void
 }
 
 export interface StartRegenerateStreamParams {
@@ -115,6 +210,7 @@ export interface StartRegenerateStreamParams {
   generatorFn: StreamGeneratorFn
   notify?: NotifyFn
   onRefreshSessions?: () => void
+  onQuotaError?: (info: { status?: number; message: string }) => void
 }
 
 function isStaleRun(sessionId: string, controller: AbortController, startEpoch: number): boolean {
@@ -126,19 +222,19 @@ function isStaleRun(sessionId: string, controller: AbortController, startEpoch: 
 function applyChunkToSessionStream(
   sessionId: string,
   chunk: SSEChunk,
+  startEpoch: number,
   notify?: NotifyFn
 ): void {
-  const store = useConversationStore.getState()
-  const isViewingSession = store.activeSessionId === sessionId
-
   if (isTextChunk(chunk.event)) {
-    store.updateSessionStream(sessionId, (prev) => ({
-      ...prev,
-      output: prev.output + chunk.data,
-      lastEventIsText: true,
-    }))
+    enqueueSessionTextDelta(sessionId, chunk.data, startEpoch)
     return
   }
+
+  // 非文本事件前先同步刷出已缓冲正文，保证事件时序与 lastEventIsText 状态严格一致
+  flushSessionTextBuffer(sessionId)
+
+  const store = useConversationStore.getState()
+  const isViewingSession = store.activeSessionId === sessionId
 
   if (chunk.event === 'sources') {
     const parsedSources = parseSourcesChunk(chunk.data)
@@ -239,6 +335,7 @@ export async function startSendSessionStream(params: StartSendStreamParams): Pro
     generatorFn,
     notify,
     onRefreshSessions,
+    onQuotaError,
   } = params
 
   if (activeSessionControllers.has(sessionId)) {
@@ -267,19 +364,25 @@ export async function startSendSessionStream(params: StartSendStreamParams): Pro
     repairRound,
   }
   const store = useConversationStore.getState()
+  discardSessionTextBuffer(sessionId)
   store.setInterruptedTurn(sessionId, null)
   store.setSessionStream(sessionId, initialState)
 
   try {
     for await (const chunk of generatorFn(controller.signal)) {
       if (isStaleRun(sessionId, controller, startEpoch)) {
+        discardSessionTextBuffer(sessionId)
         controller.abort()
         break
       }
-      applyChunkToSessionStream(sessionId, chunk, notify)
+      applyChunkToSessionStream(sessionId, chunk, startEpoch, notify)
     }
 
-    if (isStaleRun(sessionId, controller, startEpoch)) return
+    if (isStaleRun(sessionId, controller, startEpoch)) {
+      discardSessionTextBuffer(sessionId)
+      return
+    }
+    flushSessionTextBuffer(sessionId)
 
     const latestStore = useConversationStore.getState()
     const finalStream = latestStore.streamsBySession[sessionId]
@@ -314,6 +417,10 @@ export async function startSendSessionStream(params: StartSendStreamParams): Pro
           assistantMessage: interruptedAssistant,
         })
         notify?.(`会话「${sessionTitle || '对话'}」生成中断：${errMsg}`, 'error')
+      }
+      emitAiConfigsChanged()
+      if (isQuotaError(undefined, errMsg)) {
+        onQuotaError?.({ message: errMsg })
       }
       return
     }
@@ -358,8 +465,13 @@ export async function startSendSessionStream(params: StartSendStreamParams): Pro
       )
     }
     onRefreshSessions?.()
+    emitAiConfigsChanged()
   } catch (err) {
-    if (isStaleRun(sessionId, controller, startEpoch) || isAbortError(err)) return
+    if (isStaleRun(sessionId, controller, startEpoch) || isAbortError(err)) {
+      discardSessionTextBuffer(sessionId)
+      return
+    }
+    flushSessionTextBuffer(sessionId)
 
     const error = err instanceof Error ? err : new Error(String(err))
     const errMsg = error.message || '发送消息失败，请稍后重试'
@@ -368,20 +480,28 @@ export async function startSendSessionStream(params: StartSendStreamParams): Pro
       Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
     )
     const apiMeta = error instanceof ApiError ? error : null
-    reportClientError({
-      requestId: apiMeta?.requestId,
-      errorSummary: errMsg,
-      errorDetail: error.stack || `SSETransportError: ${errMsg}`,
-      errorType: 'SSETransportError',
-      stage: 'sse',
-      method: apiMeta?.method || 'POST',
-      path: apiMeta?.path || `/api/demo-sessions/${sessionId}/messages`,
-      durationMs,
-    })
+    const quotaBlocked = isQuotaError(apiMeta?.status, errMsg)
+    if (apiMeta?.status !== 402 && apiMeta?.status !== 403 && apiMeta?.status !== 429) {
+      reportClientError({
+        requestId: apiMeta?.requestId,
+        errorSummary: errMsg,
+        errorDetail: error.stack || `SSETransportError: ${errMsg}`,
+        errorType: 'SSETransportError',
+        stage: 'sse',
+        method: apiMeta?.method || 'POST',
+        path: apiMeta?.path || `/api/demo-sessions/${sessionId}/messages`,
+        durationMs,
+      })
+    }
 
     const latestStore = useConversationStore.getState()
     const currentStream = latestStore.streamsBySession[sessionId]
     latestStore.clearSessionStream(sessionId)
+
+    if (quotaBlocked) {
+      emitAiConfigsChanged()
+      onQuotaError?.({ status: apiMeta?.status, message: errMsg })
+    }
 
     if (currentStream && !currentStream.hadError) {
       const interruptedAssistant: DemoMessage = {
@@ -400,7 +520,7 @@ export async function startSendSessionStream(params: StartSendStreamParams): Pro
         createdAt: new Date().toISOString(),
       }
       if (latestStore.activeSessionId === sessionId) {
-        notify?.(errMsg, 'error')
+        notify?.(quotaBlocked ? formatQuotaNotifyMessage(errMsg) : errMsg, 'error')
         const toAppend: DemoMessage[] = []
         if (currentStream.pendingUserMessage) toAppend.push(currentStream.pendingUserMessage)
         toAppend.push(interruptedAssistant)
@@ -414,6 +534,7 @@ export async function startSendSessionStream(params: StartSendStreamParams): Pro
       }
     }
   } finally {
+    discardSessionTextBuffer(sessionId)
     if (activeSessionControllers.get(sessionId) === controller) {
       activeSessionControllers.delete(sessionId)
     }
@@ -435,6 +556,7 @@ export async function startRegenerateSessionStream(
     generatorFn,
     notify,
     onRefreshSessions,
+    onQuotaError,
   } = params
 
   if (activeSessionControllers.has(sessionId)) {
@@ -461,18 +583,24 @@ export async function startRegenerateSessionStream(
     hadError: false,
     errorMsg: null,
   }
+  discardSessionTextBuffer(sessionId)
   useConversationStore.getState().setSessionStream(sessionId, initialState)
 
   try {
     for await (const chunk of generatorFn(controller.signal)) {
       if (isStaleRun(sessionId, controller, startEpoch)) {
+        discardSessionTextBuffer(sessionId)
         controller.abort()
         break
       }
-      applyChunkToSessionStream(sessionId, chunk, notify)
+      applyChunkToSessionStream(sessionId, chunk, startEpoch, notify)
     }
 
-    if (isStaleRun(sessionId, controller, startEpoch)) return
+    if (isStaleRun(sessionId, controller, startEpoch)) {
+      discardSessionTextBuffer(sessionId)
+      return
+    }
+    flushSessionTextBuffer(sessionId)
 
     const latestStore = useConversationStore.getState()
     const finalStream = latestStore.streamsBySession[sessionId]
@@ -484,6 +612,10 @@ export async function startRegenerateSessionStream(
     if (finalStream.hadError) {
       if (latestStore.activeSessionId !== sessionId && finalStream.errorMsg) {
         notify?.(`会话「${sessionTitle || '对话'}」重新生成失败：${finalStream.errorMsg}`, 'error')
+      }
+      emitAiConfigsChanged()
+      if (finalStream.errorMsg && isQuotaError(undefined, finalStream.errorMsg)) {
+        onQuotaError?.({ message: finalStream.errorMsg })
       }
       return
     }
@@ -510,8 +642,13 @@ export async function startRegenerateSessionStream(
     }
 
     onRefreshSessions?.()
+    emitAiConfigsChanged()
   } catch (err) {
-    if (isStaleRun(sessionId, controller, startEpoch) || isAbortError(err)) return
+    if (isStaleRun(sessionId, controller, startEpoch) || isAbortError(err)) {
+      discardSessionTextBuffer(sessionId)
+      return
+    }
+    flushSessionTextBuffer(sessionId)
 
     const error = err instanceof Error ? err : new Error(String(err))
     const errMsg = error.message || '重新生成失败，已保留原回答'
@@ -520,24 +657,33 @@ export async function startRegenerateSessionStream(
       Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
     )
     const apiMeta = error instanceof ApiError ? error : null
-    reportClientError({
-      requestId: apiMeta?.requestId,
-      errorSummary: errMsg,
-      errorDetail: error.stack || `SSETransportError: ${errMsg}`,
-      errorType: 'SSETransportError',
-      stage: 'sse',
-      method: apiMeta?.method || 'POST',
-      path: apiMeta?.path || `/api/demo-sessions/${sessionId}/messages/${targetMessage.id}/regenerate`,
-      durationMs,
-    })
+    const quotaBlocked = isQuotaError(apiMeta?.status, errMsg)
+    if (apiMeta?.status !== 402 && apiMeta?.status !== 403 && apiMeta?.status !== 429) {
+      reportClientError({
+        requestId: apiMeta?.requestId,
+        errorSummary: errMsg,
+        errorDetail: error.stack || `SSETransportError: ${errMsg}`,
+        errorType: 'SSETransportError',
+        stage: 'sse',
+        method: apiMeta?.method || 'POST',
+        path: apiMeta?.path || `/api/demo-sessions/${sessionId}/messages/${targetMessage.id}/regenerate`,
+        durationMs,
+      })
+    }
+
+    if (quotaBlocked) {
+      emitAiConfigsChanged()
+      onQuotaError?.({ status: apiMeta?.status, message: errMsg })
+    }
 
     const latestStore = useConversationStore.getState()
     if (latestStore.activeSessionId === sessionId) {
-      notify?.(errMsg, 'error')
+      notify?.(quotaBlocked ? formatQuotaNotifyMessage(errMsg) : errMsg, 'error')
     } else {
       notify?.(`会话「${sessionTitle || '对话'}」重新生成失败，已保留原回答`, 'error')
     }
   } finally {
+    discardSessionTextBuffer(sessionId)
     if (activeSessionControllers.get(sessionId) === controller) {
       activeSessionControllers.delete(sessionId)
     }
@@ -549,6 +695,9 @@ export async function startRegenerateSessionStream(
 
 /** 用户手动点击「停止生成」：中止指定会话流，send 模式保留已输出的半成品，regenerate 保留原回答 */
 export function stopSessionStream(sessionId: string, notify?: NotifyFn): void {
+  // 停止前先同步刷出已缓冲正文，确保截断保留的半成品一字不丢
+  flushSessionTextBuffer(sessionId)
+
   const store = useConversationStore.getState()
   const stream = store.streamsBySession[sessionId]
   const controller = activeSessionControllers.get(sessionId)
@@ -591,6 +740,7 @@ export function stopSessionStream(sessionId: string, notify?: NotifyFn): void {
 
 /** 删除正在生成的会话时静默中止并清理 */
 export function abortSessionStreamSilently(sessionId: string): void {
+  discardSessionTextBuffer(sessionId)
   const controller = activeSessionControllers.get(sessionId)
   if (controller) {
     activeSessionControllers.delete(sessionId)
@@ -603,6 +753,7 @@ export function abortSessionStreamSilently(sessionId: string): void {
 
 /** 退出登录或全局重置时中止全部后台会话流 */
 export function abortAllSessionStreams(): void {
+  discardAllSessionTextBuffers()
   for (const controller of activeSessionControllers.values()) {
     controller.abort()
   }

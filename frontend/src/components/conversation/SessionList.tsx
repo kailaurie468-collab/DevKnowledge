@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   FiCheck,
   FiChevronLeft,
@@ -61,7 +61,7 @@ function getTurnCount(messageCount?: number): number {
 /**
  * 左侧会话列表栏（桌面端支持 260px / 52px 左右折叠展开，移动端可折叠抽屉）
  */
-export function SessionList({
+export const SessionList = memo(function SessionList({
   sessions,
   activeSessionId,
   streamingSessionIds = [],
@@ -458,4 +458,4 @@ export function SessionList({
       )}
     </>
   )
-}
+})

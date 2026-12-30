@@ -37,6 +37,7 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:8080',
         changeOrigin: true,
+        ws: true,
         // 禁用代理超时与 SSE 压缩缓冲，防止长思考/多轮流式输出被 Vite 开发代理静默中断或攒包卡死
         timeout: 0,
         proxyTimeout: 0,

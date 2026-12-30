@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
-import { FiArrowUpRight, FiMessageSquare } from 'react-icons/fi'
+import { FiAlertTriangle, FiArrowUpRight, FiMessageSquare, FiX } from 'react-icons/fi'
+import { useShallow } from 'zustand/react/shallow'
 import { conversationsApi } from '@/api/conversations'
 import { kbApi } from '@/api/kb'
 import { settingsApi } from '@/api/settings'
@@ -19,6 +20,7 @@ import { SessionList } from '@/components/conversation/SessionList'
 import { useAuthStore } from '@/stores/authStore'
 import { useConversationStore } from '@/stores/conversationStore'
 import { useNotify } from '@/stores/notify'
+import { onAiConfigsChanged } from '@/utils/aiConfigEvents'
 import { MAX_AUTO_REPAIR_ROUNDS } from '@/utils/codeExtract'
 import {
   abortAllSessionStreams,
@@ -29,6 +31,7 @@ import {
 } from '@/utils/conversationStreamManager'
 import type { AiConfig, KnowledgeBase } from '@/types/api'
 import type {
+  ContextUsageSummary,
   DemoMessage,
   DemoSession,
   RetrievalSource,
@@ -65,7 +68,7 @@ function pickModelFromConfig(cfg: AiConfig, preferred?: string | null): string {
  * - 支持多会话后台并行流式生成，切换会话或离开页面不中断生成，并在会话列表实时展示生成中状态。
  */
 export function ConversationPage() {
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const { notify } = useNotify()
   const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -82,10 +85,23 @@ export function ConversationPage() {
   const contextUsage = useConversationStore((s) => s.contextUsage)
   const cacheEfficiency = useConversationStore((s) => s.cacheEfficiency)
   const messagesLoading = useConversationStore((s) => s.messagesLoading)
-  const streamsBySession = useConversationStore((s) => s.streamsBySession)
-  const interruptedBySession = useConversationStore((s) => s.interruptedBySession)
+  // 窄化订阅：仅订阅当前会话流与浅比较的流式会话 ID 列表，避免后台其他会话吐字触发整页重渲染
+  const streamingSessionIds = useConversationStore(
+    useShallow((s) => Object.keys(s.streamsBySession))
+  )
+  const activeStream = useConversationStore((s) =>
+    s.activeSessionId ? s.streamsBySession[s.activeSessionId] ?? null : null
+  )
+  const activeInterrupted = useConversationStore((s) =>
+    s.activeSessionId ? s.interruptedBySession[s.activeSessionId] ?? null : null
+  )
 
   const [inputValue, setInputValue] = useState('')
+  const inputValueRef = useRef('')
+  const handleInputChange = useCallback((nextVal: string) => {
+    inputValueRef.current = nextVal
+    setInputValue(nextVal)
+  }, [])
   const [kbs, setKbs] = useState<KnowledgeBase[]>([])
   const [aiConfigs, setAiConfigs] = useState<AiConfig[]>([])
   const [aiConfigsLoaded, setAiConfigsLoaded] = useState(false)
@@ -108,16 +124,16 @@ export function ConversationPage() {
   })
   const [deleteTarget, setDeleteTarget] = useState<DemoSession | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [quotaGuideMessage, setQuotaGuideMessage] = useState<string | null>(null)
 
-  // 当前正在浏览的会话对应的流式状态与中断快照（其他会话在后台并行不受影响）
-  const streamingSessionIds = useMemo(() => Object.keys(streamsBySession), [streamsBySession])
-  const activeStream = activeSessionId ? streamsBySession[activeSessionId] ?? null : null
-  const activeInterrupted = activeSessionId ? interruptedBySession[activeSessionId] ?? null : null
   const isStreaming = Boolean(activeStream)
+  const activeStreamMode = activeStream?.mode ?? null
+  const pendingUserMessage = activeStream?.pendingUserMessage ?? null
   const regeneratingMessageId =
-    activeStream?.mode === 'regenerate' ? activeStream.targetMessageId : null
+    activeStreamMode === 'regenerate' ? activeStream?.targetMessageId ?? null : null
 
   // 组合 DB 持久化消息 + 本地未落库的中断半成品 + 当前进行中 send 模式的乐观用户消息
+  // 依赖收窄至 mode 与 pendingUserMessage，流式吐字期间不再重复生成新数组
   const displayedMessages = useMemo(() => {
     const result: DemoMessage[] = [...messages]
     const seenIds = new Set(result.map((m) => m.id))
@@ -133,15 +149,15 @@ export function ConversationPage() {
       seenIds.add(activeInterrupted.assistantMessage.id)
     }
     if (
-      activeStream?.mode === 'send' &&
-      activeStream.pendingUserMessage &&
-      !seenIds.has(activeStream.pendingUserMessage.id)
+      activeStreamMode === 'send' &&
+      pendingUserMessage &&
+      !seenIds.has(pendingUserMessage.id)
     ) {
-      result.push(activeStream.pendingUserMessage)
-      seenIds.add(activeStream.pendingUserMessage.id)
+      result.push(pendingUserMessage)
+      seenIds.add(pendingUserMessage.id)
     }
     return result
-  }, [activeInterrupted, activeStream, messages])
+  }, [activeInterrupted, activeStreamMode, messages, pendingUserMessage])
 
   // 滚动容器、最新提问锚点与智能贴底
   const scrollContainerRef = useRef<HTMLDivElement>(null)
@@ -278,6 +294,27 @@ export function ConversationPage() {
     [applySessionConfigToLocal, isAuthenticated, notify, searchParams, setSearchParams]
   )
 
+  const refreshAiConfigsSilently = useCallback(() => {
+    if (!isAuthenticated) return
+    settingsApi
+      .getAllConfigs()
+      .then((list) => {
+        setAiConfigs((list || []).filter((item) => Boolean(item.id)))
+        setAiConfigsLoaded(true)
+      })
+      .catch(() => {
+        setAiConfigsLoaded(true)
+      })
+  }, [isAuthenticated])
+
+  // 监听跨组件 AI 配置变更（信封领取托管额度、导入 Key、每轮流结束或额度拦截后自动刷新余额）
+  useEffect(() => {
+    if (!isAuthenticated) return
+    return onAiConfigsChanged(() => {
+      refreshAiConfigsSilently()
+    })
+  }, [isAuthenticated, refreshAiConfigsSilently])
+
   // 未登录时清理所有后台流与残留状态，且绝不发任何 401 请求
   useEffect(() => {
     if (!isAuthenticated) {
@@ -288,6 +325,7 @@ export function ConversationPage() {
       setAiConfigs([])
       setAiConfigsLoaded(false)
       setDraftAiSelection(null)
+      setQuotaGuideMessage(null)
       return
     }
 
@@ -299,15 +337,7 @@ export function ConversationPage() {
       .then((list) => setKbs(list || []))
       .catch(() => {})
 
-    settingsApi
-      .getAllConfigs()
-      .then((list) => {
-        setAiConfigs((list || []).filter((item) => Boolean(item.id)))
-        setAiConfigsLoaded(true)
-      })
-      .catch(() => {
-        setAiConfigsLoaded(true)
-      })
+    refreshAiConfigsSilently()
 
     const targetSessionId =
       searchParams.get('sessionId')?.trim() || useConversationStore.getState().activeSessionId
@@ -318,7 +348,7 @@ export function ConversationPage() {
         void loadSessionDetail(pageData.records[0].id, false)
       }
     })
-  }, [isAuthenticated, loadSessionDetail, loadSessions, searchParams])
+  }, [isAuthenticated, loadSessionDetail, loadSessions, refreshAiConfigsSilently, searchParams])
 
   // 进入/切换会话加载完成后，首帧绘制前即定位到最新一轮（长回复对齐最新 query 顶部，一屏内贴底）
   useLayoutEffect(() => {
@@ -377,6 +407,7 @@ export function ConversationPage() {
   const handleSelectSession = useCallback(
     (session: DemoSession) => {
       if (session.id === activeSessionId) return
+      setQuotaGuideMessage(null)
       void loadSessionDetail(session.id, true)
     },
     [activeSessionId, loadSessionDetail]
@@ -512,46 +543,55 @@ export function ConversationPage() {
     [activeSessionId, notify]
   )
 
-  const handleChangeRetrievalSource = (nextSource: RetrievalSource) => {
-    setRetrievalSource(nextSource)
-    let nextKbId = kbId
-    if (nextSource === 'auto') {
-      // 切回智能分流时清空先前绑定的知识库与 CAG，回到纯粹智能分流（用户仍可在下拉框中手动指定默认知识库）
-      nextKbId = ''
-      if (kbId) setKbId('')
-    } else if (nextSource === 'rag' && !nextKbId && kbs.length > 0) {
-      nextKbId = kbs[0].id
+  const handleChangeRetrievalSource = useCallback(
+    (nextSource: RetrievalSource) => {
+      setRetrievalSource(nextSource)
+      let nextKbId = kbId
+      if (nextSource === 'auto') {
+        // 切回智能分流时清空先前绑定的知识库与 CAG，回到纯粹智能分流（用户仍可在下拉框中手动指定默认知识库）
+        nextKbId = ''
+        if (kbId) setKbId('')
+      } else if (nextSource === 'rag' && !nextKbId && kbs.length > 0) {
+        nextKbId = kbs[0].id
+        setKbId(nextKbId)
+      }
+      const nextKb = kbs.find((item) => item.id === nextKbId) || null
+      const keepCag =
+        nextSource === 'rag' &&
+        Boolean(nextKbId) &&
+        getCagAvailability(nextKb).allowed &&
+        cagMode
+      if (!keepCag && cagMode) setCagMode(false)
+      void persistSessionPatch({
+        retrievalSource: nextSource,
+        ...(nextSource === 'rag' || nextSource === 'auto' ? { kbId: nextKbId || null } : {}),
+        ...(!keepCag && cagMode ? { cagMode: false } : {}),
+      })
+    },
+    [cagMode, kbId, kbs, persistSessionPatch]
+  )
+
+  const handleChangeKbId = useCallback(
+    (nextKbId: string) => {
       setKbId(nextKbId)
-    }
-    const nextKb = kbs.find((item) => item.id === nextKbId) || null
-    const keepCag =
-      nextSource === 'rag' &&
-      Boolean(nextKbId) &&
-      getCagAvailability(nextKb).allowed &&
-      cagMode
-    if (!keepCag && cagMode) setCagMode(false)
-    void persistSessionPatch({
-      retrievalSource: nextSource,
-      ...(nextSource === 'rag' || nextSource === 'auto' ? { kbId: nextKbId || null } : {}),
-      ...(!keepCag && cagMode ? { cagMode: false } : {}),
-    })
-  }
+      const nextKb = kbs.find((item) => item.id === nextKbId) || null
+      const keepCag = Boolean(nextKbId) && getCagAvailability(nextKb).allowed && cagMode
+      if (!keepCag && cagMode) setCagMode(false)
+      void persistSessionPatch({
+        kbId: nextKbId || null,
+        ...(!keepCag && cagMode ? { cagMode: false } : {}),
+      })
+    },
+    [cagMode, kbs, persistSessionPatch]
+  )
 
-  const handleChangeKbId = (nextKbId: string) => {
-    setKbId(nextKbId)
-    const nextKb = kbs.find((item) => item.id === nextKbId) || null
-    const keepCag = Boolean(nextKbId) && getCagAvailability(nextKb).allowed && cagMode
-    if (!keepCag && cagMode) setCagMode(false)
-    void persistSessionPatch({
-      kbId: nextKbId || null,
-      ...(!keepCag && cagMode ? { cagMode: false } : {}),
-    })
-  }
-
-  const handleChangeTopK = (nextTopK: number) => {
-    setTopK(nextTopK)
-    void persistSessionPatch({ topK: nextTopK })
-  }
+  const handleChangeTopK = useCallback(
+    (nextTopK: number) => {
+      setTopK(nextTopK)
+      void persistSessionPatch({ topK: nextTopK })
+    },
+    [persistSessionPatch]
+  )
 
   // 会话级模型切换：仅绑定当前会话（绝不改写设置页全局默认与 Demo 生成模型）
   const handleChangeAiConfig = useCallback(
@@ -570,6 +610,7 @@ export function ConversationPage() {
 
       if (!activeSessionId) {
         setDraftAiSelection({ configId: nextConfigId, model: resolvedModel })
+        setQuotaGuideMessage(null)
         notify(
           target
             ? `已为新会话选定模型「${formatAiConfigLabel(target, resolvedModel)}」`
@@ -586,6 +627,7 @@ export function ConversationPage() {
           aiConfigId: nextConfigId,
           aiModel: resolvedModel || null,
         })
+        setQuotaGuideMessage(null)
         useConversationStore.getState().upsertSession(updated, false)
         notify(
           target
@@ -593,15 +635,28 @@ export function ConversationPage() {
             : '当前会话已切换 AI 模型',
           'success'
         )
-        // 切换模型后静默刷新当前会话的上下文窗口与输入预算（不触发 loading 闪烁或重置滚动条）
-        conversationsApi
-          .getSession(targetSessionId)
-          .then((detail) => {
-            if (useConversationStore.getState().activeSessionId === targetSessionId) {
-              useConversationStore.getState().setContextUsage(detail.contextUsage ?? null)
-            }
-          })
-          .catch(() => {})
+        // 若 PATCH 响应已携带 contextUsage 则直接复用；否则仅在当前会话已有消息或上下文指标时静默刷新窗口预算
+        const patchedUsage = (
+          updated as DemoSession & { contextUsage?: ContextUsageSummary | null }
+        ).contextUsage
+        const latestState = useConversationStore.getState()
+        if (patchedUsage !== undefined) {
+          if (latestState.activeSessionId === targetSessionId) {
+            latestState.setContextUsage(patchedUsage ?? null)
+          }
+        } else if (
+          latestState.activeSessionId === targetSessionId &&
+          (latestState.contextUsage !== null || latestState.messages.length > 0)
+        ) {
+          conversationsApi
+            .getSession(targetSessionId)
+            .then((detail) => {
+              if (useConversationStore.getState().activeSessionId === targetSessionId) {
+                useConversationStore.getState().setContextUsage(detail.contextUsage ?? null)
+              }
+            })
+            .catch(() => {})
+        }
       } catch (err) {
         notify(err instanceof Error ? err.message : '切换会话模型失败', 'error')
       } finally {
@@ -619,15 +674,18 @@ export function ConversationPage() {
     ]
   )
 
-  const handleChangeCagMode = (nextCagMode: boolean) => {
-    if (nextCagMode && !cagAvailability.allowed) return
-    setCagMode(nextCagMode)
-    void persistSessionPatch({ cagMode: nextCagMode })
-  }
+  const handleChangeCagMode = useCallback(
+    (nextCagMode: boolean) => {
+      if (nextCagMode && !cagAvailability.allowed) return
+      setCagMode(nextCagMode)
+      void persistSessionPatch({ cagMode: nextCagMode })
+    },
+    [cagAvailability.allowed, persistSessionPatch]
+  )
 
   const handleSend = useCallback(
     async (explicitPrompt?: string, options?: { repairRound?: number }) => {
-      const prompt = (explicitPrompt ?? inputValue).trim()
+      const prompt = (explicitPrompt ?? inputValueRef.current).trim()
       if (!prompt || isStreaming || !isAuthenticated) return
       const requestedRepairRound = options?.repairRound
       if (
@@ -643,11 +701,12 @@ export function ConversationPage() {
       }
 
       if (explicitPrompt === undefined) {
+        inputValueRef.current = ''
         setInputValue('')
       }
 
       let targetSessionId = activeSessionId
-      let targetSessionTitle = activeSession?.title
+      let targetSessionTitle = useConversationStore.getState().activeSession?.title
 
       if (!targetSessionId) {
         try {
@@ -693,6 +752,7 @@ export function ConversationPage() {
       const requestKbId =
         retrievalSource === 'rag' || retrievalSource === 'auto' ? kbId || undefined : undefined
 
+      setQuotaGuideMessage(null)
       await startSendSessionStream({
         sessionId: targetSessionId,
         sessionTitle: targetSessionTitle,
@@ -708,15 +768,14 @@ export function ConversationPage() {
         }),
         notify,
         onRefreshSessions: () => refreshSessionsSilently(1),
+        onQuotaError: ({ message }) => setQuotaGuideMessage(message),
       })
     },
     [
-      activeSession?.title,
       activeSessionId,
       cancelPendingLocateRaf,
       draftAiSelection,
       effectiveCagMode,
-      inputValue,
       isAuthenticated,
       isStreaming,
       kbId,
@@ -732,31 +791,76 @@ export function ConversationPage() {
   const handleRegenerate = useCallback(
     async (targetMessage: DemoMessage) => {
       if (!activeSessionId || isStreaming || !isAuthenticated) return
-      const msgIndex = messages.findIndex((m) => m.id === targetMessage.id)
+      const storeState = useConversationStore.getState()
+      const currentMessages = storeState.messages
+      const msgIndex = currentMessages.findIndex((m) => m.id === targetMessage.id)
       const prevUserMsg =
-        msgIndex > 0 && messages[msgIndex - 1].role === 'user' ? messages[msgIndex - 1] : null
+        msgIndex > 0 && currentMessages[msgIndex - 1].role === 'user'
+          ? currentMessages[msgIndex - 1]
+          : null
 
+      setQuotaGuideMessage(null)
       await startRegenerateSessionStream({
         sessionId: activeSessionId,
-        sessionTitle: activeSession?.title,
+        sessionTitle: storeState.activeSession?.title,
         targetMessage,
         triggerUserMessageId: prevUserMsg?.id ?? null,
         generatorFn: conversationsApi.regenerateMessage(activeSessionId, targetMessage.id),
         notify,
-        onRefreshSessions: () => refreshSessionsSilently(sessionsPage),
+        onRefreshSessions: () => refreshSessionsSilently(useConversationStore.getState().sessionsPage),
+        onQuotaError: ({ message }) => setQuotaGuideMessage(message),
       })
     },
-    [
-      activeSession?.title,
-      activeSessionId,
-      isAuthenticated,
-      isStreaming,
-      messages,
-      notify,
-      refreshSessionsSilently,
-      sessionsPage,
-    ]
+    [activeSessionId, isAuthenticated, isStreaming, notify, refreshSessionsSilently]
   )
+
+  const handleRegenerateBubble = useCallback(
+    (msg: DemoMessage) => {
+      void handleRegenerate(msg)
+    },
+    [handleRegenerate]
+  )
+
+  const handleRequestRepair = useCallback(
+    ({ prompt: repairPrompt, repairRound }: { prompt: string; repairRound: number }) => {
+      void handleSend(repairPrompt, { repairRound })
+    },
+    [handleSend]
+  )
+
+  const handleCloseMobileSessions = useCallback(() => setMobileSessionsOpen(false), [])
+  const handleOpenMobileSessions = useCallback(() => setMobileSessionsOpen(true), [])
+  const handleKeywordChange = useCallback(
+    (kw: string) => useConversationStore.getState().setSessionsKeyword(kw),
+    []
+  )
+  const handleSearchSessions = useCallback(
+    (kw: string) => {
+      void loadSessions(1, kw)
+    },
+    [loadSessions]
+  )
+  const handlePageChangeSessions = useCallback(
+    (p: number) => {
+      void loadSessions(p)
+    },
+    [loadSessions]
+  )
+  const handleCreateSessionClick = useCallback(() => {
+    void handleCreateSession()
+  }, [handleCreateSession])
+  const handleRequestDeleteSession = useCallback((session: DemoSession) => {
+    setDeleteTarget(session)
+  }, [])
+  const handleChangeAiConfigClick = useCallback(
+    (id: string, modelId?: string) => {
+      void handleChangeAiConfig(id, modelId)
+    },
+    [handleChangeAiConfig]
+  )
+  const handleSendClick = useCallback(() => {
+    void handleSend()
+  }, [handleSend])
 
   const handleRetryInterrupted = useCallback(
     (interruptedMsg: DemoMessage) => {
@@ -857,14 +961,14 @@ export function ConversationPage() {
         mobileOpen={mobileSessionsOpen}
         collapsed={sessionListCollapsed}
         onToggleCollapse={toggleSessionListCollapsed}
-        onCloseMobile={() => setMobileSessionsOpen(false)}
-        onKeywordChange={(kw) => useConversationStore.getState().setSessionsKeyword(kw)}
-        onSearch={(kw) => void loadSessions(1, kw)}
-        onPageChange={(p) => void loadSessions(p)}
+        onCloseMobile={handleCloseMobileSessions}
+        onKeywordChange={handleKeywordChange}
+        onSearch={handleSearchSessions}
+        onPageChange={handlePageChangeSessions}
         onSelect={handleSelectSession}
-        onCreate={() => void handleCreateSession()}
+        onCreate={handleCreateSessionClick}
         onRename={handleRenameSession}
-        onRequestDelete={(session) => setDeleteTarget(session)}
+        onRequestDelete={handleRequestDeleteSession}
       />
 
       {/* 右侧主对话区 */}
@@ -878,7 +982,7 @@ export function ConversationPage() {
           kbs={kbs}
           cagMode={effectiveCagMode}
           disabled={isStreaming}
-          onOpenMobileSessions={() => setMobileSessionsOpen(true)}
+          onOpenMobileSessions={handleOpenMobileSessions}
           onChangeRetrievalSource={handleChangeRetrievalSource}
           onChangeKbId={handleChangeKbId}
           onChangeTopK={handleChangeTopK}
@@ -951,12 +1055,10 @@ export function ConversationPage() {
                         }
                         disableRegenerate={isStreaming}
                         kbId={activeKbIdForFeedback}
-                        onRegenerate={(m) => void handleRegenerate(m)}
+                        onRegenerate={handleRegenerateBubble}
                         onRetryInterrupted={handleRetryInterrupted}
                         onStop={handleStopGeneration}
-                        onRequestRepair={({ prompt: repairPrompt, repairRound }) =>
-                          void handleSend(repairPrompt, { repairRound })
-                        }
+                        onRequestRepair={handleRequestRepair}
                       />
                     </div>
                   )
@@ -979,6 +1081,39 @@ export function ConversationPage() {
           </div>
         </div>
 
+        {/* 402/403 托管额度用尽/过期/停用引导提示条 */}
+        {quotaGuideMessage && (
+          <div
+            role="alert"
+            data-testid="quota-exhausted-guide"
+            className="shrink-0 border-t border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-3.5 sm:px-5 py-2.5"
+          >
+            <div className="max-w-[920px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--accent-amber)]">
+              <div className="flex items-center gap-2 min-w-0">
+                <FiAlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="break-words">{quotaGuideMessage}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Link
+                  to="/settings/ai"
+                  className="inline-flex items-center gap-1 font-medium underline underline-offset-2 hover:opacity-80"
+                >
+                  <span>前往 AI 设置切换配置</span>
+                  <FiArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </Link>
+                <button
+                  type="button"
+                  aria-label="关闭额度提示"
+                  onClick={() => setQuotaGuideMessage(null)}
+                  className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                >
+                  <FiX className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 底部自适应输入框（极简底栏：当前会话模型切换 + 迷你环形上下文与会话总缓存效率） */}
         <ChatInput
           value={inputValue}
@@ -990,9 +1125,9 @@ export function ConversationPage() {
           switchingAiConfig={switchingAiConfig}
           contextUsage={contextUsage}
           cacheEfficiency={cacheEfficiency}
-          onChangeAiConfig={(id, modelId) => void handleChangeAiConfig(id, modelId)}
-          onChange={setInputValue}
-          onSend={() => void handleSend()}
+          onChangeAiConfig={handleChangeAiConfigClick}
+          onChange={handleInputChange}
+          onSend={handleSendClick}
           onStop={handleStopGeneration}
         />
       </section>

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import {
   FiAlertCircle,
@@ -30,9 +30,8 @@ import {
   Button,
   Card,
   ConfirmDialog,
-  MarkdownView,
-  parseFrontmatter,
 } from '@/components/ui'
+import { MarkdownView, parseFrontmatter } from '@/components/ui/MarkdownView'
 import type { BadgeVariant } from '@/components/ui'
 import type {
   WikiFailedDocument,
@@ -40,8 +39,10 @@ import type {
   WikiLintResult,
 } from '@/types/wiki'
 
+import { lazyWithRetry } from '@/utils/lazyWithRetry'
+
 /** 按需懒加载 3D 图谱（避免将 Three.js 930KB 捆绑进 WikiPage 主 chunk） */
-const WikiGraph3D = lazy(() =>
+const WikiGraph3D = lazyWithRetry(() =>
   import('@/components/wiki/WikiGraph3D').then((m) => ({ default: m.WikiGraph3D }))
 )
 
@@ -232,7 +233,7 @@ function GraphLoadingSkeleton() {
 }
 
 export function WikiPage() {
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const { notify } = useNotify()
   const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -262,6 +263,7 @@ export function WikiPage() {
   const [deleting, setDeleting] = useState(false)
 
   const lastLoadedPathRef = useRef<string | null>(null)
+  const graphRequestedRef = useRef(false)
 
   const loadPages = useCallback(async () => {
     try {
@@ -277,6 +279,7 @@ export function WikiPage() {
   }, [])
 
   const loadGraph = useCallback(async () => {
+    graphRequestedRef.current = true
     try {
       setGraphLoading(true)
       const data = await wikiApi.getGraph()
@@ -299,6 +302,7 @@ export function WikiPage() {
 
   useEffect(() => {
     if (!isAuthenticated) {
+      graphRequestedRef.current = false
       setLoading(false)
       setPages([])
       setGraphData(null)
@@ -306,9 +310,15 @@ export function WikiPage() {
       return
     }
     loadPages()
-    loadGraph()
     loadFailedDocs()
-  }, [isAuthenticated, loadFailedDocs, loadGraph, loadPages])
+  }, [isAuthenticated, loadFailedDocs, loadPages])
+
+  // 图谱数据延迟到用户切入 3D 图谱页签且尚未拉取时按需加载
+  useEffect(() => {
+    if (!isAuthenticated || activeTab !== 'graph') return
+    if (graphData !== null || graphRequestedRef.current) return
+    void loadGraph()
+  }, [activeTab, graphData, isAuthenticated, loadGraph])
 
   // 加载指定路径页面内容并同步 URL ?path=
   const openPage = useCallback(
@@ -390,11 +400,15 @@ export function WikiPage() {
     [notify, openPage, pages]
   )
 
-  // 上传成功刷新
+  // 上传成功刷新（仅已打开过图谱时同步刷新，否则失效待切到图谱页签再按需拉取）
   const handleUploadSuccess = useCallback(() => {
     loadPages()
-    loadGraph()
     loadFailedDocs()
+    if (graphRequestedRef.current) {
+      void loadGraph()
+    } else {
+      setGraphData(null)
+    }
   }, [loadFailedDocs, loadGraph, loadPages])
 
   // 深度分析 / 失败文档重试
@@ -407,7 +421,13 @@ export function WikiPage() {
       } else {
         notify(res.message || '深度分析完成', 'success')
       }
-      await Promise.all([loadPages(), loadGraph(), loadFailedDocs()])
+      const tasks: Promise<unknown>[] = [loadPages(), loadFailedDocs()]
+      if (graphRequestedRef.current) {
+        tasks.push(loadGraph())
+      } else {
+        setGraphData(null)
+      }
+      await Promise.all(tasks)
       if (selectedPage) {
         openPage(selectedPage, { pushHistory: false, syncUrl: false, switchToContent: false })
       }
@@ -433,7 +453,13 @@ export function WikiPage() {
           next.delete('path')
           setSearchParams(next, { replace: true })
         }
-        await Promise.all([loadPages(), loadGraph()])
+        const tasks: Promise<unknown>[] = [loadPages()]
+        if (graphRequestedRef.current) {
+          tasks.push(loadGraph())
+        } else {
+          setGraphData(null)
+        }
+        await Promise.all(tasks)
       } else {
         await loadFailedDocs()
       }
@@ -1179,7 +1205,7 @@ export function WikiPage() {
                     >
                       构建指南
                     </Button>
-                    {graphData && graphData.entities.length > 0 && (
+                    {(graphData ? graphData.entities.length > 0 : pages.length > 0) && (
                       <Button
                         variant="secondary"
                         size="sm"

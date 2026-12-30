@@ -7,9 +7,10 @@ import { useAuthStore } from '@/stores/authStore'
 import { isTourDone, useTourStore } from '@/stores/tourStore'
 import { TOUR_STEPS, type TourStep } from './tourSteps'
 
-/** 触发引导的功能页前缀（独立展示页 /、/login、/admin 不触发；工作台 /workspace 可触发） */
+/** 触发引导的功能页前缀（独立展示页 /、/login、/admin 不触发；工作台 /workspace 与 /conversations 可触发） */
 const FUNCTIONAL_PREFIXES = [
   '/workspace',
+  '/conversations',
   '/knowledge',
   '/demos',
   '/skills',
@@ -18,7 +19,7 @@ const FUNCTIONAL_PREFIXES = [
   '/settings',
 ]
 
-function isFunctionalPage(pathname: string): boolean {
+export function isTourFunctionalPage(pathname: string): boolean {
   return FUNCTIONAL_PREFIXES.some(p => pathname === p || pathname.startsWith(p + '/'))
 }
 
@@ -65,7 +66,8 @@ const BTN_NEXT =
 const POPOVER_CLASS =
   'bg-[var(--surface-card)]! text-[var(--text-primary)]! ' +
   'border! border-[var(--border-default)]! rounded-2xl! shadow-[var(--shadow-popover)]! p-5! w-80! ' +
-  '[&_.driver-popover-title]:text-[var(--text-primary)]! [&_.driver-popover-description]:text-[var(--text-secondary)]!'
+  '[&_.driver-popover-title]:text-[var(--text-primary)]! ' +
+  '[&_.driver-popover-description]:text-[var(--text-secondary)]! [&_.driver-popover-description]:leading-relaxed!'
 
 /** 往 driver popover 里注入进度与控制按钮（默认按钮已由 showButtons: [] 关闭） */
 function renderPopoverControls(popoverWrapper: HTMLElement, index: number, total: number): void {
@@ -167,7 +169,7 @@ export function GuidedTour() {
   useEffect(() => {
     if (active) return
     if (!isAuthenticated) return
-    if (!isFunctionalPage(location.pathname)) return
+    if (!isTourFunctionalPage(location.pathname)) return
     if (isTourDone()) return
     useTourStore.getState().start(location.pathname)
   }, [active, isAuthenticated, location.pathname])
@@ -217,11 +219,13 @@ export function GuidedTour() {
       return
     }
     const target = step.target
+    // 同页步骤（如移动端下隐藏的桌面侧栏）缩短等待，快速降级为居中卡片；跨页懒加载保留 3000ms
+    const timeout = step.page === null ? 300 : 3000
 
-    waitForElement(target).then(found => {
+    waitForElement(target, timeout).then(found => {
       if (cancelled) return
       if (!found) {
-        // 目标 3s 未挂载（模块异常/状态未渲染）→ 降级为居中卡片，不卡死流程
+        // 目标未挂载或隐藏 → 降级为居中卡片，不卡死流程
         setCenterStep(step)
         return
       }
@@ -231,6 +235,8 @@ export function GuidedTour() {
         popover: {
           title: step.title,
           description: step.content,
+          side: step.side,
+          align: step.align,
           showButtons: [],
           popoverClass: POPOVER_CLASS,
           onPopoverRender: popover =>
