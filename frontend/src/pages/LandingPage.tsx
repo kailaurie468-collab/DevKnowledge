@@ -1,12 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { FiArrowRight, FiArrowUpRight, FiCheck, FiSmile } from 'react-icons/fi'
+import { FiArrowRight, FiArrowUpRight, FiCheck, FiGithub, FiMeh, FiSmile } from 'react-icons/fi'
 import { landingApi } from '@/api/landing'
 import { useAuthStore } from '@/stores/authStore'
 import { ThemeToggle } from '@/components/effects/ThemeToggle'
 import { HeroInkPortal, InkPortalMark } from '@/components/home/InkPortalGraphic'
 import { BentoFeaturesSection } from '@/components/home/BentoFeaturesSection'
 import { InteractiveShowcaseSection } from '@/components/home/InteractiveShowcaseSection'
+import { AcpEvolutionSection } from '@/components/home/AcpEvolutionSection'
+import { LandingSideNav } from '@/components/home/LandingSideNav'
 
 const MARQUEE_ITEMS = [
   'Spring Boot 3.3 WebFlux',
@@ -15,6 +17,7 @@ const MARQUEE_ITEMS = [
   'Jieba',
   'ReAct Harness',
   'Promptfoo',
+  'ACP',
   'JTokkit',
   'React 19',
   'Tailwind v4',
@@ -60,12 +63,20 @@ const FAQ_ENTRIES: FaqEntry[] = [
       '用户的 API Key 走独立主密钥 AES-256-GCM 加密存库，接口返回一律脱敏，出站 Base URL 经防 SSRF 校验。生成链路基于 Spring WebFlux 纯响应式管道，前端点停止或断开连接时 cancel 信号会直接传播到上游 WebClient 请求，不再后台空转烧额度，也不会写入残缺记录。',
   },
   {
+    id: 'acp-auto-iteration',
+    question: '接入 ACP 之后怎么自动排查错误和迭代？AI 会乱改代码吗？',
+    answer:
+      '不会乱改。Phase 3 规划通过 ACP 连接 AI 编程助手，核心原则是「先看日志判用不用改，再决定动不动手」：读取后台最近异常、链路耗时和脱敏日志后，先由 AI 判断是不是真代码问题——上游模型限流、网络抖动或用户 Key 失效这类外部波动会直接记录原因、不建多余分支；只有确认是代码缺陷，或者评测优化在盲测题集上确实跑出正向提升时，才在独立分支草拟最小改动，最终必须经过人工审核才会生效。',
+  },
+  {
     id: 'phase-status',
     question: 'Phase 0 / 1 / 2 已经上线了什么，Phase 3 又打算怎么做？',
     answer:
-      'Phase 0（安全底盘、加密 BYOK、IDOR/SSRF 防护、流式取消传播）、Phase 1（多级意图路由、中文双通道检索、JTokkit 真实账单、160 题真题集、离线校准与反馈收件箱）与 Phase 2（标准 ReAct 工具协议与上下文编排、多轮对话与指代消解、AST 父子章节拆表与显式 CAG、四分值解耦与 PG 单主 Wiki、响应式 Redis 工具类、Sandpack 实时预览与零 RCE 编译校验自修复）均已上线；Phase 3 规划双向 MCP 协议、HITL 审批断点、CoALA 四层记忆、OTel + Phoenix 观测与 ACP 自动优化闭环。注：云端异构 LLM Judge 实调需配置外部 Judge API Key 后触发。',
+      'Phase 0（安全底盘、加密 BYOK、IDOR/SSRF 防护、流式取消传播）、Phase 1（多级意图路由、中文双通道检索、JTokkit 真实账单、160 题真题集、离线校准与反馈收件箱）与 Phase 2（标准 ReAct 工具协议与上下文编排、多轮对话与指代消解、AST 父子章节拆表与显式 CAG、四分值解耦与 PG 单主 Wiki、响应式 Redis 工具类、Sandpack 实时预览与零 RCE 编译校验自修复）均已上线；Phase 3 规划双向 MCP 协议、人工审批断点、分层长期记忆、全链路追踪，以及接入 ACP 的报错排查与自动迭代闭环。注：云端异构 LLM Judge 实调需配置外部 Judge API Key 后触发。',
   },
 ]
+
+const GITHUB_REPO_URL = 'https://github.com/kailaurie468-collab/DevKnowledge'
 
 const QUICK_MODULE_LINKS = [
   { to: '/demos', label: 'AI Demo 生成' },
@@ -81,10 +92,16 @@ const QUICK_MODULE_LINKS = [
  * 暖纸与墨线视觉系统（Warm Paper & Crisp Ink），共 7 段编辑风结构，直通 `/workspace` 工作台。
  */
 export function LandingPage() {
-  const { user, isAuthenticated } = useAuthStore()
+  const user = useAuthStore((s) => s.user)
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const [funTotalCount, setFunTotalCount] = useState<number | null>(null)
   const [funClickedToday, setFunClickedToday] = useState(false)
   const [funSubmitting, setFunSubmitting] = useState(false)
+  const [notFunHovered, setNotFunHovered] = useState(false)
+  const [notFunClicked, setNotFunClicked] = useState(false)
+  const [notFunWiggling, setNotFunWiggling] = useState(false)
+  const notFunTimerRef = useRef<number | null>(null)
+  const notFunWiggleTimerRef = useRef<number | null>(null)
   const [openFaqId, setOpenFaqId] = useState<string | null>(FAQ_ENTRIES[0].id)
 
   // 直接打开 `/` 且已有登录态时，静默同步用户展示名
@@ -95,7 +112,11 @@ export function LandingPage() {
   }, [isAuthenticated, user])
 
   // 同步全站「确实好玩」总点击数与当前用户/访客今日点击状态（后端不可达时静默兜底）
+  // 已有令牌但 profile 尚未水合完成时等待稳定，避免登录态水合前后重复触发两次请求
+  const userId = user?.id ?? null
+  const isProfileHydrating = isAuthenticated && !user
   useEffect(() => {
+    if (isProfileHydrating) return
     let cancelled = false
     landingApi
       .getFunClicks()
@@ -110,7 +131,7 @@ export function LandingPage() {
     return () => {
       cancelled = true
     }
-  }, [isAuthenticated, user?.id])
+  }, [isAuthenticated, isProfileHydrating, userId])
 
   const handleFunClick = async () => {
     if (funClickedToday || funSubmitting) return
@@ -127,6 +148,40 @@ export function LandingPage() {
       setFunSubmitting(false)
     }
   }
+
+  // 组件卸载时清理「不好玩」恶搞按钮定时器，避免内存泄漏
+  useEffect(() => {
+    return () => {
+      if (notFunTimerRef.current !== null) {
+        window.clearTimeout(notFunTimerRef.current)
+      }
+      if (notFunWiggleTimerRef.current !== null) {
+        window.clearTimeout(notFunWiggleTimerRef.current)
+      }
+    }
+  }, [])
+
+  // 恶搞彩蛋按钮：不触发任何后端请求，点击后维持调侃文案约 1.8 秒并轻度俏皮抖动
+  const handleNotFunClick = () => {
+    if (notFunTimerRef.current !== null) {
+      window.clearTimeout(notFunTimerRef.current)
+    }
+    if (notFunWiggleTimerRef.current !== null) {
+      window.clearTimeout(notFunWiggleTimerRef.current)
+    }
+    setNotFunClicked(true)
+    setNotFunWiggling(true)
+    notFunWiggleTimerRef.current = window.setTimeout(() => {
+      setNotFunWiggling(false)
+      notFunWiggleTimerRef.current = null
+    }, 460)
+    notFunTimerRef.current = window.setTimeout(() => {
+      setNotFunClicked(false)
+      notFunTimerRef.current = null
+    }, 1800)
+  }
+
+  const isNotFunTeased = notFunHovered || notFunClicked
 
   const displayName = user?.displayName || user?.email || '已登录'
   const userInitial = (user?.displayName || user?.email || 'U').trim().charAt(0).toUpperCase()
@@ -188,9 +243,12 @@ export function LandingPage() {
         </div>
       </header>
 
+      {/* 左侧「歪七扭八」手绘便签章节导航 */}
+      <LandingSideNav />
+
       <main>
         {/* ② Hero 首屏 */}
-        <section className="lp-container pt-14 sm:pt-20 md:pt-24 pb-6 text-center">
+        <section id="top" className="lp-container pt-14 sm:pt-20 md:pt-24 pb-6 text-center scroll-mt-20">
           <div className="max-w-[820px] mx-auto space-y-5 sm:space-y-6">
             <h1
               className="lp-serif text-[var(--lp-ink)] font-medium tracking-[-0.028em] [text-wrap:balance]"
@@ -205,39 +263,56 @@ export function LandingPage() {
               把多级意图路由、Hybrid RAG、LLM Wiki 双链与 ReAct 执行流放进一个极简单库系统，过程透明、改动可测。
             </p>
 
-            {/* 调侃金句签条 + 「确实好玩 +N」彩蛋按钮 */}
+            {/* 调侃金句签条 + 「确实好玩 +N」与「不好玩」恶搞彩蛋按钮 */}
             <div className="pt-1 flex justify-center">
               <div className="lp-note-strip">
                 <span className="text-[13px] sm:text-[14.5px] text-[var(--lp-ink)] font-medium leading-[1.55] [text-wrap:balance]">
                   在现代各种harness下，本站虽然没啥用，但是很好玩
                 </span>
-                <button
-                  type="button"
-                  onClick={() => void handleFunClick()}
-                  disabled={funClickedToday || funSubmitting}
-                  data-clicked={funClickedToday ? 'true' : 'false'}
-                  className="lp-fun-btn shrink-0"
-                  title={
-                    funClickedToday
-                      ? '今天已经点过啦，每人每天限点 1 次，明天再来玩'
-                      : '觉得好玩就点一下（每人每天限点 1 次，计入全站总数）'
-                  }
-                >
-                  {funClickedToday ? (
-                    <FiCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                  ) : (
-                    <FiSmile className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  <span className="lp-mono">
-                    {funClickedToday
-                      ? funTotalCount !== null
-                        ? `今日已赞 · ${funTotalCount}`
-                        : '今日已赞'
-                      : funTotalCount !== null && funTotalCount > 0
-                        ? `确实好玩 · ${funTotalCount}`
-                        : '确实好玩'}
-                  </span>
-                </button>
+                <div className="inline-flex flex-wrap items-center justify-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleFunClick()}
+                    disabled={funClickedToday || funSubmitting}
+                    data-clicked={funClickedToday ? 'true' : 'false'}
+                    className="lp-fun-btn shrink-0"
+                    title={
+                      funClickedToday
+                        ? '今天已经点过啦，每人每天限点 1 次，明天再来玩'
+                        : '觉得好玩就点一下（每人每天限点 1 次，计入全站总数）'
+                    }
+                  >
+                    {funClickedToday ? (
+                      <FiCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <FiSmile className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span className="lp-mono">
+                      {funClickedToday
+                        ? funTotalCount !== null
+                          ? `今日已赞 · ${funTotalCount}`
+                          : '今日已赞'
+                        : funTotalCount !== null && funTotalCount > 0
+                          ? `确实好玩 · ${funTotalCount}`
+                          : '确实好玩'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onMouseEnter={() => setNotFunHovered(true)}
+                    onMouseLeave={() => setNotFunHovered(false)}
+                    onFocus={() => setNotFunHovered(true)}
+                    onBlur={() => setNotFunHovered(false)}
+                    onClick={handleNotFunClick}
+                    data-teased={isNotFunTeased ? 'true' : 'false'}
+                    data-wiggle={notFunWiggling ? 'true' : 'false'}
+                    className="lp-not-fun-btn shrink-0"
+                    title="你还真想点啊？"
+                  >
+                    <FiMeh className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span className="lp-mono">{isNotFunTeased ? '你还真想点啊？' : '不好玩'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -253,8 +328,8 @@ export function LandingPage() {
               <span>进入工作台</span>
               <FiArrowRight className="w-4 h-4" aria-hidden="true" />
             </Link>
-            <Link to="/demos" className="lp-btn-outline px-6 py-3 text-[15px]">
-              <span>体验 AI Demo 生成</span>
+            <Link to="/conversations" className="lp-btn-outline px-6 py-3 text-[15px]">
+              <span>多轮对话</span>
               <FiArrowUpRight className="w-4 h-4" aria-hidden="true" />
             </Link>
           </div>
@@ -263,11 +338,14 @@ export function LandingPage() {
         {/* ③ Section 1：3 列墨线 Bento 卡片 + 居中衬线过渡句 */}
         <BentoFeaturesSection />
 
-        {/* ④ Section 2：左 4 步堆叠墨线 Tab + 右侧底部淡出实时实验视窗 */}
+        {/* ④ Section 2：左 5 步堆叠墨线 Tab + 右侧底部淡出实时实验视窗 */}
         <InteractiveShowcaseSection />
 
+        {/* ④.5 Section 2.5：ACP 读取与自动迭代闭环（Phase 3 演进规划） */}
+        <AcpEvolutionSection />
+
         {/* ⑤ Section 3：全宽边缘渐隐技术栈跑马灯横带 */}
-        <section className="lp-section" aria-label="核心技术栈">
+        <section id="stack" className="lp-section scroll-mt-20" aria-label="核心技术栈">
           <div className="lp-marquee-band">
             <div className="lp-marquee-track">
               {[0, 1].map((dup) => (
@@ -340,7 +418,7 @@ export function LandingPage() {
         </section>
 
         {/* ⑦ Section 5：柔光居中 Closing CTA */}
-        <section className="lp-closing-glow pt-20 pb-20 sm:pt-28 sm:pb-28 text-center">
+        <section id="start" className="lp-closing-glow pt-20 pb-20 sm:pt-28 sm:pb-28 text-center scroll-mt-20">
           <div className="lp-container flex flex-col items-center">
             <InkPortalMark size={52} />
 
@@ -397,7 +475,7 @@ export function LandingPage() {
             <span className="lp-mono text-[11px]">PG16 · WebFlux · React 19</span>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
             <Link to="/workspace" className="hover:text-[var(--lp-ink)] transition-colors">
               工作台
             </Link>
@@ -409,6 +487,17 @@ export function LandingPage() {
                 登录
               </Link>
             )}
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={GITHUB_REPO_URL}
+              className="inline-flex items-center gap-1.5 hover:text-[var(--lp-ink)] transition-colors"
+            >
+              <FiGithub className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="lp-mono text-[12px]">github</span>
+              <FiArrowUpRight className="w-3.5 h-3.5 opacity-65 shrink-0" aria-hidden="true" />
+            </a>
           </div>
         </div>
       </footer>
