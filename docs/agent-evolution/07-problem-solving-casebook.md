@@ -30,6 +30,7 @@
   - [案例 H-06：多轮对话推理流中途永久卡死——Reactor 背压竞态、心跳缺位与全链路兜底治理](#案例-h-06多轮对话推理流中途永久卡死reactor-背压竞态心跳缺位与全链路兜底治理)
   - [案例 H-07：多轮对话跨路由/检索切换致 KV Cache 前缀失稳——恒定前缀、稳定工具空间与云端 Action Masking 治理](#案例-h-07多轮对话跨路由检索切换致-kv-cache-前缀失稳恒定前缀稳定工具空间与云端-action-masking-治理)
   - [案例 H-08：重启冷启动期 L1 本地 TF-IDF 关键词污染误触发拒答——原型解耦、非对称拒答门控与启动异步预热治理](#案例-h-08重启冷启动期-l1-本地-tf-idf-关键词污染误触发拒答原型解耦非对称拒答门控与启动异步预热治理)
+  - [案例 H-09：告别改配置必重启——基于 PG 轻量配置中心与“总插座热插拔”实现 Redis 二级缓存零重启热启停](#案例-h-09告别改配置必重启基于-pg-轻量配置中心与总插座热插拔实现-redis-二级缓存零重启热启停)
 - [第三章：后续演进场景难点与复盘 TODO 总账](#第三章后续演进场景难点与复盘-todo-总账)
   - [3.1 总账进度速览](#31-总账进度速览)
   - [3.2 Phase 0 立即止血阶段（3 项）](#32-phase-0-立即止血阶段3-项)
@@ -110,7 +111,7 @@
 
 ## 第二章：已沉淀的历史实战案例库
 
-本章收录 DevKnowledge 从 0 到 Phase 2 演进过程中已真实排查并修复的 **6 个经典工程难点**。每个案例严格还原当时的问题上下文、走过的弯路、最终修复动作，并对照 [03-codebase-audit-and-architecture-review.md](03-codebase-audit-and-architecture-review.md) 与 [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md) 的源码审计结果，诚实标注遗留边界与后续闭环路线。
+本章收录 DevKnowledge 从 0 到 Phase 2 演进过程中已真实排查并解决的 **9 个经典工程难点**。每个案例严格还原当时的问题上下文、走过的弯路、最终修复动作，并对照 [03-codebase-audit-and-architecture-review.md](03-codebase-audit-and-architecture-review.md) 与 [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md) 的源码审计结果，诚实标注遗留边界与后续闭环路线。
 
 ---
 
@@ -558,6 +559,105 @@ Demo 生成模块采用 Spring Boot WebFlux 响应式后端对接 OpenAI 兼容�
 
 ---
 
+### 案例 H-09：告别改配置必重启——基于 PG 轻量配置中心与“总插座热插拔”实现 Redis 二级缓存零重启热启停
+
+- 关联信息：阶段 Phase 2 运维体验与热配置升级（V31） ｜ 涉及模块 后端 service/config/DynamicConfigService / service/redis/DynamicRedisManager / ReactiveCacheClient / RedisStreamQueue / AdminConfigController / RuntimeFeatureController + 前端 AdminRuntimeConfigSection / featureConfigStore ｜ 完成日期 2026-12-29 ｜ 状态 已沉淀
+
+#### 1. 场景背景（先说大白话）
+- **为什么以前改个配置就必须重启？**
+  - 以前所有开关和参数都写在 .env 环境变量文件里，可以把 .env 想象成一份**“开机说明书”**：Spring Boot 后端在启动那一刻把 .env 一次性读完，看到 REDIS_ENABLED=false 就决定“这次开机不连 Redis 了”。进程跑起来之后，即便你在硬盘上把 .env 改成 true，正在运行的 Java 程序根本不会再去翻那张纸，只能停机重启。
+  - 同样，前端如果把功能开关写死在代码或构建环境变量里，每次想临时关掉某个活动（比如新人转盘或站内聊天）就得重新执行 npm run build 发版。
+- **核心诉求与约束**：
+  - 希望部署完成后，在开发者后台的「运行配置」页面里像手机“设置”一样点几下开关，就能立刻开启或关闭 Redis 二级缓存、切换 Redis 地址/密码、微调限流与 AI/检索参数、控制前后端功能开关，**全程一秒不停机、不重启后端、不重新打包前端**；
+  - 同时保持单机个人自托管的轻量底线：不引入 Nacos、Apollo 或 Spring Cloud Config 这类重型外部配置中心容器，且默认无 Redis 时依然零 6379 报错稳定运行。
+
+#### 2. 传统做法会踩哪些坑
+1. **坑一（Spring Bean 启动就定死了）**：RedisInfraConfig 上标了 ConditionalOnProperty(app.redis.enabled=true)，启动时为 false 就根本没有向容器注册 ReactiveStringRedisTemplate Bean；如果强行在运行时销毁/重建 Spring Bean，不仅实现脆弱，还极易触发依赖方引用失效、连接泄漏，且会直接破坏已有单测 RedisUtilitiesTest 对“默认关闭时容器零 Redis Bean”的强断言。
+2. **坑二（热切瞬间的并发竞态与连接泄漏）**：如果管理员手快连续点两次保存，或者正在改 Redis 地址时恰巧有一条多轮对话刚在本地拿了分布式锁、释放锁时切到了 Redis，就可能出现同时建出两个 Lettuce 连接池（旧池永不释放导致内存与连接泄漏），或者释放锁走错通道导致锁一直挂到过期。
+3. **坑三（把底层安全钥匙放进网页改的风险）**：如果允许网页配置中心随意修改数据库连接、JWT 签名密钥、AES 主密钥或管理员邮箱白名单，一次误操作就会把整个系统锁死，甚至造成提权或全库密文无法解密。
+
+#### 3. 核心设计思路（一句话秒懂：“手机设置 + 总插座热插拔”）
+
+整套热更新拆成三层，非常好理解：
+
+```text
+[管理员在后台「运行配置」点保存]
+        │
+        ▼  PUT /api/admin/configs
+[1. DynamicConfigService（把“开机说明书”搬进 PG 表 + 内存盒子）]
+        ├── 黑名单拦截：拒绝修改 JWT / AES / DB / 管理员白名单
+        ├── 敏感项加密：如 redis.password 经 AES-256-GCM 加密再入库
+        ├── 持久化落库：写入 PostgreSQL runtime_configs（重启不丢失）
+        └── 即时刷新内存 + 通知各模块监听器（0 毫秒生效）
+                │
+                ├──▶ [2. DynamicRedisManager（给缓存装一个“热插拔转接头”）]
+                │       ├── 开启/改参数：在 boundedElastic 新建 Lettuce 连接池
+                │       │     → 手动调用 factory.afterPropertiesSet()
+                │       │     → 先 PING 探活确认能连上
+                │       │     → 原子替换“总插座”ReactiveCacheClient 里的指针
+                │       │     → 优雅销毁旧连接池（零泄漏）
+                │       └── 关闭 Redis：指针瞬间置空退回本地 Caffeine + 销毁旧连接池
+                │
+                ├──▶ [后端各业务模块：读内存盒子里的实时值]
+                │       IpRateLimiter / OutboundUrlValidator / OpenAiCompatibleAdapter /
+                │       LlmStructuredRouter / QueryRewriterService / RrfRanker /
+                │       EvalBadcaseService / AdminHousekeepingService
+                │
+                └──▶ [3. 前端热同步：GET /api/config/features]
+                        进入工作台自动拉一次公开开关（聊天/信封/转盘是否开启），
+                        后台一改开关，前端无需重新 build，刷新即生效
+```
+
+- **怎么做到不重建 Spring Bean 也能热启停 Redis？**
+  - 把现有的 ReactiveCacheClient（缓存与分布式锁）和 RedisStreamQueue（队列）当成墙上固定的**“总插座”**——Spring 启动时永远只建这一个固定 Bean，谁都不需要重新注入。
+  - 插座里面用 volatile 字段保存一个指向 Redis 客户端的插头（默认是空的，自动走本地 Caffeine 内存缓存和本地锁）。
+  - 当你在后台打开「启用 Redis 二级缓存」时，DynamicRedisManager 像热插拔转接头一样，在后台线程里直接用代码 new 一个 LettuceConnectionFactory 并先 PING 确认通畅，然后一瞬间把新插头插进“总插座”；当你关闭时，再一瞬间把插头拔掉并优雅关闭旧连接，自动无感切回本地 Caffeine。
+
+#### 4. 候选方案对比与架构权衡
+
+| 候选方案 | 核心思路 | 收益亮点 | 成本、限制与风险 | 决策与理由 |
+|---|---|---|---|---|
+| 方案 A：接入 Nacos / Apollo + Spring Cloud RefreshScope | 外部独立配置中心推送变更，Bean 加 RefreshScope 重建 | 生态成熟、支持多实例集群广播 | 需额外维护至少 1–2 个有状态容器与大量 Spring Cloud 依赖，对个人/中小团队单机自托管太重，且 RefreshScope 与 WebFlux 响应式长连接容易互相打架 | 否决：违背单库轻量部署定位 |
+| 方案 B：直接监听磁盘 .env 文件变化热重读 | 后台轮询磁盘文件重载环境变量 | 不需要建数据库表 | 容器/云托管环境改 .env 依然不便，缺少网页可视界面、权限审计、密文加密与格式校验，也无法在提交前做 Redis PING 探活 | 否决：运维体验差且缺校验审计 |
+| 方案 C：PG 轻量 runtime_configs 表 + 内存前缀监听器 + DynamicRedisManager 总插座原子热插拔 + 前端公开开关端点 | 复用现有 PG 持久化配置，后台网页可视化编辑；Redis 走固定代理热换连接工厂，先 PING 探活再切换 | 零额外中间件、零重启生效、Redis 密码 AES 加密存库、保留单机零 Redis 优雅降级、兼容全部既有单测 | 多实例集群部署时各节点内存需通过短暂定时重载或 Redis Pub/Sub 同步（当前为单机首选方案） | 采用：最轻、最稳、对个人与团队都直观好用 |
+
+#### 5. 最终实现与关键难点攻克
+- **数据层与默认值回退（V31__ops_config_errors_chat_inbox_wheel_ip.sql / DynamicConfigService.java）**：
+  - V31 新增 runtime_configs 表并幂等预置 21 项常用配置（覆盖 redis、security、ai、router、rag、observability、feature 七个分组）。
+  - 应用启动完成（Flyway 跑完之后）通过 ApplicationReadyEvent 在 Schedulers.boundedElastic() 异步加载数据库配置；某项没配时自动平滑回退到 Spring Environment / application.yml 默认值，做到“数据库覆盖 > 环境变量 > 代码默认值”三层兜底。
+  - 读路径全部走 ConcurrentHashMap 内存查询，纯内存微秒级零阻塞；写入时经安全黑名单拦截（统一归一化大小写与下划线/点号后，严禁写入 jwt.secret、aes_master_key、db_password、spring.datasource.*、admin.emails 等引导密钥），敏感项（is_secret=true，如 redis.password）经 EncryptionService 使用 AES-256-GCM 加密入库，后台列表仅展示脱敏掩码。
+- **Redis 零泄漏热启停与串行防竞态（DynamicRedisManager.java / ReactiveCacheClient.java / RedisStreamQueue.java）**：
+  - **脱离 Spring 容器必须手调 afterPropertiesSet()**：代码手动构造 LettuceConnectionFactory 时，Spring 不会自动触发它的初始化生命周期，因此必须设置 setValidateConnection(false) 并显式调用 factory.afterPropertiesSet()，否则拿到的连接直接报错。
+  - **先探活、再切换、后销毁**：开启或修改 Redis 配置时，先对新工厂发起 2 秒超时的 PING（注意将 LettuceConnectionFactory 先宽化为 ReactiveRedisConnectionFactory 接口再调用 getReactiveConnection()，规避 Lettuce 协变返回包私有类的跨包访问编译错误）；探活成功才通过 AtomicReference 原子替换 RedisHandle 并注入 ReactiveCacheClient 与 RedisStreamQueue，最后把旧的自有连接池 destroy() 释放线程与 Socket；若探活失败则直接销毁临时新池并保留上一份健康状态，同时把可读的脱敏错误原因展示在后台状态栏。
+  - **无锁 FIFO 串行链**：用 AtomicReference<CompletableFuture<Void>> 将并发触发的切换请求排队串行执行，彻底杜绝管理员连续点击保存导致同时创建两个连接池并漏掉销毁。
+  - **热关瞬间的锁释放兜底**：ReactiveCacheClient.unlock() 在热切关闭 Redis 瞬间，如果 Redis 解锁返回 false 或抛连接异常，会自动兜底调用 unlockLocal() 清理可能留在本地的锁，防止会话锁卡死。
+  - **独立「测试连接」按钮**：POST /api/admin/configs/redis/test 单独创建临时连接池执行 2 秒 PING 并测出延迟毫秒数，无论成功失败都在 finally 中立即 destroy()，完全不影响线上正在运行的缓存状态。
+- **业务模块零破坏热接线与前端实时联动**：
+  - 通过可选注入 RuntimeConfigReader（保留全部既有构造器签名），零破坏接入 IpRateLimiter、OutboundUrlValidator、OpenAiCompatibleAdapter、LlmStructuredRouter、QueryRewriterService、RrfRanker、EvalBadcaseService、AdminHousekeepingService。
+  - 公开端点 GET /api/config/features 返回聊天、信封、转盘与仅限新用户 4 个开关，前端 Layout 挂载时通过 featureConfigStore 单飞拉取，后台一改功能开关前端刷新立刻同步隐藏或展示入口。
+  - 开发者后台新增「运行配置」页签（AdminRuntimeConfigSection.tsx），顶部直接展示 Redis 当前实时运行模式（REDIS 已接入 / LOCAL_FALLBACK 本地降级）、上次切换时间与报错信息，并提供一键「测试连接」「保存并热生效」「重载配置」及明确的 .env 只读安全说明。
+
+#### 6. 量化验证结果与遗留边界
+
+| 验证维度 | 改造前基线 | 改造后实测 | 验证方式与证据来源 |
+|---|---|---|---|
+| 修改 Redis 或高频参数生效耗时 | 需改 .env 并重启整个后端进程（15–30 秒服务中断） | 后台保存后毫秒级热生效，服务零中断；Redis 启停/换地址实时探活切换 | DynamicConfigAndRedisTest（8/8 全绿） |
+| 并发切换与测试连接资源泄漏 | 无热切换能力 | 无锁 FIFO 串行化切换 + 旧池自动 destroy + 临时 PING 池 finally 必销毁，0 连接泄漏 | DynamicConfigAndRedisTest（含并发切换与失败回滚用例） |
+| 核心密钥防误改与密文安全 | 全放 .env，无在线可视化管理 | 黑名单 100% 拦截 JWT/AES/DB/管理员白名单（含大小写与符号变体，返 400）；redis.password 密文入库、接口仅返掩码 | DynamicConfigAndRedisTest + qa-verifier 安全红线审计 |
+| 既有无 Redis 降级单测兼容 | RedisInfraConfig 关闭态零 Redis Bean | 100% 保留 RedisInfraConfig 条件装配与全部既有构造器，RedisUtilitiesTest 零修改通过 | cd backend && mvn test（556 run / 0 failures / 0 errors） |
+| 前端配置中心与功能开关 | 无在线配置界面，功能开关需改代码重打包 | AdminRuntimeConfigSection 单测 4/4 通过，前端全量 105/105 Vitest、ESLint 0 errors、build 4.80s 通过 | AdminRuntimeConfigSection.test.tsx + 全量前端门禁 |
+
+- 遗留边界与待续修项：
+  1. 当前热更新针对单实例后端内存即时生效；未来若扩展为多实例水平部署，只需在 DynamicConfigService 保存配置后复用已有的 Redis Pub/Sub 或每 60 秒轻量轮询版本号，即可同步刷新全部节点内存。
+  2. 数据库 JDBC 连接池（spring.datasource.*）、JWT_SECRET、AES_MASTER_KEY 与管理员邮箱白名单属于系统启动与安全信任根基，刻意保留在 .env 中管理，后台仅作只读状态提示，不开放网页改写。
+
+#### 7. 可迁移方法论与避坑清单
+- **原则一（用“固定插座 + 原子换芯”替代重建 Spring Bean）**：在 Spring 应用中做运行时资源热切（Redis、HTTP 客户端、路由索引等），优先保持对外注入的 Service 单例不变，把底层可替换资源封装成不可变 Handle 放入 AtomicReference 原子切换，比折腾容器级 RefreshScope 简单、安全十倍。
+- **原则二（配置分层清晰：安全根基留 .env，运行调优进 DB）**：不是所有配置都该放进网页热改——能把系统锁死或危及加密根基的凭据必须用代码级黑名单焊死在启动环境，把热更新留给高频调优参数、开关和可重连中间件。
+- **避坑清单**：① 手动 new 出来的 LettuceConnectionFactory 脱离 Spring 生命周期，务必显式调用 afterPropertiesSet() 并在废弃时调用 destroy()，且 PING 时先转为 ReactiveRedisConnectionFactory 接口避开包私有协变返回类型；② 热关闭外部中间件的瞬间必须照顾“上一秒还在外部、这一秒切回本地”的在途状态（如分布式锁释放兜底）；③ 管理员网页配置页务必把“先测试连接”和“保存生效”分开，避免填错地址直接把线上缓存打挂。
+
+---
+
 ## 第三章：后续演进场景难点与复盘 TODO 总账
 
 本章将 [04-tech-stack-and-roadmap.md](04-tech-stack-and-roadmap.md) 的四阶段实施蓝图与 [05-knowledge-paradigms-and-vector-db.md](05-knowledge-paradigms-and-vector-db.md) 的三模型定案，凝练为 **14 个高价值核心场景难点待攻克案例卡片**。
@@ -568,7 +668,7 @@ Demo 生成模块采用 Spring Boot WebFlux 响应式后端对接 OpenAI 兼容�
 
 | 所属阶段 | 案例编号范围 | 计划攻克数 | 已沉淀数 | 当前状态 | 关联路线图总门槛 |
 |---|---|---|---|---|---|
-| 历史实战沉淀（已完成） | H-01 至 H-08 | 8 项 | 8 项 | 已沉淀（含线上联调故障与续修追踪） | 第二章历史实战库 |
+| 历史实战沉淀（已完成） | H-01 至 H-09 | 9 项 | 9 项 | 已沉淀（含线上联调故障、热配置与续修追踪） | 第二章历史实战库 |
 | Phase 0：立即止血 | P0-C01 至 P0-C03 | 3 项 | 3 项 | 已沉淀（2026-12-25） | [04 路线图 Phase 0](04-tech-stack-and-roadmap.md#phase-0立即止血安全加固--数据修复--主链路-bug-清零) |
 | Phase 1：评测基线与意图路由 | P1-C01 至 P1-C03 | 3 项 | 3 项 | 已沉淀（2026-12-26） | [04 路线图 Phase 1](04-tech-stack-and-roadmap.md#phase-1评估体系冷启动--真实-token-统计--意图路由与模块打通) |
 | Phase 2：Harness 核心与检索升级 | P2-C01 至 P2-C05 | 5 项 | 5 项 | 已沉淀（2026-12-26） | [04 路线图 Phase 2](04-tech-stack-and-roadmap.md#phase-2harness-engineering-升级--多轮对话融合--检索深化--验证沙箱) |

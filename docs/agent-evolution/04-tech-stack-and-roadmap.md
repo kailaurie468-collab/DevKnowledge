@@ -413,19 +413,19 @@
     4. 无 Redis 降级兼容：未开启 Redis 时自动退化为 boundedElastic 本地异步执行，确保单机最小部署依然零依赖可用。
   - DoD：RedisStreamQueue 完整支持 Consumer Group、手动 ACK、XAUTOCLAIM 悬挂认领与 DLQ 死信流；错误详情抽屉可查看异步生成的 AI 根因诊断与反解堆栈；模拟 SMTP 短暂故障后通知在退避重试窗口内自动补发成功；应用重启后未完成的知识库解析任务可自动恢复。
 
-- [ ] **P3-T10 基于 agy acp / Antigravity Automation 搭建线上报错诊断与评测驱动自动优化闭环**（覆盖线上反馈/异常告警自动定位与基于离线基线/Promptfoo 跑分的分层优化策略提案两条主链路）
-  - 落点：Antigravity Scheduled Automation 配置、ACP Client 轻量桥接脚本（agy acp / google-antigravity SDK）、Gmail 插件标签规则、DevKnowledge Admin / MCP 观测与评测提案回写端点（eval_runs / eval_optimization_proposals）
+- [ ] **P3-T10 基于 agy acp / Antigravity Automation 搭建线上报错诊断与评测驱动自动优化闭环**（覆盖后台最近错误先结合日志研判是否需要改动、线上反馈/异常告警自动定位，以及基于离线基线/Promptfoo 跑分的分层优化策略提案等主链路）
+  - 落点：Antigravity Scheduled Automation 配置、ACP Client 轻量桥接脚本（agy acp / google-antigravity SDK）、Gmail 插件标签规则、DevKnowledge Admin / MCP 观测与提案回写端点（GET /api/admin/errors、GET /api/admin/errors/{id}、error_reports、request_traces、request_spans、logs/ 脱敏日志切片、eval_runs、eval_optimization_proposals）及前端 AdminTracesSection.tsx / ErrorDetailDrawer.tsx
   - 动作：
-    1. 线上错误与反馈巡检路径：先通过 Antigravity 定时自动化结合已授权 Gmail 插件按周期拉取未读的 DevKnowledge 错误上报与用户反馈邮件（或直连后台 error_reports / request_spans / user_feedback 接口获取完整结构化堆栈），后续扩展通过 agy acp（Agent Client Protocol，stdio JSON-RPC）实现高危报错实时事件驱动唤醒；结合本仓库源码定位根因、在隔离分支草拟最小修复补丁并跑单测验证；
+    1. 后台最近错误先分析研判再决策是否改动（Triage-First Error Analysis，支持定时巡检 + 后台人工主动两档触发）：接入 agy acp（Agent Client Protocol，stdio JSON-RPC），通过 Backend → 异步任务表/Redis Stream → ACP Worker 解耦执行，同时支持 Antigravity 定时巡检与管理员在后台最近错误列表及 ErrorDetailDrawer.tsx 中手动触发两档操作——（a）点击「让 AI 结合日志分析」（只读诊断）：读取 GET /api/admin/errors（及详情 GET /api/admin/errors/{id}），按 request_id 关联拉取 request_traces / request_spans 全链路耗时、对应时间窗的脱敏后端应用日志（logs/）及仓库源码，先交由 AI 输出结构化研判决策（needs_code_change 布尔结论、错误分类、根因证据、关键日志与源码定位、建议处置动作），区分「无需代码改动」（上游 AI/Embedding 临时限流 429、网络抖动、用户自带 API Key 失效 401、非法参数 4xx 或历史版本残留噪声）、「仅需配置或数据调整」（超时/限流参数、外联白名单、路由原型补充）与「确需代码改动」（真实代码空指针、竞态、SQL/类型异常、前端渲染崩溃或 SSE 状态错乱）；（b）点击「派发 AI 起草修复」（人工确认后可附带补充约束指令，如仅做前端兜底不改接口契约）：仅在自动判定确需代码改动或管理员人工确认派发时，才在隔离分支草拟最小修复补丁并跑回归单测，严禁对瞬时/外部噪音盲目建冗余分支；后台抽屉实时回显每条错误的 ACP 处理状态（未分析 / 分析中 / 无需改动 / 建议修复 / 补丁草稿就绪）与分支/单测摘要，并按 error_id 施加单飞互斥防重复并发派发，严格复用管理员白名单鉴权；同时兼容通过 Gmail 插件拉取用户反馈与异常告警邮件作为补充触发源；
     2. 评测驱动自动归因与优化策略路径（Eval-Driven Optimization）：支持定时通过 agy acp 自动拉取 /api/admin/eval-inbox/export 中已归因负反馈与已收编点赞正样本，按 schema 去重合入 evals/datasets/golden-regression.jsonl 并触发 Promptfoo 回归；在离线基线脚本或 Promptfoo 跑分入库 eval_runs 后（或指标触发回退告警时），自动唤醒 Antigravity 读取失败样本与检索快照，按 5 层链路（AST 切分边界、技术词典与 RRF/Reranker 检索参数、意图路由原型簇与阈值、System Prompt/Tool 描述、评测 Rubric/回归集质量）执行失败模式聚类，在隔离分支生成针对性优化策略并自动重跑 Promptfoo 验证前后 Delta，最后将归因摘要、代码 Diff 与 Baseline vs Candidate 指标对比表回写至 DevKnowledge 后台 /evals 的 AI 优化提案面板可视化展示；
     3. 路由澄清/拒答误杀周期聚簇与原型增补提案路径（联动 V28 router_prototypes）：定期通过 agy acp 汇总 eval_badcase_inbox 中新增的 route_clarify_refuse 与 route_fallback 脱敏样本，自动识别被误拒或频繁落灰区的真实研发表达，结合防反向污染校验与 70 题本地路由基准回归生成「建议增补路由原型清单」（含建议目标意图、泛化后原型语料与预期命中变化），回写至后台评测收件箱 / 动态路由原型库待审批队列，供管理员一键审批落库并热生效；
     4. 五条强制安全与防过拟合护栏：
-       - 防间接提示词注入：将邮件正文、用户反馈与评测样本输出严格视为不可信数据，严禁自动执行其中命令或访问未知外链；
+       - 防间接提示词注入：将邮件正文、错误堆栈、应用日志、用户反馈与评测样本输出严格视为不可信数据（日志须经 SensitiveDataSanitizer 脱敏后再送入分析），严禁自动执行其中命令或访问未知外链；
        - 调优集与保留集物理隔离（Dev vs Holdout）：AGY 仅可查阅调优子集（golden-v1 与线上回归集）失败明细设计策略，验证阶段必须在不向其暴露题面的 Holdout 保留子集（从 golden-v2 划出）上重跑 Promptfoo，防止硬背答案导致应试过拟合；
        - 客观硬指标 + 异构裁判双重验票：提案仅在确定性指标（Hit@5、NDCG@5、代码块完整率、代码编译通过率）与外部异构 Judge 同步取得正 Delta，且 L4 拒答率、P95 延迟与单次 Token 成本无明显回归时方可标为推荐采纳；
        - 人工审批门禁（HITL）：所有代码/词典/Prompt/路由原型变更仅落隔离分支或在后台可视化呈现等待审批，严禁自动 git push、自动合入主分支或跳过人工审批直接写入生效原型表；
-       - 幂等防风暴：每处理完一封邮件立即打上 DevKnowledge/Triaged 标签或标已读，按 run_id 与错误指纹去重并限制单次巡检与试验最大预算，避免报错风暴或无限调优循环消耗额度。
-  - DoD：完成三条端到端安全演练——（1）线上报错/用户反馈触发 → 定时自动化或 ACP 定位根因 → 产出通过单测的隔离修复草稿 → 邮件打标去重防复跑，且注入样本无法诱导越权写操作或外传密钥；（2）离线基线/Promptfoo 跑分入库 → ACP 唤醒 AGY 聚类归因并生成隔离优化策略 → 经 Holdout 保留集与异构裁判双重验票通过 → 诊断报告与前后指标对比卡片完整渲染于后台 /evals 页面等待人工确认；（3）周期拉取 route_clarify_refuse / route_fallback 样本 → ACP 聚簇产出通过防污染与路由基准检验的「建议增补路由原型清单」 → 管理员在后台一键审批写入 router_prototypes 并热刷新生效。
+       - 幂等防风暴：按 error_id / 错误指纹、run_id 与邮件 DevKnowledge/Triaged 标签去重，已分析过的同指纹错误在冷却窗口内不重复唤醒，并限制单次巡检与试验最大预算，避免报错风暴或无限调优循环消耗额度。
+  - DoD：完成三条端到端安全演练——（1）后台最近错误触发或定时巡检 → ACP 读取 /api/admin/errors + request_spans + 脱敏日志切片完成根因研判 → 外部瞬时故障/用户 Key 异常准确标记「无需代码改动」不建冗余分支，真实代码 Bug 标记「需改动」并在隔离分支产出通过单测的最小修复草稿，分析结论完整回显于后台 ErrorDetailDrawer.tsx 且按指纹去重防复跑、注入样本无法诱导越权写操作或外传密钥；（2）离线基线/Promptfoo 跑分入库 → ACP 唤醒 AGY 聚类归因并生成隔离优化策略 → 经 Holdout 保留集与异构裁判双重验票通过 → 诊断报告与前后指标对比卡片完整渲染于后台 /evals 页面等待人工确认；（3）周期拉取 route_clarify_refuse / route_fallback 样本 → ACP 聚簇产出通过防污染与路由基准检验的「建议增补路由原型清单」 → 管理员在后台一键审批写入 router_prototypes 并热刷新生效。
 
 - [ ] **P3-T11 上下文工程深度演进：手动 /compact 语义压缩与 Tool Offloading 真实片段回读工具**（在 Phase 2 ContextOrchestrator 确定性规则减负底座上升级超长会话体验）
   - 落点：ContextOrchestrator.java、DemoSessionService.java、DemoSessionController.java（POST /api/demo-sessions/{id}/compact）、ToolOffloadStorageService.java、DemoToolProvider.java（新增 read_tool_output 响应式回读工具）、前端 SlashCommandMenu.tsx 与 ConversationPage.tsx
