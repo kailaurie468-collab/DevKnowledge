@@ -18,4 +18,7 @@ public class AdminUserResponse {
     private Long totalTokens;
     private Long demoCount;
     private Long feedbackCount;
+    private String registerIp;
+    private String lastLoginIp;
+    private Instant lastLoginAt;
 }

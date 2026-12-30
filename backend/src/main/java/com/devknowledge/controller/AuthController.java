@@ -7,6 +7,7 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.security.core.context.SecurityContext;
@@ -37,9 +38,14 @@ public class AuthController {
             ServerWebExchange exchange,
             @Valid @RequestBody RegisterRequest req) {
         return Mono.defer(() -> {
-            ipRateLimiter.checkLimit("auth:register", exchange != null ? exchange.getRequest() : null,
-                    MAX_REGISTER_PER_MINUTE, RATE_LIMIT_WINDOW);
-            return authService.register(req).map(ResponseEntity::ok);
+            ServerHttpRequest request = exchange != null ? exchange.getRequest() : null;
+            ipRateLimiter.checkLimit("auth:register", request, MAX_REGISTER_PER_MINUTE, RATE_LIMIT_WINDOW);
+            String clientIp = ipRateLimiter.extractClientIp(request);
+            Mono<AuthResponse> result = authService.register(req, clientIp);
+            if (result == null) {
+                result = authService.register(req);
+            }
+            return result.map(ResponseEntity::ok);
         });
     }
 
@@ -48,9 +54,14 @@ public class AuthController {
             ServerWebExchange exchange,
             @Valid @RequestBody LoginRequest req) {
         return Mono.defer(() -> {
-            ipRateLimiter.checkLimit("auth:login", exchange != null ? exchange.getRequest() : null,
-                    MAX_LOGIN_PER_MINUTE, RATE_LIMIT_WINDOW);
-            return authService.login(req).map(ResponseEntity::ok);
+            ServerHttpRequest request = exchange != null ? exchange.getRequest() : null;
+            ipRateLimiter.checkLimit("auth:login", request, MAX_LOGIN_PER_MINUTE, RATE_LIMIT_WINDOW);
+            String clientIp = ipRateLimiter.extractClientIp(request);
+            Mono<AuthResponse> result = authService.login(req, clientIp);
+            if (result == null) {
+                result = authService.login(req);
+            }
+            return result.map(ResponseEntity::ok);
         });
     }
 
@@ -59,20 +70,39 @@ public class AuthController {
             ServerWebExchange exchange,
             @RequestBody(required = false) Map<String, String> body) {
         return Mono.defer(() -> {
-            ipRateLimiter.checkLimit("auth:refresh", exchange != null ? exchange.getRequest() : null,
-                    MAX_REFRESH_PER_MINUTE, RATE_LIMIT_WINDOW);
+            ServerHttpRequest request = exchange != null ? exchange.getRequest() : null;
+            ipRateLimiter.checkLimit("auth:refresh", request, MAX_REFRESH_PER_MINUTE, RATE_LIMIT_WINDOW);
             String refreshToken = body != null ? body.get("refreshToken") : null;
             if (refreshToken == null || refreshToken.isBlank()) {
                 return Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Refresh token 不能为空"));
             }
-            return authService.refresh(refreshToken).map(ResponseEntity::ok);
+            String clientIp = ipRateLimiter.extractClientIp(request);
+            Mono<AuthResponse> result = authService.refresh(refreshToken, clientIp);
+            if (result == null) {
+                result = authService.refresh(refreshToken);
+            }
+            return result.map(ResponseEntity::ok);
         });
     }
 
-    @GetMapping("/user/profile")
+    /** 保留无参重载以兼容既有单元测试直接调用 */
     public Mono<ResponseEntity<UserResponse>> getProfile() {
+        return getProfile(null);
+    }
+
+    @GetMapping("/user/profile")
+    public Mono<ResponseEntity<UserResponse>> getProfile(ServerWebExchange exchange) {
+        String clientIp = exchange != null
+                ? ipRateLimiter.extractClientIp(exchange.getRequest())
+                : null;
         return resolveCurrentUserId()
-                .flatMap(authService::getProfile)
+                .flatMap(userId -> {
+                    if (clientIp == null) {
+                        return authService.getProfile(userId);
+                    }
+                    Mono<UserResponse> result = authService.getProfile(userId, clientIp);
+                    return result != null ? result : authService.getProfile(userId);
+                })
                 .map(ResponseEntity::ok);
     }
 

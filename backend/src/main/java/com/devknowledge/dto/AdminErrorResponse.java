@@ -27,4 +27,8 @@ public class AdminErrorResponse {
     private String environment;
     private Long durationMs;
     private Instant createdAt;
+    private Boolean archived;
+    private Instant archivedAt;
+    private UUID archivedBy;
+    private String archiveNote;
 }

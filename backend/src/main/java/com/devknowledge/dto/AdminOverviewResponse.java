@@ -2,6 +2,7 @@ package com.devknowledge.dto;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.NoArgsConstructor;
 
 /**
  * 开发者后台概览指标。
@@ -9,6 +10,7 @@ import lombok.Data;
  * 同时补充细分 LLM 账单与 Embedding 独立口径。
  */
 @Data
+@NoArgsConstructor
 @AllArgsConstructor
 public class AdminOverviewResponse {
 

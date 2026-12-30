@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.UUID;
 
 /**
@@ -40,4 +41,17 @@ public class ErrorReport {
     private String environment;
     private Long durationMs;
     private Instant createdAt;
+
+    /** 是否已归档处理 */
+    private Boolean archived;
+
+    /** 归档时间 */
+    private OffsetDateTime archivedAt;
+
+    /** 执行归档的管理员用户 ID */
+    @TableField(typeHandler = UuidTypeHandler.class)
+    private UUID archivedBy;
+
+    /** 归档备注 */
+    private String archiveNote;
 }

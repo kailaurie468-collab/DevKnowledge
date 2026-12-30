@@ -26,4 +26,10 @@ public class User {
     private Instant createdAt;
 
     private Instant updatedAt;
+
+    private String registerIp;
+
+    private String lastLoginIp;
+
+    private Instant lastLoginAt;
 }

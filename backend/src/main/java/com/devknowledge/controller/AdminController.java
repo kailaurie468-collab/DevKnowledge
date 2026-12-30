@@ -7,6 +7,8 @@ import com.devknowledge.dto.AdminPageResponse;
 import com.devknowledge.dto.AdminRequestTraceResponse;
 import com.devknowledge.dto.AdminTraceDetailResponse;
 import com.devknowledge.dto.AdminUserResponse;
+import com.devknowledge.dto.ArchiveErrorRequest;
+import com.devknowledge.dto.BatchArchiveErrorsRequest;
 import com.devknowledge.dto.FeedbackStatusRequest;
 import com.devknowledge.security.AdminAccessService;
 import com.devknowledge.service.AdminService;
@@ -22,6 +24,7 @@ import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -57,12 +60,60 @@ public class AdminController {
     public Mono<ResponseEntity<List<AdminErrorResponse>>> errors(
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @RequestParam(defaultValue = "50") int limit,
-            @RequestParam(required = false) String requestId) {
+            @RequestParam(required = false) String requestId,
+            @RequestParam(required = false) String archived) {
         return requireAdmin(authorization)
-                .flatMap(ignored -> (requestId != null && !requestId.isBlank())
-                        ? adminService.listErrorsByRequestId(requestId)
-                        : adminService.listErrors(limit))
+                .flatMap(ignored -> {
+                    if (requestId != null && !requestId.isBlank()) {
+                        return adminService.listErrorsByRequestId(requestId);
+                    }
+                    if (archived != null && !archived.isBlank()) {
+                        return adminService.listErrors(limit, archived);
+                    }
+                    return adminService.listErrors(limit);
+                })
                 .map(ResponseEntity::ok);
+    }
+
+    /** 错误列表分页 + 多条件筛选（默认 archived=active 仅待处理错误） */
+    @GetMapping("/errors/page")
+    public Mono<ResponseEntity<AdminPageResponse<AdminErrorResponse>>> errorsPage(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @RequestParam(defaultValue = "active") String archived,
+            @RequestParam(required = false) String source,
+            @RequestParam(required = false) String errorType,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String requestId,
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        return requireAdmin(authorization)
+                .flatMap(ignored -> adminService.getErrorsPage(
+                        archived, source, errorType, keyword, requestId, page, size))
+                .map(ResponseEntity::ok);
+    }
+
+    /** 单条错误归档或恢复（非法 UUID 由 WebFlux 映射 400，记录不存在返回 404） */
+    @PatchMapping("/errors/{id}/archive")
+    public Mono<ResponseEntity<AdminErrorResponse>> archiveError(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @PathVariable UUID id,
+            @Valid @RequestBody(required = false) ArchiveErrorRequest request) {
+        boolean archived = request == null || request.getArchived() == null || request.getArchived();
+        String note = request != null ? request.getNote() : null;
+        return requireAdmin(authorization)
+                .flatMap(adminUserId -> adminService.archiveError(id, archived, adminUserId, note))
+                .map(ResponseEntity::ok)
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.NOT_FOUND, "错误记录不存在")));
+    }
+
+    /** 批量归档未处理错误（支持按 ids 勾选或按 before 时间阈值一键归档） */
+    @PostMapping("/errors/archive-batch")
+    public Mono<ResponseEntity<Map<String, Object>>> batchArchiveErrors(
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @Valid @RequestBody BatchArchiveErrorsRequest request) {
+        return requireAdmin(authorization)
+                .flatMap(adminUserId -> adminService.batchArchiveErrors(request, adminUserId))
+                .map(count -> ResponseEntity.ok(Map.<String, Object>of("archivedCount", count)));
     }
 
     /** 单条错误详情（含完整堆栈；非法 UUID 由 WebFlux 映射 400，记录不存在返回 404） */
@@ -86,14 +137,15 @@ public class AdminController {
                 .map(ResponseEntity::ok);
     }
 
-    /** 用户列表（分页） */
+    /** 用户列表（分页 + 可选邮箱/昵称关键词搜索） */
     @GetMapping("/users")
     public Mono<ResponseEntity<AdminPageResponse<AdminUserResponse>>> users(
             @RequestHeader(value = "Authorization", required = false) String authorization,
             @RequestParam(defaultValue = "1") int page,
-            @RequestParam(defaultValue = "20") int size) {
+            @RequestParam(defaultValue = "20") int size,
+            @RequestParam(required = false) String keyword) {
         return requireAdmin(authorization)
-                .flatMap(ignored -> adminService.listUsers(page, size))
+                .flatMap(ignored -> adminService.listUsers(page, size, keyword))
                 .map(ResponseEntity::ok);
     }
 
