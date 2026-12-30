@@ -12,6 +12,7 @@ import org.springframework.web.bind.support.WebExchangeBindException;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import com.devknowledge.service.RequestTiming;
+import com.devknowledge.service.SensitiveDataSanitizer;
 import reactor.core.publisher.Mono;
 
 import java.util.LinkedHashMap;
@@ -73,13 +74,21 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 显式 HTTP 状态异常（401 / 403 / 404 / 429 等）
-     * 仅 5xx 写入 RequestTiming 触发 error_reports 入库与邮件告警，4xx 维持不发邮件策略。
+     * 显式 HTTP 状态异常（401 / 402 / 403 / 404 / 429 / 503 等）
+     * 503 SERVICE_UNAVAILABLE 且带有明确业务提示时直接透传脱敏后的 reason 且不触发告警邮件风暴；
+     * 其余 5xx 写入 RequestTiming 触发 error_reports 入库与邮件告警，4xx 维持不发邮件策略。
      */
     @ExceptionHandler(ResponseStatusException.class)
     public Mono<ResponseEntity<Map<String, Object>>> handleResponseStatusException(
             ResponseStatusException e, ServerWebExchange exchange) {
         HttpStatusCode status = e.getStatusCode();
+        if (status.value() == HttpStatus.SERVICE_UNAVAILABLE.value()
+                && e.getReason() != null
+                && !e.getReason().isBlank()) {
+            String sanitizedReason = SensitiveDataSanitizer.sanitize(e.getReason());
+            log.warn("服务暂不可用(业务态 503): message={}", sanitizedReason);
+            return Mono.just(buildResponse(status, sanitizedReason));
+        }
         if (status.is5xxServerError()) {
             markTimingError(exchange, e);
             log.error("服务端状态异常: status={}", status.value(), e);
@@ -127,6 +136,7 @@ public class GlobalExceptionHandler {
         return switch (statusCode) {
             case 400 -> "请求参数无效";
             case 401 -> "未授权或登录已过期";
+            case 402 -> "可用额度已用尽，请切换其他配置";
             case 403 -> "无权访问该资源";
             case 404 -> "请求的资源不存在";
             case 429 -> "请求过于频繁，请稍后再试";

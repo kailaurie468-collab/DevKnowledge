@@ -23,6 +23,8 @@ import com.devknowledge.model.UserActivity;
 import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.model.WikiIndex;
 import com.devknowledge.service.ai.AiChunk;
+import com.devknowledge.service.ai.AiProviderAdapter;
+import com.devknowledge.service.ai.AiProviderFactory;
 import com.devknowledge.service.ai.DemoToolProvider;
 import com.devknowledge.service.ai.ReActAgent;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -31,6 +33,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.server.ResponseStatusException;
@@ -308,6 +311,80 @@ class DemoAndWikiSkillLoopTest {
             assertThat(events).extracting(ServerSentEvent::event)
                     .containsExactly("text", "warning", "metadata", "done");
             assertThat(events.get(1).data()).contains("finish_reason=length");
+        }
+
+        @Test
+        @DisplayName("B5：托管额度/并发/通道状态异常（402/429/503）不记 AI_ERROR 且不写入 eval_badcase_inbox，SSE error 经过脱敏")
+        void managedQuotaStatusErrorSkipsAiErrorAndBadcaseInboxAndSanitizesSseError() {
+            EvalBadcaseService badcaseService = mock(EvalBadcaseService.class);
+
+            // 场景 1：真实 ReActAgent 流式输出中途触发 429 并发限制 -> 不记 AI_ERROR、不入 eval_badcase_inbox、输出干净文案
+            AiProviderAdapter midStream429Adapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<com.devknowledge.service.ai.AiFunction> tools, UserAiConfig cfg) {
+                    return Flux.concat(
+                            Flux.just(AiChunk.text("首段输出")),
+                            Flux.error(new ResponseStatusException(
+                                    HttpStatus.TOO_MANY_REQUESTS,
+                                    "该官方赠送额度当前并发请求已达上限，请稍后再试")));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+            ReActAgent realAgent = new ReActAgent(new AiProviderFactory(List.of(midStream429Adapter)));
+            DemoService realDemoService = new DemoService(
+                    realAgent, aiConfigMapper, aiConfigService, demoMapper, frameworkMapper,
+                    toolProvider, kbService, ragMetricMapper, wikiRetrievalService, skillService,
+                    jiebaSegmenter, objectMapper);
+            realDemoService.setEvalBadcaseService(badcaseService);
+            when(aiConfigService.getActiveDecryptedConfig(userId)).thenReturn(Mono.just(decryptedConfig));
+
+            GenerateDemoRequest req = new GenerateDemoRequest();
+            req.setPrompt("写一个函数");
+            req.setRetrievalSource("none");
+
+            RequestTiming timing = new RequestTiming("req-managed-429", "POST", "/api/demos/generate", "test", "1.0");
+            List<ServerSentEvent<String>> events = realDemoService.generateDemo(userId, req)
+                    .contextWrite(ctx -> ctx.put(RequestTiming.CONTEXT_KEY, timing))
+                    .collectList()
+                    .block(Duration.ofSeconds(3));
+
+            assertThat(events).extracting(ServerSentEvent::event).containsExactly("text", "error", "done");
+            assertThat(events.get(1).data())
+                    .isEqualTo("该官方赠送额度当前并发请求已达上限，请稍后再试")
+                    .doesNotContain("429");
+            assertThat(timing.snapshot("SUCCESS", 200, null, userId).errorCode()).isNull();
+            verify(badcaseService, never()).captureWeakSignalAsync(any());
+
+            // 场景 2：前置配置校验 402 -> 透传 402、不记 timing error、不写 eval_badcase_inbox
+            when(aiConfigService.getActiveDecryptedConfig(userId))
+                    .thenReturn(Mono.error(new ResponseStatusException(HttpStatus.PAYMENT_REQUIRED, "官方赠送额度已用完")));
+            RequestTiming timing402 = new RequestTiming("req-managed-402", "POST", "/api/demos/generate", "test", "1.0");
+            assertThatThrownBy(() -> realDemoService.generateDemo(userId, req)
+                    .contextWrite(ctx -> ctx.put(RequestTiming.CONTEXT_KEY, timing402))
+                    .collectList()
+                    .block(Duration.ofSeconds(2)))
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                            .isEqualTo(HttpStatus.PAYMENT_REQUIRED));
+            assertThat(timing402.snapshot("ERROR", 402, null, userId).errorCode()).isNull();
+            verify(badcaseService, never()).captureWeakSignalAsync(any());
+
+            // 场景 3：toSseEvent 对 AiChunk.error 中的敏感凭据强制脱敏
+            ServerSentEvent<String> sanitizedEvt = realDemoService.toSseEvent(
+                    AiChunk.error("调用失败 Bearer sk-super-secret-xyz"));
+            assertThat(sanitizedEvt.data())
+                    .contains("Bearer [REDACTED]")
+                    .doesNotContain("sk-super-secret-xyz");
         }
     }
 

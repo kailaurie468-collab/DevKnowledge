@@ -15,9 +15,12 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
@@ -27,6 +30,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -307,6 +311,45 @@ class WikiSingleSourceTest {
             verify(wikiFileService, times(1)).readPage(userId, "entities/zustand.md");
             verify(wikiEntityMapper).updateLazyBackfilledContent(
                     eq(legacyEntityId), contains("Zustand 旧镜像内容"), anyString(), anyString(), anyString());
+        }
+
+        @Test
+        @DisplayName("B5：compileFromKbDocument 前置校验 AI 配置避免 402/403/503 留下 processing 脏记录，并透传状态异常不吞成 200")
+        void compilePrechecksAiConfigAndPropagatesStatusExceptionsWithoutDirtyRecord() {
+            AiConfigService mockAiConfig = mock(AiConfigService.class);
+            wikiIngestService.setAiConfigService(mockAiConfig);
+
+            KbDocument readyDoc = new KbDocument();
+            readyDoc.setId(kbDocId);
+            readyDoc.setKbId(kbId);
+            readyDoc.setFilename("quota-check.md");
+            readyDoc.setStatus("ready");
+            readyDoc.setContent("# Test\n内容详情");
+
+            // 1. 前置校验返回 402 -> 不插入 wiki_documents(processing) 且直接透传 402
+            when(mockAiConfig.getActiveDecryptedConfig(userId))
+                    .thenReturn(Mono.error(new ResponseStatusException(HttpStatus.PAYMENT_REQUIRED, "官方赠送额度已用完")));
+            assertThatThrownBy(() -> wikiIngestService.compileFromKbDocument(userId, readyDoc).block(Duration.ofSeconds(2)))
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                            .isEqualTo(HttpStatus.PAYMENT_REQUIRED));
+            verify(wikiDocumentMapper, never()).insert(any(WikiDocument.class));
+            verify(wikiLlmService, never()).analyzeEntities(any(), anyString(), anyString());
+
+            // 2. 前置通过但 LLM 调用期间触发 429 -> 清理瞬态 processing 记录并透传 429（不吞成 200）
+            UserAiConfig cfg = new UserAiConfig();
+            cfg.setProvider("openai");
+            cfg.setModel("gpt-4o-mini");
+            when(mockAiConfig.getActiveDecryptedConfig(userId)).thenReturn(Mono.just(cfg));
+            when(wikiLlmService.analyzeEntities(eq(userId), anyString(), eq("quota-check.md")))
+                    .thenReturn(Mono.error(new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "并发请求已达上限")));
+
+            assertThatThrownBy(() -> wikiIngestService.compileFromKbDocument(userId, readyDoc).block(Duration.ofSeconds(2)))
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                            .isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
+            verify(wikiDocumentMapper, times(1)).insert(any(WikiDocument.class));
+            verify(wikiDocumentMapper, times(1)).deleteById(any(UUID.class));
         }
     }
 

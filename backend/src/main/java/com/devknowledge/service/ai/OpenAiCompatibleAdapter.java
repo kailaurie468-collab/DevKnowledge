@@ -3,6 +3,9 @@ package com.devknowledge.service.ai;
 import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.security.OutboundUrlValidator;
 import com.devknowledge.service.SensitiveDataSanitizer;
+import com.devknowledge.service.TokenCounterService;
+import com.devknowledge.service.config.RuntimeConfigReader;
+import com.devknowledge.service.grant.PlatformTokenGrantService;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -11,17 +14,22 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.ExchangeStrategies;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientRequestException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import reactor.netty.http.client.HttpClient;
 
+import java.net.URI;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeoutException;
@@ -70,13 +78,23 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
     private static final Duration DEFAULT_STRUCTURED_TIMEOUT = Duration.ofSeconds(30);
     /** 提升单响应块缓冲上限至 2MB，避免大 JSON 响应触发 256KB DataBufferLimitException */
     private static final int MAX_IN_MEMORY_SIZE = 2 * 1024 * 1024;
+    /** 共享编解码策略，避免每次请求重建 ExchangeStrategies */
+    private static final ExchangeStrategies EXCHANGE_STRATEGIES = ExchangeStrategies.builder()
+            .codecs(c -> c.defaultCodecs().maxInMemorySize(MAX_IN_MEMORY_SIZE))
+            .build();
     /** 匹配 r1 独立词段（避免误匹配 router1 等非推理模型名） */
     private static final Pattern R1_TOKEN_PATTERN = Pattern.compile("(?:^|[-/_:.])r1(?:$|[-/_:.])");
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final OutboundUrlValidator outboundUrlValidator;
-    private final Duration streamChunkIdleTimeout;
+    private final Duration baseStreamChunkIdleTimeout;
+    private volatile Duration streamChunkIdleTimeout;
+    private volatile RuntimeConfigReader configReader;
+    private volatile PlatformTokenGrantService platformTokenGrantService;
+    private volatile TokenCounterService tokenCounterService;
     private final ReactorClientHttpConnector clientHttpConnector;
+    /** 共享单例 WebClient：按次请求动态传入完整 URI 与 Authorization Header，避免重复构建编解码与客户端实例 */
+    private final WebClient webClient;
 
     public OpenAiCompatibleAdapter(OutboundUrlValidator outboundUrlValidator) {
         this(outboundUrlValidator, DEFAULT_STREAM_CHUNK_IDLE_TIMEOUT);
@@ -97,15 +115,60 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
      */
     public OpenAiCompatibleAdapter(OutboundUrlValidator outboundUrlValidator, Duration streamChunkIdleTimeout) {
         this.outboundUrlValidator = Objects.requireNonNull(outboundUrlValidator, "outboundUrlValidator 不能为空");
-        this.streamChunkIdleTimeout = (streamChunkIdleTimeout != null && !streamChunkIdleTimeout.isNegative()
+        Duration resolvedBase = (streamChunkIdleTimeout != null && !streamChunkIdleTimeout.isNegative()
                 && !streamChunkIdleTimeout.isZero())
                 ? streamChunkIdleTimeout
                 : DEFAULT_STREAM_CHUNK_IDLE_TIMEOUT;
+        this.baseStreamChunkIdleTimeout = resolvedBase;
+        this.streamChunkIdleTimeout = resolvedBase;
         HttpClient httpClient = HttpClient.create()
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, CONNECT_TIMEOUT_MILLIS)
                 .option(ChannelOption.SO_KEEPALIVE, true)
                 .responseTimeout(RESPONSE_HEADER_TIMEOUT);
         this.clientHttpConnector = new ReactorClientHttpConnector(httpClient);
+        this.webClient = WebClient.builder()
+                .clientConnector(this.clientHttpConnector)
+                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .exchangeStrategies(EXCHANGE_STRATEGIES)
+                .build();
+    }
+
+    @Autowired(required = false)
+    public void setRuntimeConfigReader(RuntimeConfigReader configReader) {
+        this.configReader = configReader;
+        if (configReader != null) {
+            refreshFromConfig();
+            configReader.registerListener("ai.", this::refreshFromConfig);
+        }
+    }
+
+    @Autowired(required = false)
+    public void setPlatformTokenGrantService(PlatformTokenGrantService platformTokenGrantService) {
+        this.platformTokenGrantService = platformTokenGrantService;
+    }
+
+    @Autowired(required = false)
+    public void setTokenCounterService(TokenCounterService tokenCounterService) {
+        this.tokenCounterService = tokenCounterService;
+    }
+
+    /**
+     * 从动态运行配置中心刷新 AI 流式空闲超时时间。
+     */
+    public void refreshFromConfig() {
+        RuntimeConfigReader reader = this.configReader;
+        if (reader == null) {
+            return;
+        }
+        long fallbackSeconds = Math.max(1L, baseStreamChunkIdleTimeout.toSeconds());
+        long configuredSeconds = reader.getLong("ai.stream_idle_timeout_seconds", fallbackSeconds);
+        this.streamChunkIdleTimeout = configuredSeconds > 0
+                ? Duration.ofSeconds(configuredSeconds)
+                : baseStreamChunkIdleTimeout;
+    }
+
+    public Duration getStreamChunkIdleTimeout() {
+        return this.streamChunkIdleTimeout;
     }
 
     @Override
@@ -129,10 +192,11 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                                          UserAiConfig config,
                                          Consumer<LlmUsageCapture.UsageSnapshot> onUsage) {
         return Flux.deferContextual(ctx ->
-                Mono.fromRunnable(() -> validateConfigAndOutboundUrl(config))
+                Mono.fromCallable(() -> validateConfigAndOutboundUrl(config))
                         .subscribeOn(Schedulers.boundedElastic())
-                        .thenMany(Flux.defer(() -> {
-                            WebClient client = buildClient(config);
+                        .flatMapMany(remainingGrantOpt -> {
+                            URI completionsUri = resolveChatCompletionsUri(config);
+                            String authHeader = buildAuthHeader(config);
                             LlmUsageCapture contextCapture = LlmUsageCapture.fromContext(ctx);
                             @SuppressWarnings("unchecked")
                             AtomicReference<UsageProbeSnapshot> usageProbeRef =
@@ -148,8 +212,10 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                             Map<String, Object> body = new LinkedHashMap<>();
                             body.put("model", config.getModel());
                             body.put("messages", msgList);
-                            if (config.getMaxTokens() != null) {
-                                body.put("max_tokens", config.getMaxTokens());
+                            Integer effectiveMaxTokens = resolveEffectiveMaxTokens(
+                                    config, null, remainingGrantOpt.orElse(null));
+                            if (effectiveMaxTokens != null) {
+                                body.put("max_tokens", effectiveMaxTokens);
                             }
                             body.put("stream", true);
                             body.put("stream_options", orderedStreamOptions());
@@ -160,46 +226,69 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                             StringBuffer reasoningCollector = new StringBuffer();
                             List<ChatMessage> userMessages = List.of(ChatMessage.user(safeUser));
 
-                            return postStreamWithUsageFallback(client, body)
-                                    .doOnNext(chunk -> {
-                                        log.debug("AI 流式补全响应块已接收");
-                                        captureUsageFromChunk(chunk, latestUsage, usageProbeRef);
-                                        JsonNode delta = extractDelta(chunk);
-                                        if (delta != null && delta.has("reasoning_content")
-                                                && !delta.get("reasoning_content").isNull()) {
-                                            String r = delta.get("reasoning_content").asText();
-                                            if (!r.isEmpty()) {
-                                                reasoningCollector.append(r);
+                            UUID grantId = config.getGrantId();
+                            PlatformTokenGrantService grantService = this.platformTokenGrantService;
+                            AtomicBoolean slotAcquired = new AtomicBoolean(false);
+                            if (grantId != null && grantService != null) {
+                                if (!grantService.acquireInFlightSlot(grantId)) {
+                                    return Flux.error(new ResponseStatusException(
+                                            HttpStatus.TOO_MANY_REQUESTS,
+                                            "该官方赠送额度当前并发请求已达上限，请稍后再试"));
+                                }
+                                slotAcquired.set(true);
+                            }
+
+                            Runnable releaseSlot = () -> {
+                                if (slotAcquired.compareAndSet(true, false) && grantService != null) {
+                                    grantService.releaseInFlightSlot(grantId);
+                                }
+                            };
+
+                            try {
+                                Flux<String> stream = postStreamWithUsageFallback(completionsUri, authHeader, body)
+                                        .doOnNext(chunk -> {
+                                            log.debug("AI 流式补全响应块已接收");
+                                            captureUsageFromChunk(chunk, latestUsage, usageProbeRef);
+                                            JsonNode delta = extractDelta(chunk);
+                                            if (delta != null && delta.has("reasoning_content")
+                                                    && !delta.get("reasoning_content").isNull()) {
+                                                String r = delta.get("reasoning_content").asText();
+                                                if (!r.isEmpty()) {
+                                                    reasoningCollector.append(r);
+                                                }
                                             }
-                                        }
-                                    })
-                                    .handle((JsonNode chunk, reactor.core.publisher.SynchronousSink<String> sink) -> {
-                                        String text = extractContentText(chunk);
-                                        if (text != null && !text.isEmpty()) {
-                                            outputCollector.append(text);
-                                            sink.next(text);
-                                        }
-                                    })
-                                    .doOnComplete(() -> {
-                                        if (reported.compareAndSet(false, true)) {
-                                            reportRoundUsage(
-                                                    latestUsage.get(),
-                                                    onUsage,
-                                                    contextCapture,
-                                                    safeSystem,
-                                                    userMessages,
-                                                    combineOutputAndReasoning(
-                                                            outputCollector.toString(),
-                                                            reasoningCollector.toString()));
-                                        }
-                                    })
-                                    .doOnCancel(() -> {
-                                        if (reported.compareAndSet(false, true)) {
+                                        })
+                                        .handle((JsonNode chunk, reactor.core.publisher.SynchronousSink<String> sink) -> {
+                                            String text = extractContentText(chunk);
+                                            if (text != null && !text.isEmpty()) {
+                                                outputCollector.append(text);
+                                                sink.next(text);
+                                            }
+                                        })
+                                        .doOnComplete(() -> {
+                                            if (reported.compareAndSet(false, true)) {
+                                                reportRoundUsage(
+                                                        config,
+                                                        latestUsage.get(),
+                                                        onUsage,
+                                                        contextCapture,
+                                                        safeSystem,
+                                                        userMessages,
+                                                        combineOutputAndReasoning(
+                                                                outputCollector.toString(),
+                                                                reasoningCollector.toString()));
+                                            }
+                                        })
+                                        .doOnError(err -> {
                                             String partial = combineOutputAndReasoning(
                                                     outputCollector.toString(),
                                                     reasoningCollector.toString());
-                                            if (latestUsage.get() != null || !partial.isEmpty()) {
+                                            boolean shouldCharge = latestUsage.get() != null
+                                                    || !partial.isEmpty()
+                                                    || (grantId != null && !isNonBillableUpstreamError(err));
+                                            if (shouldCharge && reported.compareAndSet(false, true)) {
                                                 reportRoundUsage(
+                                                        config,
                                                         latestUsage.get(),
                                                         onUsage,
                                                         contextCapture,
@@ -207,9 +296,37 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                                                         userMessages,
                                                         partial);
                                             }
-                                        }
-                                    });
-                        })));
+                                        })
+                                        .doOnCancel(() -> {
+                                            if (reported.compareAndSet(false, true)) {
+                                                String partial = combineOutputAndReasoning(
+                                                        outputCollector.toString(),
+                                                        reasoningCollector.toString());
+                                                if (grantId != null || latestUsage.get() != null || !partial.isEmpty()) {
+                                                    reportRoundUsage(
+                                                            config,
+                                                            latestUsage.get(),
+                                                            onUsage,
+                                                            contextCapture,
+                                                            safeSystem,
+                                                            userMessages,
+                                                            partial);
+                                                }
+                                            }
+                                        });
+
+                                if (isManagedGrant(config)) {
+                                    stream = stream.onErrorMap(err -> sanitizeManagedGrantError(config, err));
+                                }
+
+                                return stream
+                                        .doOnTerminate(releaseSlot)
+                                        .doFinally(signal -> releaseSlot.run());
+                            } catch (Throwable ex) {
+                                releaseSlot.run();
+                                return Flux.error(ex);
+                            }
+                        }));
     }
 
     @Override
@@ -227,10 +344,11 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                                          UserAiConfig config,
                                          Consumer<LlmUsageCapture.UsageSnapshot> onUsage) {
         return Flux.deferContextual(ctx ->
-                Mono.fromRunnable(() -> validateConfigAndOutboundUrl(config))
+                Mono.fromCallable(() -> validateConfigAndOutboundUrl(config))
                         .subscribeOn(Schedulers.boundedElastic())
-                        .thenMany(Flux.defer(() -> {
-                            WebClient client = buildClient(config);
+                        .flatMapMany(remainingGrantOpt -> {
+                            URI completionsUri = resolveChatCompletionsUri(config);
+                            String authHeader = buildAuthHeader(config);
                             LlmUsageCapture contextCapture = LlmUsageCapture.fromContext(ctx);
                             @SuppressWarnings("unchecked")
                             AtomicReference<UsageProbeSnapshot> usageProbeRef =
@@ -250,8 +368,10 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                             if (!toolList.isEmpty()) {
                                 body.put("tools", toolList);
                             }
-                            if (config.getMaxTokens() != null) {
-                                body.put("max_tokens", config.getMaxTokens());
+                            Integer effectiveMaxTokens = resolveEffectiveMaxTokens(
+                                    config, null, remainingGrantOpt.orElse(null));
+                            if (effectiveMaxTokens != null) {
+                                body.put("max_tokens", effectiveMaxTokens);
                             }
                             body.put("stream", true);
                             body.put("stream_options", orderedStreamOptions());
@@ -269,114 +389,144 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                             AtomicBoolean reported = new AtomicBoolean(false);
                             int syntheticRound = countAssistantToolTurns(safeMessages);
 
-                            return postStreamWithUsageFallback(client, body)
-                                    .doOnNext(chunk -> {
-                                        log.debug("AI 流式响应块已接收");
-                                        captureUsageFromChunk(chunk, latestUsage);
-                                        String fr = extractFinishReason(chunk);
-                                        if (fr != null && !fr.isBlank()) {
-                                            finishReasonRef.set(fr);
-                                        }
-                                    })
-                                    .doOnError(e -> log.error("AI 流式调用错误: type={}, message={}",
-                                            e.getClass().getSimpleName(), SensitiveDataSanitizer.sanitize(e.getMessage())))
-                                    .doOnComplete(() -> log.info("AI 流式调用完成"))
-                                    .flatMapIterable(chunk -> {
-                                        JsonNode delta = extractDelta(chunk);
-                                        if (delta == null) {
-                                            return handleNonDeltaMessageChunk(
-                                                    chunk, reasoningBuilder, contentBuilder, sawReasoningField, toolAcc);
-                                        }
+                            UUID grantId = config.getGrantId();
+                            PlatformTokenGrantService grantService = this.platformTokenGrantService;
+                            AtomicBoolean slotAcquired = new AtomicBoolean(false);
+                            if (grantId != null && grantService != null) {
+                                if (!grantService.acquireInFlightSlot(grantId)) {
+                                    return Flux.error(new ResponseStatusException(
+                                            HttpStatus.TOO_MANY_REQUESTS,
+                                            "该官方赠送额度当前并发请求已达上限，请稍后再试"));
+                                }
+                                slotAcquired.set(true);
+                            }
 
-                                        List<AiChunk> emitted = new ArrayList<>(2);
+                            Runnable releaseSlot = () -> {
+                                if (slotAcquired.compareAndSet(true, false) && grantService != null) {
+                                    grantService.releaseInFlightSlot(grantId);
+                                }
+                            };
 
-                                        // 1. 记录上游是否出现 reasoning_content 字段，并实时发射非空思考片段
-                                        if (delta.has("reasoning_content") && !delta.get("reasoning_content").isNull()) {
-                                            sawReasoningField.set(true);
-                                            String r = delta.get("reasoning_content").asText();
-                                            if (!r.isEmpty()) {
-                                                reasoningBuilder.append(r);
-                                                emitted.add(AiChunk.thought(r));
+                            try {
+                                Flux<AiChunk> stream = postStreamWithUsageFallback(completionsUri, authHeader, body)
+                                        .doOnNext(chunk -> {
+                                            log.debug("AI 流式响应块已接收");
+                                            captureUsageFromChunk(chunk, latestUsage, usageProbeRef);
+                                            String fr = extractFinishReason(chunk);
+                                            if (fr != null && !fr.isBlank()) {
+                                                finishReasonRef.set(fr);
                                             }
-                                        }
-
-                                        // 2. 按 index 聚合工具调用分片（id 仅非空首次写入不覆盖，流结束后统一发出）
-                                        JsonNode toolCalls = delta.get("tool_calls");
-                                        if (toolCalls != null && toolCalls.isArray() && !toolCalls.isEmpty()) {
-                                            accumulateToolCallDeltas(toolCalls, toolAcc);
-                                        }
-
-                                        // 3. 实时发送文本增量（打字机效果，不因同帧含 tool_calls 而丢文本）
-                                        if (delta.has("content") && !delta.get("content").isNull()) {
-                                            String c = delta.get("content").asText();
-                                            if (!c.isEmpty()) {
-                                                contentBuilder.append(c);
-                                                emitted.add(AiChunk.text(c));
+                                        })
+                                        .doOnError(e -> {
+                                            if (grantId != null && (e instanceof WebClientResponseException || e instanceof WebClientRequestException)) {
+                                                log.error("托管 AI 流式调用错误: grantId={}, type={}",
+                                                        grantId, e.getClass().getSimpleName());
+                                            } else {
+                                                log.error("AI 流式调用错误: type={}, message={}",
+                                                        e.getClass().getSimpleName(), SensitiveDataSanitizer.sanitize(e.getMessage()));
                                             }
-                                        }
-
-                                        return emitted;
-                                    })
-                                    .concatWith(Flux.defer(() -> {
-                                        String reasoningText = reasoningBuilder.toString();
-                                        // 命中上游 reasoning_content 或推理模型时保留非 null（含空串），否则为 null 防 OpenAI 400
-                                        String chunkReasoning = (sawReasoningField.get() || isReasoningModel(modelName))
-                                                ? reasoningText
-                                                : null;
-
-                                        log.info("AI 输出汇总 - reasoning长度: {}, toolCall数量: {}",
-                                                reasoningText.length(), toolAcc.size());
-
-                                        List<AiChunk> result = new ArrayList<>();
-                                        StringBuilder fallbackOutput = new StringBuilder(
-                                                combineOutputAndReasoning(contentBuilder.toString(), reasoningText));
-
-                                        for (Map.Entry<Integer, ToolCallAccumulator> entry : toolAcc.entrySet()) {
-                                            int idx = entry.getKey();
-                                            ToolCallAccumulator acc = entry.getValue();
-                                            String callId = !acc.id.isEmpty()
-                                                    ? acc.id
-                                                    : ("call_" + syntheticRound + "_" + idx);
-                                            String fnName = acc.name;
-                                            String fnArgs = acc.arguments.toString();
-                                            if (!fnName.isEmpty() && fnArgs.isEmpty()) {
-                                                fnArgs = "{}";
+                                        })
+                                        .doOnComplete(() -> log.info("AI 流式调用完成"))
+                                        .flatMapIterable(chunk -> {
+                                            JsonNode delta = extractDelta(chunk);
+                                            if (delta == null) {
+                                                return handleNonDeltaMessageChunk(
+                                                        chunk, reasoningBuilder, contentBuilder, sawReasoningField, toolAcc);
                                             }
-                                            log.info("AI 请求调用工具 [{}]: id={}, name={}, argsLength={}",
-                                                    idx, callId, fnName, fnArgs.length());
-                                            if (!fallbackOutput.isEmpty()) {
-                                                fallbackOutput.append('\n');
+
+                                            List<AiChunk> emitted = new ArrayList<>(2);
+
+                                            // 1. 记录上游是否出现 reasoning_content 字段，并实时发射非空思考片段
+                                            if (delta.has("reasoning_content") && !delta.get("reasoning_content").isNull()) {
+                                                sawReasoningField.set(true);
+                                                String r = delta.get("reasoning_content").asText();
+                                                if (!r.isEmpty()) {
+                                                    reasoningBuilder.append(r);
+                                                    emitted.add(AiChunk.thought(r));
+                                                }
                                             }
-                                            fallbackOutput.append(fnName).append(' ').append(fnArgs);
-                                            result.add(AiChunk.toolCall(callId, fnName, fnArgs, chunkReasoning));
-                                        }
 
-                                        if ("length".equalsIgnoreCase(finishReasonRef.get())) {
-                                            log.warn("AI 单次流式输出触发长度上限截断: provider={}, model={}, maxTokens={}",
-                                                    config.getProvider(), modelName, config.getMaxTokens());
-                                            result.add(AiChunk.warning(
-                                                    "模型单次输出已达到长度上限（finish_reason=length），末尾内容可能未完整生成。可在 AI 设置调大 max_tokens 或拆分需求分段生成。"));
-                                        }
+                                            // 2. 按 index 聚合工具调用分片（id 仅非空首次写入不覆盖，流结束后统一发出）
+                                            JsonNode toolCalls = delta.get("tool_calls");
+                                            if (toolCalls != null && toolCalls.isArray() && !toolCalls.isEmpty()) {
+                                                accumulateToolCallDeltas(toolCalls, toolAcc);
+                                            }
 
-                                        if (reported.compareAndSet(false, true)) {
-                                            reportRoundUsage(
-                                                    latestUsage.get(),
-                                                    onUsage,
-                                                    contextCapture,
-                                                    safeSystem,
-                                                    safeMessages,
-                                                    fallbackOutput.toString());
-                                        }
+                                            // 3. 实时发送文本增量（打字机效果，不因同帧含 tool_calls 而丢文本）
+                                            if (delta.has("content") && !delta.get("content").isNull()) {
+                                                String c = delta.get("content").asText();
+                                                if (!c.isEmpty()) {
+                                                    contentBuilder.append(c);
+                                                    emitted.add(AiChunk.text(c));
+                                                }
+                                            }
 
-                                        return Flux.fromIterable(result);
-                                    }))
-                                    .doOnCancel(() -> {
-                                        if (reported.compareAndSet(false, true)) {
+                                            return emitted;
+                                        })
+                                        .concatWith(Flux.defer(() -> {
+                                            String reasoningText = reasoningBuilder.toString();
+                                            // 命中上游 reasoning_content 或推理模型时保留非 null（含空串），否则为 null 防 OpenAI 400
+                                            String chunkReasoning = (sawReasoningField.get() || isReasoningModel(modelName))
+                                                    ? reasoningText
+                                                    : null;
+
+                                            log.info("AI 输出汇总 - reasoning长度: {}, toolCall数量: {}",
+                                                    reasoningText.length(), toolAcc.size());
+
+                                            List<AiChunk> result = new ArrayList<>();
+                                            StringBuilder fallbackOutput = new StringBuilder(
+                                                    combineOutputAndReasoning(contentBuilder.toString(), reasoningText));
+
+                                            for (Map.Entry<Integer, ToolCallAccumulator> entry : toolAcc.entrySet()) {
+                                                int idx = entry.getKey();
+                                                ToolCallAccumulator acc = entry.getValue();
+                                                String callId = !acc.id.isEmpty()
+                                                        ? acc.id
+                                                        : ("call_" + syntheticRound + "_" + idx);
+                                                String fnName = acc.name;
+                                                String fnArgs = acc.arguments.toString();
+                                                if (!fnName.isEmpty() && fnArgs.isEmpty()) {
+                                                    fnArgs = "{}";
+                                                }
+                                                log.info("AI 请求调用工具 [{}]: id={}, name={}, argsLength={}",
+                                                        idx, callId, fnName, fnArgs.length());
+                                                if (!fallbackOutput.isEmpty()) {
+                                                    fallbackOutput.append('\n');
+                                                }
+                                                fallbackOutput.append(fnName).append(' ').append(fnArgs);
+                                                result.add(AiChunk.toolCall(callId, fnName, fnArgs, chunkReasoning));
+                                            }
+
+                                            if ("length".equalsIgnoreCase(finishReasonRef.get())) {
+                                                log.warn("AI 单次流式输出触发长度上限截断: provider={}, model={}, maxTokens={}",
+                                                        config.getProvider(), modelName, effectiveMaxTokens);
+                                                result.add(AiChunk.warning(
+                                                        "模型单次输出已达到长度上限（finish_reason=length），末尾内容可能未完整生成。可在 AI 设置调大 max_tokens 或拆分需求分段生成。"));
+                                            }
+
+                                            if (reported.compareAndSet(false, true)) {
+                                                reportRoundUsage(
+                                                        config,
+                                                        latestUsage.get(),
+                                                        onUsage,
+                                                        contextCapture,
+                                                        safeSystem,
+                                                        safeMessages,
+                                                        fallbackOutput.toString());
+                                            }
+
+                                            return Flux.fromIterable(result);
+                                        }))
+                                        .doOnError(err -> {
                                             String partial = combineOutputAndReasoning(
                                                     contentBuilder.toString(),
                                                     reasoningBuilder.toString());
-                                            if (latestUsage.get() != null || !partial.isEmpty()) {
+                                            boolean shouldCharge = latestUsage.get() != null
+                                                    || !partial.isEmpty()
+                                                    || (grantId != null && !isNonBillableUpstreamError(err));
+                                            if (shouldCharge && reported.compareAndSet(false, true)) {
                                                 reportRoundUsage(
+                                                        config,
                                                         latestUsage.get(),
                                                         onUsage,
                                                         contextCapture,
@@ -384,9 +534,37 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                                                         safeMessages,
                                                         partial);
                                             }
-                                        }
-                                    });
-                        })));
+                                        })
+                                        .doOnCancel(() -> {
+                                            if (reported.compareAndSet(false, true)) {
+                                                String partial = combineOutputAndReasoning(
+                                                        contentBuilder.toString(),
+                                                        reasoningBuilder.toString());
+                                                if (grantId != null || latestUsage.get() != null || !partial.isEmpty()) {
+                                                    reportRoundUsage(
+                                                            config,
+                                                            latestUsage.get(),
+                                                            onUsage,
+                                                            contextCapture,
+                                                            safeSystem,
+                                                            safeMessages,
+                                                            partial);
+                                                }
+                                            }
+                                        });
+
+                                if (isManagedGrant(config)) {
+                                    stream = stream.onErrorMap(err -> sanitizeManagedGrantError(config, err));
+                                }
+
+                                return stream
+                                        .doOnTerminate(releaseSlot)
+                                        .doFinally(signal -> releaseSlot.run());
+                            } catch (Throwable ex) {
+                                releaseSlot.run();
+                                return Flux.error(ex);
+                            }
+                        }));
     }
 
     /**
@@ -399,10 +577,11 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                                            int maxTokens,
                                            Duration timeout) {
         return Mono.deferContextual(ctx ->
-                Mono.fromRunnable(() -> validateConfigAndOutboundUrl(config))
+                Mono.fromCallable(() -> validateConfigAndOutboundUrl(config))
                         .subscribeOn(Schedulers.boundedElastic())
-                        .then(Mono.defer(() -> {
-                            WebClient client = buildClient(config);
+                        .flatMap(remainingGrantOpt -> {
+                            URI completionsUri = resolveChatCompletionsUri(config);
+                            String authHeader = buildAuthHeader(config);
                             LlmUsageCapture contextCapture = LlmUsageCapture.fromContext(ctx);
                             List<ChatMessage> safeMessages = messages != null ? List.copyOf(messages) : List.of();
                             String modelName = config.getModel();
@@ -413,7 +592,9 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                             if (responseFormat != null && !responseFormat.isEmpty()) {
                                 body.put("response_format", responseFormat);
                             }
-                            Integer effectiveMaxTokens = maxTokens > 0 ? maxTokens : config.getMaxTokens();
+                            Integer requestedMaxTokens = maxTokens > 0 ? maxTokens : config.getMaxTokens();
+                            Integer effectiveMaxTokens = resolveEffectiveMaxTokens(
+                                    config, requestedMaxTokens, remainingGrantOpt.orElse(null));
                             if (effectiveMaxTokens != null && effectiveMaxTokens > 0) {
                                 body.put("max_tokens", effectiveMaxTokens);
                             }
@@ -423,30 +604,77 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                                     ? timeout
                                     : DEFAULT_STRUCTURED_TIMEOUT;
 
-                            return client.post()
-                                    .uri("/chat/completions")
-                                    .accept(MediaType.APPLICATION_JSON)
-                                    .bodyValue(body)
-                                    .retrieve()
-                                    .bodyToMono(String.class)
-                                    .timeout(effectiveTimeout)
-                                    .flatMap(rawResponse -> {
-                                        JsonNode root = tryParseTree(rawResponse);
-                                        if (root == null) {
-                                            return Mono.error(new IllegalStateException("AI 结构化调用返回了非 JSON 响应体"));
-                                        }
-                                        String upstreamError = extractUpstreamErrorMessage(root);
-                                        if (upstreamError != null) {
-                                            return Mono.error(new IllegalStateException(
-                                                    "上游 AI 返回错误: " + SensitiveDataSanitizer.sanitize(upstreamError)));
-                                        }
-                                        String content = extractMessageContent(root);
-                                        String safeContent = content != null ? content : "";
-                                        LlmUsageCapture.UsageSnapshot usage = extractUsageSnapshot(root);
-                                        reportRoundUsage(usage, null, contextCapture, "", safeMessages, safeContent);
-                                        return Mono.just(safeContent);
-                                    });
-                        })));
+                            UUID grantId = config.getGrantId();
+                            PlatformTokenGrantService grantService = this.platformTokenGrantService;
+                            AtomicBoolean slotAcquired = new AtomicBoolean(false);
+                            AtomicBoolean reported = new AtomicBoolean(false);
+                            if (grantId != null && grantService != null) {
+                                if (!grantService.acquireInFlightSlot(grantId)) {
+                                    return Mono.error(new ResponseStatusException(
+                                            HttpStatus.TOO_MANY_REQUESTS,
+                                            "该官方赠送额度当前并发请求已达上限，请稍后再试"));
+                                }
+                                slotAcquired.set(true);
+                            }
+
+                            Runnable releaseSlot = () -> {
+                                if (slotAcquired.compareAndSet(true, false) && grantService != null) {
+                                    grantService.releaseInFlightSlot(grantId);
+                                }
+                            };
+
+                            try {
+                                Mono<String> call = webClient.post()
+                                        .uri(completionsUri)
+                                        .header(HttpHeaders.AUTHORIZATION, authHeader)
+                                        .accept(MediaType.APPLICATION_JSON)
+                                        .bodyValue(body)
+                                        .retrieve()
+                                        .bodyToMono(String.class)
+                                        .timeout(effectiveTimeout)
+                                        .flatMap(rawResponse -> {
+                                            JsonNode root = tryParseTree(rawResponse);
+                                            if (root == null) {
+                                                return Mono.error(new IllegalStateException("AI 结构化调用返回了非 JSON 响应体"));
+                                            }
+                                            String upstreamError = extractUpstreamErrorMessage(root);
+                                            if (upstreamError != null) {
+                                                return Mono.error(new UpstreamBodyErrorException(
+                                                        "上游 AI 返回错误: " + SensitiveDataSanitizer.sanitize(upstreamError)));
+                                            }
+                                            String content = extractMessageContent(root);
+                                            String safeContent = content != null ? content : "";
+                                            LlmUsageCapture.UsageSnapshot usage = extractUsageSnapshot(root);
+                                            if (reported.compareAndSet(false, true)) {
+                                                reportRoundUsage(config, usage, null, contextCapture, "", safeMessages, safeContent);
+                                            }
+                                            return Mono.just(safeContent);
+                                        })
+                                        .doOnError(err -> {
+                                            if (grantId != null
+                                                    && !isNonBillableUpstreamError(err)
+                                                    && reported.compareAndSet(false, true)) {
+                                                reportRoundUsage(config, null, null, contextCapture, "", safeMessages, "");
+                                            }
+                                        })
+                                        .doOnCancel(() -> {
+                                            if (grantId != null && reported.compareAndSet(false, true)) {
+                                                reportRoundUsage(config, null, null, contextCapture, "", safeMessages, "");
+                                            }
+                                        });
+
+                                if (isManagedGrant(config)) {
+                                    call = call.onErrorMap(err -> sanitizeManagedGrantError(config, err));
+                                }
+
+                                return call
+                                        .doOnTerminate(releaseSlot)
+                                        .doFinally(signal -> releaseSlot.run());
+                            } catch (Throwable ex) {
+                                releaseSlot.run();
+                                return Mono.error(ex);
+                            }
+                        }));
     }
 
     // ==================== 协议序列化与推理模型识别 ====================
@@ -697,35 +925,126 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
 
     // ==================== 内部 HTTP 与解析方法 ====================
 
-    private void validateConfigAndOutboundUrl(UserAiConfig config) {
+    private Optional<Long> validateConfigAndOutboundUrl(UserAiConfig config) {
         if (config == null) {
             throw new IllegalArgumentException("AI 配置不能为空");
         }
+        UUID grantId = config.getGrantId();
+        PlatformTokenGrantService grantService = this.platformTokenGrantService;
+        Long remaining = null;
+        if (grantId != null && grantService != null) {
+            // 每轮 LLM 发起前实时复检额度余额与状态，防止 ReAct 多轮跨零点大额透支
+            remaining = grantService.verifyGrantUsableBeforeRoundSync(grantId);
+        }
         // 每次发起外部请求前强制执行出站 SSRF 安全校验
-        outboundUrlValidator.validate(config.getBaseUrl());
+        try {
+            outboundUrlValidator.validate(config.getBaseUrl());
+        } catch (IllegalArgumentException e) {
+            if (grantId != null) {
+                log.warn("托管赞助通道出站 URL 校验未通过: grantId={}, err={}",
+                        grantId, SensitiveDataSanitizer.sanitize(e.getMessage()));
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "平台赞助通道地址暂不可用，请联系开发者处理");
+            }
+            throw e;
+        }
+        return Optional.ofNullable(remaining);
     }
 
-    private WebClient buildClient(UserAiConfig config) {
-        ExchangeStrategies strategies = ExchangeStrategies.builder()
-                .codecs(c -> c.defaultCodecs().maxInMemorySize(MAX_IN_MEMORY_SIZE))
-                .build();
-        return WebClient.builder()
-                .clientConnector(clientHttpConnector)
-                .baseUrl(config.getBaseUrl().trim())
-                .defaultHeader("Authorization", "Bearer " + (config.getApiKey() != null ? config.getApiKey() : ""))
-                .defaultHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE)
-                .exchangeStrategies(strategies)
-                .build();
+    private static Integer resolveEffectiveMaxTokens(UserAiConfig config, Integer requestedMaxTokens, Long remainingGrantTokens) {
+        Integer base = (requestedMaxTokens != null && requestedMaxTokens > 0)
+                ? requestedMaxTokens
+                : config.getMaxTokens();
+        if (remainingGrantTokens == null) {
+            return base;
+        }
+        int grantCap = (int) Math.min(Integer.MAX_VALUE, Math.max(64L, remainingGrantTokens));
+        if (base == null || base <= 0) {
+            return grantCap;
+        }
+        return Math.min(base, grantCap);
     }
 
-    private Flux<JsonNode> postStreamWithUsageFallback(WebClient client, Map<String, Object> body) {
-        return postStream(client, body)
+    private static boolean isManagedGrant(UserAiConfig config) {
+        return config != null && (config.getGrantId() != null
+                || "MANAGED_GRANT".equalsIgnoreCase(config.getSourceType()));
+    }
+
+    /**
+     * 判断错误是否属于「请求未送达上游或被上游直接业务拒收」的不可计费异常（R2）：
+     * - WebClientResponseException：上游 HTTP 4xx/5xx 握手拒收
+     * - WebClientRequestException：建连拒绝、DNS 失败等未送达上游的网络异常
+     * - UpstreamBodyErrorException：上游 HTTP 200 响应体直接返回 {"error": ...} 业务错误（0 输出场景）
+     */
+    private static boolean isNonBillableUpstreamError(Throwable err) {
+        return err instanceof WebClientResponseException
+                || err instanceof WebClientRequestException
+                || err instanceof UpstreamBodyErrorException;
+    }
+
+    /**
+     * 托管配置上游网络/HTTP/响应体异常脱敏映射：
+     * 剥离上游 URI/Host、org-ID 与掩码 Key，透传业务 ResponseStatusException。
+     */
+    private Throwable sanitizeManagedGrantError(UserAiConfig config, Throwable err) {
+        if (err == null || err instanceof ResponseStatusException) {
+            return err;
+        }
+        if (err instanceof WebClientResponseException wcre) {
+            int status = wcre.getStatusCode().value();
+            log.warn("平台赞助通道上游返回 HTTP 异常: grantId={}, status={}", config.getGrantId(), status);
+            if (status == 429) {
+                return new IllegalStateException("平台赞助通道当前请求过于频繁，请稍后再试");
+            }
+            if (status == 401 || status == 403) {
+                return new IllegalStateException("平台赞助通道凭据暂不可用，请联系开发者检查通道配置");
+            }
+            if (status == 404) {
+                return new IllegalStateException("平台赞助通道当前所选模型暂不可用，请切换模型或联系开发者");
+            }
+            if (status == 400 || status == 422) {
+                return new IllegalStateException("平台赞助通道请求参数不被上游接受（HTTP " + status + "），请切换模型或调整内容后重试");
+            }
+            if (status >= 500) {
+                return new IllegalStateException("平台赞助通道上游服务暂时不可用（HTTP " + status + "），请稍后重试");
+            }
+            return new IllegalStateException("平台赞助通道调用失败（HTTP " + status + "），请稍后重试");
+        }
+        if (err instanceof WebClientRequestException wcreq) {
+            Throwable root = wcreq.getMostSpecificCause();
+            log.warn("平台赞助通道网络请求异常: grantId={}, cause={}",
+                    config.getGrantId(), root != null ? root.getClass().getSimpleName() : "unknown");
+            return new IllegalStateException("平台赞助通道网络连接异常，请稍后重试");
+        }
+        if (err instanceof UpstreamBodyErrorException
+                || (err instanceof IllegalStateException && err.getMessage() != null
+                        && err.getMessage().startsWith("上游 AI 返回错误"))) {
+            log.warn("平台赞助通道上游返回业务错误: grantId={}, detail={}",
+                    config.getGrantId(), SensitiveDataSanitizer.sanitize(err.getMessage()));
+            return new IllegalStateException("平台赞助通道上游服务返回错误，请稍后重试或联系开发者");
+        }
+        return err;
+    }
+
+    private static URI resolveChatCompletionsUri(UserAiConfig config) {
+        String base = config.getBaseUrl().trim();
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        return URI.create(base + "/chat/completions");
+    }
+
+    private static String buildAuthHeader(UserAiConfig config) {
+        return "Bearer " + (config.getApiKey() != null ? config.getApiKey() : "");
+    }
+
+    private Flux<JsonNode> postStreamWithUsageFallback(URI completionsUri, String authHeader, Map<String, Object> body) {
+        return postStream(completionsUri, authHeader, body)
                 .onErrorResume(e -> {
                     if (body.containsKey("stream_options") && isStreamOptionsUnsupportedError(e)) {
                         log.warn("上游服务商不支持 stream_options（HTTP 400），移除该字段后自动重试一次");
                         Map<String, Object> fallbackBody = new LinkedHashMap<>(body);
                         fallbackBody.remove("stream_options");
-                        return postStream(client, fallbackBody);
+                        return postStream(completionsUri, authHeader, fallbackBody);
                     }
                     return Flux.error(e);
                 });
@@ -744,9 +1063,11 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
         return false;
     }
 
-    private Flux<JsonNode> postStream(WebClient client, Map<String, Object> body) {
-        return client.post()
-                .uri("/chat/completions")
+    private Flux<JsonNode> postStream(URI completionsUri, String authHeader, Map<String, Object> body) {
+        Duration effectiveIdleTimeout = this.streamChunkIdleTimeout;
+        return webClient.post()
+                .uri(completionsUri)
+                .header(HttpHeaders.AUTHORIZATION, authHeader)
                 .accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON)
                 .bodyValue(body)
                 .retrieve()
@@ -754,18 +1075,18 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
                 .takeUntil(OpenAiCompatibleAdapter::containsDoneMarker)
                 // 使用同步 flatMapIterable + 有效 JSON 后置 timeout，避免 : keep-alive 注释行无限续命并消除多层 concatMap 状态机
                 .flatMapIterable(this::parseJsonNodeList)
-                .timeout(streamChunkIdleTimeout)
+                .timeout(effectiveIdleTimeout)
                 .<JsonNode>handle((node, sink) -> {
                     String upstreamError = extractUpstreamErrorMessage(node);
                     if (upstreamError != null) {
-                        sink.error(new IllegalStateException(
+                        sink.error(new UpstreamBodyErrorException(
                                 "上游 AI 返回错误: " + SensitiveDataSanitizer.sanitize(upstreamError)));
                         return;
                     }
                     sink.next(node);
                 })
                 .onErrorMap(TimeoutException.class, e -> new IllegalStateException(
-                        "AI 流式响应空闲超时（超过 " + Math.max(1L, streamChunkIdleTimeout.toSeconds())
+                        "AI 流式响应空闲超时（超过 " + Math.max(1L, effectiveIdleTimeout.toSeconds())
                                 + " 秒未收到新数据），连接可能已被上游或代理静默中断，请重试。", e));
     }
 
@@ -951,7 +1272,8 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
         return Math.max(0, value);
     }
 
-    private void reportRoundUsage(LlmUsageCapture.UsageSnapshot actualUsage,
+    private void reportRoundUsage(UserAiConfig config,
+                                  LlmUsageCapture.UsageSnapshot actualUsage,
                                   Consumer<LlmUsageCapture.UsageSnapshot> onUsage,
                                   LlmUsageCapture contextCapture,
                                   String systemPrompt,
@@ -970,6 +1292,21 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
             }
         } else if (contextCapture != null) {
             contextCapture.recordUnreportedRound(systemPrompt, messages, outputText);
+        }
+
+        // 托管赠送额度自动结算扣费：全量卸载至 boundedElastic 线程执行真实扣费或 JTokkit 估算，绝不阻塞 EventLoop
+        if (config != null && config.getGrantId() != null) {
+            PlatformTokenGrantService grantService = this.platformTokenGrantService;
+            if (grantService != null) {
+                grantService.deductUsageOrEstimateAsync(
+                        config.getGrantId(),
+                        config.getModel(),
+                        actualUsage,
+                        systemPrompt,
+                        messages,
+                        outputText,
+                        this.tokenCounterService);
+            }
         }
     }
 
@@ -1103,5 +1440,15 @@ public class OpenAiCompatibleAdapter implements AiProviderAdapter {
         String id = "";
         String name = "";
         final StringBuilder arguments = new StringBuilder();
+    }
+
+    /**
+     * 标记上游在 HTTP 200 响应体中返回的业务错误（如 {"error": ...}）。
+     * 继承 IllegalStateException 以兼容非托管配置既有契约，同时支持托管通道 R1 脱敏与 R2 零输出免扣费判定。
+     */
+    private static final class UpstreamBodyErrorException extends IllegalStateException {
+        private UpstreamBodyErrorException(String message) {
+            super(message);
+        }
     }
 }

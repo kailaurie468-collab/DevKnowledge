@@ -71,7 +71,7 @@ public class ContextOrchestrator {
                                            UserAiConfig config) {
         String model = config != null ? config.getModel() : null;
         int inputBudget = resolveInputBudget(config);
-        return orchestrate(systemPrompt, messages, tools, model, inputBudget);
+        return orchestrateInternal(systemPrompt, messages, tools, model, inputBudget, true);
     }
 
     /**
@@ -82,6 +82,27 @@ public class ContextOrchestrator {
                                            List<AiFunction> tools,
                                            String model,
                                            int inputBudget) {
+        return orchestrateInternal(systemPrompt, messages, tools, model, inputBudget, true);
+    }
+
+    /**
+     * 无日志副作用的上下文编排预览（用于会话详情加载等只读水位估算，避免重复打印折叠/压缩日志）。
+     */
+    public OrchestrationResult previewOrchestration(String systemPrompt,
+                                                    List<ChatMessage> messages,
+                                                    List<AiFunction> tools,
+                                                    UserAiConfig config) {
+        String model = config != null ? config.getModel() : null;
+        int inputBudget = resolveInputBudget(config);
+        return orchestrateInternal(systemPrompt, messages, tools, model, inputBudget, false);
+    }
+
+    private OrchestrationResult orchestrateInternal(String systemPrompt,
+                                                    List<ChatMessage> messages,
+                                                    List<AiFunction> tools,
+                                                    String model,
+                                                    int inputBudget,
+                                                    boolean emitLogs) {
         List<ChatMessage> working = messages == null ? List.of() : new ArrayList<>(messages);
         int effectiveBudget = Math.max(MIN_INPUT_BUDGET, inputBudget);
         int threshold = (int) Math.floor(effectiveBudget * TRIGGER_BUDGET_RATIO);
@@ -105,8 +126,10 @@ public class ContextOrchestrator {
         int afterFoldTokens = countTotalInputTokens(systemPrompt, working, tools, model);
 
         if (afterFoldTokens < threshold) {
-            log.info("ContextOrchestrator Level 1 折叠完成: model={}, tokens {} -> {} (budget={}, foldedTools={})",
-                    model, originalTokens, afterFoldTokens, effectiveBudget, foldResult.foldedCount());
+            if (emitLogs) {
+                log.info("ContextOrchestrator Level 1 折叠完成: model={}, tokens {} -> {} (budget={}, foldedTools={})",
+                        model, originalTokens, afterFoldTokens, effectiveBudget, foldResult.foldedCount());
+            }
             return new OrchestrationResult(
                     List.copyOf(working),
                     originalTokens,
@@ -123,9 +146,11 @@ public class ContextOrchestrator {
         working = compactResult.messages();
         int finalTokens = countTotalInputTokens(systemPrompt, working, tools, model);
 
-        log.info("ContextOrchestrator Level 2 Compaction 完成: model={}, tokens {} -> {} -> {} (budget={}, foldedTools={}, compactedGroups={})",
-                model, originalTokens, afterFoldTokens, finalTokens, effectiveBudget,
-                foldResult.foldedCount(), compactResult.compactedGroupCount());
+        if (emitLogs) {
+            log.info("ContextOrchestrator Level 2 Compaction 完成: model={}, tokens {} -> {} -> {} (budget={}, foldedTools={}, compactedGroups={})",
+                    model, originalTokens, afterFoldTokens, finalTokens, effectiveBudget,
+                    foldResult.foldedCount(), compactResult.compactedGroupCount());
+        }
 
         return new OrchestrationResult(
                 List.copyOf(working),
@@ -640,9 +665,27 @@ public class ContextOrchestrator {
         if (ctx != null && result != null && ctx.hasKey(ORCHESTRATION_CAPTURE_CONTEXT_KEY)) {
             Object raw = ctx.get(ORCHESTRATION_CAPTURE_CONTEXT_KEY);
             if (raw instanceof java.util.concurrent.atomic.AtomicReference<?> ref) {
-                ((java.util.concurrent.atomic.AtomicReference<OrchestrationResult>) ref).set(result);
+                // 单次对话的 ReAct 多轮工具调用中，保留早期子轮已触发的折叠/压缩状态，同时更新为最后一轮的真实 finalTokens
+                ((java.util.concurrent.atomic.AtomicReference<OrchestrationResult>) ref)
+                        .updateAndGet(prev -> mergeCapturedOrchestration(prev, result));
             }
         }
+    }
+
+    private static OrchestrationResult mergeCapturedOrchestration(OrchestrationResult prev,
+                                                                  OrchestrationResult current) {
+        if (prev == null) {
+            return current;
+        }
+        return new OrchestrationResult(
+                current.messages(),
+                Math.max(prev.originalTokens(), current.originalTokens()),
+                current.finalTokens(),
+                current.inputBudget() > 0 ? current.inputBudget() : prev.inputBudget(),
+                prev.folded() || current.folded(),
+                prev.foldedToolCount() + current.foldedToolCount(),
+                prev.compacted() || current.compacted(),
+                prev.compactedGroupCount() + current.compactedGroupCount());
     }
 
     public record OrchestrationResult(

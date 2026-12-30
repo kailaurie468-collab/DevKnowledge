@@ -1,14 +1,20 @@
 package com.devknowledge.service.ai;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.service.TokenCounterService;
 import com.devknowledge.service.ai.AiProviderAdapter.ChatMessage;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
+import reactor.util.context.Context;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -193,5 +199,84 @@ class ContextOrchestratorTest {
                 assertThat(parentIds).contains(m.toolCallId());
             }
         }
+    }
+
+    @Test
+    @DisplayName("previewOrchestration 返回与 orchestrate 一致的压缩结果与 finalTokens，且无任何日志副作用")
+    void previewOrchestrationMatchesOrchestrateWithoutEmittingLogs() {
+        UserAiConfig config = new UserAiConfig();
+        config.setModel("gpt-4"); // window=8192, maxTokens=4096 -> inputBudget=4096, 70% 阈值=2867
+        config.setMaxTokens(4096);
+
+        List<ChatMessage> messages = new ArrayList<>();
+        for (int turn = 1; turn <= 3; turn++) {
+            messages.add(ChatMessage.user("第" + turn + "轮历史问题：分析分布式缓存一致性与幂等性方案 "
+                    + "background detail about distributed cache invalidation and retry idempotency ".repeat(45)));
+            messages.add(ChatMessage.assistant("第" + turn + "轮历史回答：建议采用版本哈希与读写锁分层校验 "
+                    + "structured architecture explanation covering versioning and fallback paths ".repeat(45)));
+        }
+        for (int turn = 4; turn <= 7; turn++) {
+            messages.add(ChatMessage.user("第" + turn + "轮追问：检查模块" + turn + "实现细节"));
+            messages.add(ChatMessage.assistant("第" + turn + "轮结论：模块" + turn + "已验证通过"));
+        }
+
+        Logger logger = (Logger) LoggerFactory.getLogger(ContextOrchestrator.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            ContextOrchestrator.OrchestrationResult preview = orchestrator.previewOrchestration(
+                    "", messages, List.of(), config);
+            assertThat(appender.list).isEmpty();
+
+            ContextOrchestrator.OrchestrationResult actual = orchestrator.orchestrate(
+                    "", messages, List.of(), config);
+            assertThat(appender.list).anySatisfy(evt ->
+                    assertThat(evt.getFormattedMessage()).contains("Level 2 Compaction 完成"));
+
+            assertThat(preview.compacted()).isTrue();
+            assertThat(preview.finalTokens()).isLessThan(preview.originalTokens());
+            assertThat(preview).isEqualTo(actual);
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("recordCaptureIfPresent 在同一轮多步 ReAct 中保留已触发的压缩状态并采用最新 finalTokens")
+    void recordCapturePreservesCompactedStateAcrossSubsequentReActRounds() {
+        AtomicReference<ContextOrchestrator.OrchestrationResult> ref = new AtomicReference<>();
+        Context ctx = ContextOrchestrator.attachCapture(ref);
+
+        ContextOrchestrator.OrchestrationResult round1Compacted = new ContextOrchestrator.OrchestrationResult(
+                List.of(ChatMessage.user("summary")),
+                17_312,
+                4_373,
+                24_000,
+                false,
+                0,
+                true,
+                3);
+        ContextOrchestrator.OrchestrationResult round2LowWater = new ContextOrchestrator.OrchestrationResult(
+                List.of(ChatMessage.user("summary"), ChatMessage.assistant("with tool result")),
+                4_973,
+                4_973,
+                24_000,
+                false,
+                0,
+                false,
+                0);
+
+        ContextOrchestrator.recordCaptureIfPresent(ctx, round1Compacted);
+        ContextOrchestrator.recordCaptureIfPresent(ctx, round2LowWater);
+
+        ContextOrchestrator.OrchestrationResult merged = ref.get();
+        assertThat(merged).isNotNull();
+        assertThat(merged.compacted()).isTrue();
+        assertThat(merged.compactedGroupCount()).isEqualTo(3);
+        assertThat(merged.originalTokens()).isEqualTo(17_312);
+        assertThat(merged.finalTokens()).isEqualTo(4_973);
+        assertThat(merged.inputBudget()).isEqualTo(24_000);
     }
 }

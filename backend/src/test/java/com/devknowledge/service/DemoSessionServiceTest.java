@@ -1289,4 +1289,234 @@ class DemoSessionServiceTest {
             assertThat(cfgCaptor.getValue().getModel()).isEqualTo("gemini-4-carbon");
         }
     }
+
+    @Nested
+    @DisplayName("上下文占用统计：压缩后水位准确下降、刷新重载不回弹且未压缩保留峰值")
+    class ContextUsageSummaryTests {
+
+        private UserAiConfig buildSmallBudgetConfig() {
+            UserAiConfig cfg = new UserAiConfig();
+            cfg.setId(UUID.randomUUID());
+            cfg.setUserId(ownerId);
+            cfg.setProvider("openai");
+            cfg.setApiKey("sk-test");
+            cfg.setModel("gpt-4"); // window=8192, maxTokens=4096 -> inputBudget=4096, 70% 阈值=2867
+            cfg.setMaxTokens(4096);
+            return cfg;
+        }
+
+        private List<DemoMessage> buildLongSessionMessages(UUID sid) {
+            List<DemoMessage> messages = new ArrayList<>();
+            Instant baseTime = Instant.parse("2026-04-01T00:00:00Z");
+            int seq = 1;
+            // 前 3 轮包含较长内容，使整体未压缩历史超过 gpt-4 的 70% 阈值（2867 tokens）
+            for (int turn = 1; turn <= 3; turn++) {
+                DemoMessage userMsg = new DemoMessage();
+                userMsg.setId(UUID.randomUUID());
+                userMsg.setSessionId(sid);
+                userMsg.setRole("user");
+                userMsg.setCreatedAt(baseTime.plusSeconds(seq++));
+                userMsg.setContent("第" + turn + "轮提问：分析全链路检索架构 "
+                        + "distributed hybrid retrieval and reranker pipeline architecture details ".repeat(60));
+                messages.add(userMsg);
+
+                DemoMessage assistantMsg = new DemoMessage();
+                assistantMsg.setId(UUID.randomUUID());
+                assistantMsg.setSessionId(sid);
+                assistantMsg.setRole("assistant");
+                assistantMsg.setCreatedAt(baseTime.plusSeconds(seq++));
+                assistantMsg.setContent("第" + turn + "轮详细解答：采用父子分块与 RRF 融合排序 "
+                        + "structured technical explanation for section hydration and latency control ".repeat(60));
+                messages.add(assistantMsg);
+            }
+            // 最近 4 轮保持精简，触发 Level 2 Compaction 后水位显著下降
+            for (int turn = 4; turn <= 7; turn++) {
+                DemoMessage userMsg = new DemoMessage();
+                userMsg.setId(UUID.randomUUID());
+                userMsg.setSessionId(sid);
+                userMsg.setRole("user");
+                userMsg.setCreatedAt(baseTime.plusSeconds(seq++));
+                userMsg.setContent("第" + turn + "轮短问：核对模块" + turn);
+                messages.add(userMsg);
+
+                DemoMessage assistantMsg = new DemoMessage();
+                assistantMsg.setId(UUID.randomUUID());
+                assistantMsg.setSessionId(sid);
+                assistantMsg.setRole("assistant");
+                assistantMsg.setCreatedAt(baseTime.plusSeconds(seq++));
+                assistantMsg.setContent("第" + turn + "轮短答：模块" + turn + "正常");
+                messages.add(assistantMsg);
+            }
+            return messages;
+        }
+
+        @Test
+        @DisplayName("触发 Level 2 压缩后，usedTokens 等于压缩后的 finalTokens 且 usageRatio 显著下降")
+        void reflectsCompactedFinalTokensAndLowerUsageRatioAfterLevel2Compaction() {
+            UserAiConfig cfg = buildSmallBudgetConfig();
+            List<DemoMessage> longMessages = buildLongSessionMessages(sessionId);
+            List<AiProviderAdapter.ChatMessage> rawHistory = messageService.toChatHistory(longMessages);
+
+            int rawTokens = contextOrchestrator.countTotalInputTokens("", rawHistory, List.of(), cfg.getModel());
+            int budget = contextOrchestrator.resolveInputBudget(cfg);
+            assertThat((double) rawTokens / budget).isGreaterThanOrEqualTo(0.70);
+
+            ContextOrchestrator.OrchestrationResult compactedResult =
+                    contextOrchestrator.orchestrate("", rawHistory, List.of(), cfg);
+            assertThat(compactedResult.compacted()).isTrue();
+            assertThat(compactedResult.finalTokens()).isLessThan(rawTokens);
+
+            // 1. 模拟本轮结束后基于 roundOrchestration 构造摘要（如 17,312 -> 4,373 场景）
+            DemoSessionDetailResponse.ContextUsageSummary postTurn = sessionService.estimatePostTurnContextUsage(
+                    longMessages, "继续优化", "已完成优化", cfg, compactedResult);
+            assertThat(postTurn).isNotNull();
+            assertThat(postTurn.compacted()).isTrue();
+            assertThat(postTurn.compactedGroupCount()).isEqualTo(compactedResult.compactedGroupCount());
+            assertThat(postTurn.usedTokens()).isEqualTo(compactedResult.finalTokens());
+            assertThat(postTurn.usedTokens()).isLessThan(rawTokens);
+            assertThat(postTurn.usageRatio()).isLessThan(0.50);
+            assertThat(postTurn.inputBudget()).isEqualTo(compactedResult.inputBudget());
+
+            // 2. 显式模拟线上 17,312 -> 4,373 (inputBudget=24,000) 压缩场景，占比应降至 ~18% 而非停留在 72%
+            ContextOrchestrator.OrchestrationResult simulatedCompaction = new ContextOrchestrator.OrchestrationResult(
+                    List.of(AiProviderAdapter.ChatMessage.user("summary")),
+                    17_312,
+                    4_373,
+                    24_000,
+                    false,
+                    0,
+                    true,
+                    5);
+            DemoSessionDetailResponse.ContextUsageSummary simulated = sessionService.buildContextUsageSummary(
+                    rawHistory, cfg, simulatedCompaction);
+            assertThat(simulated).isNotNull();
+            assertThat(simulated.usedTokens()).isEqualTo(4_373);
+            assertThat(simulated.inputBudget()).isEqualTo(24_000);
+            assertThat(simulated.usageRatio()).isEqualTo(0.1822);
+            assertThat(simulated.compacted()).isTrue();
+            assertThat(simulated.compactedGroupCount()).isEqualTo(5);
+
+            // 3. Level 1 折叠后同样直接使用折叠后的 finalTokens
+            ContextOrchestrator.OrchestrationResult foldedOnly = new ContextOrchestrator.OrchestrationResult(
+                    rawHistory,
+                    3_500,
+                    1_900,
+                    4_096,
+                    true,
+                    2,
+                    false,
+                    0);
+            DemoSessionDetailResponse.ContextUsageSummary foldedSummary = sessionService.buildContextUsageSummary(
+                    rawHistory, cfg, foldedOnly);
+            assertThat(foldedSummary).isNotNull();
+            assertThat(foldedSummary.folded()).isTrue();
+            assertThat(foldedSummary.foldedToolCount()).isEqualTo(2);
+            assertThat(foldedSummary.compacted()).isFalse();
+            assertThat(foldedSummary.usedTokens()).isEqualTo(1_900);
+        }
+
+        @Test
+        @DisplayName("重载超 70% 长会话（roundOrchestration == null）通过无日志预览返回压缩后的低水位与 compacted=true")
+        void reloadingLongSessionReturnsCompactedLowUsageViaPreviewOrchestration() {
+            UserAiConfig cfg = buildSmallBudgetConfig();
+            UUID sid = UUID.randomUUID();
+            List<DemoMessage> longMessages = buildLongSessionMessages(sid);
+            List<AiProviderAdapter.ChatMessage> rawHistory = messageService.toChatHistory(longMessages);
+
+            int rawTokens = contextOrchestrator.countTotalInputTokens("", rawHistory, List.of(), cfg.getModel());
+            ContextOrchestrator.OrchestrationResult expectedPreview =
+                    contextOrchestrator.previewOrchestration("", rawHistory, List.of(), cfg);
+            assertThat(expectedPreview.compacted()).isTrue();
+            assertThat(expectedPreview.finalTokens()).isLessThan(rawTokens);
+
+            // 1. 直接验证 estimateSessionContextUsage(..., null)
+            DemoSessionDetailResponse.ContextUsageSummary summary =
+                    sessionService.estimateSessionContextUsage(longMessages, cfg, null);
+            assertThat(summary).isNotNull();
+            assertThat(summary.compacted()).isTrue();
+            assertThat(summary.compactedGroupCount()).isEqualTo(expectedPreview.compactedGroupCount());
+            assertThat(summary.usedTokens()).isEqualTo(expectedPreview.finalTokens());
+            assertThat(summary.usedTokens()).isLessThan(rawTokens);
+            assertThat(summary.usageRatio()).isLessThan(0.70);
+
+            // 2. 端到端验证 getSessionDetail 刷新/切回长会话不再回弹到未压缩高水位
+            DemoSession session = new DemoSession();
+            session.setId(sid);
+            session.setUserId(ownerId);
+            session.setTitle("超 70% 长会话重载测试");
+            session.setStatus("active");
+            session.setAiConfigId(cfg.getId());
+            session.setAiModel(cfg.getModel());
+            session.setMessageCount(longMessages.size());
+
+            when(sessionMapper.selectById(sid)).thenReturn(session);
+            when(messageMapper.selectList(any())).thenReturn(longMessages);
+            when(aiConfigService.getConfigMetadataForSessionSync(ownerId, cfg.getId(), cfg.getModel()))
+                    .thenReturn(new AiConfigService.ConfigMetadataLookup(cfg));
+
+            DemoSessionDetailResponse detail = sessionService.getSessionDetail(ownerId, sid)
+                    .block(Duration.ofSeconds(3));
+            assertThat(detail).isNotNull();
+            assertThat(detail.getContextUsage()).isNotNull();
+            assertThat(detail.getContextUsage().compacted()).isTrue();
+            assertThat(detail.getContextUsage().usedTokens()).isEqualTo(expectedPreview.finalTokens());
+            assertThat(detail.getContextUsage().usageRatio()).isLessThan(0.70);
+        }
+
+        @Test
+        @DisplayName("未触发压缩/折叠时仍保留未压缩历史与当轮开销的较高峰值水位")
+        void preservesHigherPeakTokensWhenNotCompactedOrFolded() {
+            UserAiConfig cfg = buildSmallBudgetConfig();
+            List<AiProviderAdapter.ChatMessage> shortHistory = List.of(
+                    AiProviderAdapter.ChatMessage.user("解释一下 Spring WebFlux 线程模型"),
+                    AiProviderAdapter.ChatMessage.assistant("WebFlux 基于 Reactor Netty 事件循环，阻塞调用需切至 boundedElastic。")
+            );
+            int rawTokens = contextOrchestrator.countTotalInputTokens("", shortHistory, List.of(), cfg.getModel());
+            assertThat(rawTokens).isGreaterThan(0).isLessThan(2000);
+
+            // 1. 当轮含检索/工具开销高于纯历史 -> 保留更高的 finalTokens 峰值
+            int higherRoundTokens = rawTokens + 650;
+            ContextOrchestrator.OrchestrationResult higherRound = new ContextOrchestrator.OrchestrationResult(
+                    shortHistory,
+                    higherRoundTokens,
+                    higherRoundTokens,
+                    4_096,
+                    false,
+                    0,
+                    false,
+                    0);
+            DemoSessionDetailResponse.ContextUsageSummary peakSummary = sessionService.buildContextUsageSummary(
+                    shortHistory, cfg, higherRound);
+            assertThat(peakSummary).isNotNull();
+            assertThat(peakSummary.usedTokens()).isEqualTo(higherRoundTokens);
+            assertThat(peakSummary.compacted()).isFalse();
+            assertThat(peakSummary.folded()).isFalse();
+
+            // 2. 本轮追加回复后纯历史高于请求前 finalTokens -> 保留更高的纯历史水位
+            int lowerRoundTokens = Math.max(1, rawTokens - 20);
+            ContextOrchestrator.OrchestrationResult lowerRound = new ContextOrchestrator.OrchestrationResult(
+                    shortHistory,
+                    lowerRoundTokens,
+                    lowerRoundTokens,
+                    4_096,
+                    false,
+                    0,
+                    false,
+                    0);
+            DemoSessionDetailResponse.ContextUsageSummary historyPeakSummary = sessionService.buildContextUsageSummary(
+                    shortHistory, cfg, lowerRound);
+            assertThat(historyPeakSummary).isNotNull();
+            assertThat(historyPeakSummary.usedTokens()).isEqualTo(rawTokens);
+            assertThat(historyPeakSummary.compacted()).isFalse();
+            assertThat(historyPeakSummary.folded()).isFalse();
+
+            // 3. roundOrchestration == null 且未达 70% 水位 -> 精确等于纯历史 tokens 且未压缩
+            DemoSessionDetailResponse.ContextUsageSummary reloadShortSummary = sessionService.buildContextUsageSummary(
+                    shortHistory, cfg, null);
+            assertThat(reloadShortSummary).isNotNull();
+            assertThat(reloadShortSummary.usedTokens()).isEqualTo(rawTokens);
+            assertThat(reloadShortSummary.compacted()).isFalse();
+            assertThat(reloadShortSummary.folded()).isFalse();
+        }
+    }
 }

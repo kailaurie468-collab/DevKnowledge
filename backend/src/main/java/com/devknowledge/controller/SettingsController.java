@@ -4,11 +4,12 @@ import com.devknowledge.dto.AiConfigRequest;
 import com.devknowledge.dto.AiConfigResponse;
 import com.devknowledge.dto.ProviderInfo;
 import com.devknowledge.dto.RagMetricResponse;
+import com.devknowledge.security.IpRateLimiter;
 import com.devknowledge.service.AiConfigService;
 import com.devknowledge.service.DemoService;
 import jakarta.validation.Valid;
 import lombok.Data;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -16,9 +17,11 @@ import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 
@@ -29,11 +32,29 @@ import java.util.UUID;
  */
 @RestController
 @RequestMapping("/api")
-@RequiredArgsConstructor
 public class SettingsController {
+
+    private static final int MAX_AI_CONFIG_TEST_PER_MINUTE = 15;
+    private static final Duration AI_CONFIG_TEST_RATE_LIMIT_WINDOW = Duration.ofMinutes(1);
 
     private final AiConfigService aiConfigService;
     private final DemoService demoService;
+    private final IpRateLimiter ipRateLimiter;
+
+    /** 保留 2 参构造以兼容既有 Controller 单元测试 */
+    public SettingsController(AiConfigService aiConfigService, DemoService demoService) {
+        this(aiConfigService, demoService, null);
+    }
+
+    @Autowired
+    public SettingsController(
+            AiConfigService aiConfigService,
+            DemoService demoService,
+            @Autowired(required = false) IpRateLimiter ipRateLimiter) {
+        this.aiConfigService = aiConfigService;
+        this.demoService = demoService;
+        this.ipRateLimiter = ipRateLimiter;
+    }
 
     // ==================== AI 配置 ====================
 
@@ -91,16 +112,31 @@ public class SettingsController {
                 .then(Mono.just(ResponseEntity.noContent().<Void>build()));
     }
 
+    /** 保留单参重载以兼容既有单元测试直接调用 */
+    public Mono<ResponseEntity<AiConfigResponse.TestResult>> testAiConfig(TestAiConfigRequest body) {
+        return testAiConfig(null, body);
+    }
+
     /**
-     * 测试指定或当前激活 AI 配置的连通性，并探测上游是否返回 KV Cache 统计字段
+     * 测试指定或当前激活 AI 配置的连通性，并探测上游是否返回 KV Cache 统计字段（接入每分钟 15 次限流防刷）
      */
     @PostMapping("/user/ai-config/test")
     public Mono<ResponseEntity<AiConfigResponse.TestResult>> testAiConfig(
+            ServerWebExchange exchange,
             @RequestBody(required = false) TestAiConfigRequest body) {
         UUID configId = body != null ? body.getConfigId() : null;
         String model = body != null ? body.getModel() : null;
         return resolveCurrentUserId()
-                .flatMap(userId -> aiConfigService.testConfig(userId, configId, model))
+                .flatMap(userId -> {
+                    if (ipRateLimiter != null) {
+                        ipRateLimiter.checkLimit(
+                                "settings:ai-config-test",
+                                exchange != null ? exchange.getRequest() : null,
+                                MAX_AI_CONFIG_TEST_PER_MINUTE,
+                                AI_CONFIG_TEST_RATE_LIMIT_WINDOW);
+                    }
+                    return aiConfigService.testConfig(userId, configId, model);
+                })
                 .map(ResponseEntity::ok);
     }
 

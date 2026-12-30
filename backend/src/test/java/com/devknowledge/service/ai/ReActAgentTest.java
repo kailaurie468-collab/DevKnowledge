@@ -8,6 +8,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.Disposable;
 import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
@@ -29,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -798,6 +802,136 @@ class ReActAgentTest {
             assertThat(received.get().get(0).content()).isEqualTo("写一个 Android ViewModel");
             assertThat(received.get().get(1).content()).isEqualTo("class MyViewModel : ViewModel()");
             assertThat(received.get().get(2).content()).isEqualTo("把它改成 Hilt 注入");
+        }
+    }
+
+    // ==================== 6. B5 + S6 状态码透传与错误脱敏 ====================
+
+    @Nested
+    @DisplayName("B5 + S6 - 状态异常透传、流式干净提示与敏感凭据脱敏")
+    class ErrorPropagationAndSanitizationTests {
+
+        @Test
+        @DisplayName("第 0 轮未发射输出时 ResponseStatusException(402/429/503) 与 AccessDeniedException 直接 Flux.error 透传")
+        void round0BeforeOutputPropagatesStatusAndAccessDeniedExceptions() {
+            AiProviderAdapter error402Adapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    return Flux.error(new ResponseStatusException(HttpStatus.PAYMENT_REQUIRED, "官方赠送额度已用完"));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+            ReActAgent agent402 = createAgentWithStubAdapter(error402Adapter);
+            assertThatThrownBy(() -> agent402.run("sys", "hi", List.of(), Map.of(), config)
+                    .collectList().block(Duration.ofSeconds(2)))
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(ex -> {
+                        ResponseStatusException rse = (ResponseStatusException) ex;
+                        assertThat(rse.getStatusCode()).isEqualTo(HttpStatus.PAYMENT_REQUIRED);
+                        assertThat(rse.getReason()).contains("官方赠送额度已用完");
+                    });
+
+            AiProviderAdapter deniedAdapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    return Flux.error(new AccessDeniedException("无权使用他人托管额度"));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+            ReActAgent agentDenied = createAgentWithStubAdapter(deniedAdapter);
+            assertThatThrownBy(() -> agentDenied.run("sys", "hi", List.of(), Map.of(), config)
+                    .collectList().block(Duration.ofSeconds(2)))
+                    .isInstanceOf(AccessDeniedException.class);
+        }
+
+        @Test
+        @DisplayName("已进入流式输出后遇到 ResponseStatusException(429) 输出干净 reason（不带状态码前缀）并脱敏普通异常")
+        void midStreamStatusExceptionEmitsCleanReasonAndSanitizesGenericErrors() {
+            AiProviderAdapter midStream429Adapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    return Flux.concat(
+                            Flux.just(AiChunk.text("已输出部分内容")),
+                            Flux.error(new ResponseStatusException(
+                                    HttpStatus.TOO_MANY_REQUESTS,
+                                    "该官方赠送额度当前并发请求已达上限，请稍后再试")));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+            ReActAgent agent429 = createAgentWithStubAdapter(midStream429Adapter);
+            AtomicReference<ResponseStatusException> bizErrRef = new AtomicReference<>();
+            List<AiChunk> chunks = agent429.run("sys", "hi", List.of(), Map.of(), config)
+                    .contextWrite(ReActAgent.attachBusinessStatusErrorRef(bizErrRef))
+                    .collectList()
+                    .block(Duration.ofSeconds(2));
+
+            assertThat(chunks).extracting(AiChunk::getType)
+                    .containsExactly(AiChunkType.TEXT, AiChunkType.ERROR, AiChunkType.DONE);
+            assertThat(chunks.get(1).getContent())
+                    .isEqualTo("该官方赠送额度当前并发请求已达上限，请稍后再试")
+                    .doesNotContain("429")
+                    .doesNotContain("TOO_MANY_REQUESTS");
+            assertThat(bizErrRef.get()).isNotNull();
+            assertThat(bizErrRef.get().getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+
+            // 普通异常中的 Bearer 凭据在发往 AiChunk.error 前必须脱敏
+            AiProviderAdapter secretLeakAdapter = new AiProviderAdapter() {
+                @Override
+                public Flux<String> streamCompletion(String systemPrompt, String userMessage, UserAiConfig cfg) {
+                    return Flux.empty();
+                }
+
+                @Override
+                public Flux<AiChunk> streamWithTools(String systemPrompt, List<ChatMessage> messages,
+                                                     List<AiFunction> tools, UserAiConfig cfg) {
+                    return Flux.error(new RuntimeException("Upstream error with Bearer sk-leak-secret-999"));
+                }
+
+                @Override
+                public String getProviderName() {
+                    return "openai-compatible";
+                }
+            };
+            List<AiChunk> sanitizedChunks = createAgentWithStubAdapter(secretLeakAdapter)
+                    .run("sys", "hi", List.of(), Map.of(), config)
+                    .collectList()
+                    .block(Duration.ofSeconds(2));
+
+            assertThat(sanitizedChunks).extracting(AiChunk::getType)
+                    .containsExactly(AiChunkType.ERROR, AiChunkType.DONE);
+            assertThat(sanitizedChunks.get(0).getContent())
+                    .contains("Bearer [REDACTED]")
+                    .doesNotContain("sk-leak-secret-999");
         }
     }
 }

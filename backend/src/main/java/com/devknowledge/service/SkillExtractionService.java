@@ -11,7 +11,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -128,8 +130,16 @@ public class SkillExtractionService {
                                 });
                     })
                     .onErrorResume(e -> {
-                        log.error("Skill 提取配置或执行异常: {}", SensitiveDataSanitizer.sanitize(e.getMessage()));
-                        String msg = e.getMessage() != null ? e.getMessage() : "Skill 提取失败";
+                        if (e instanceof ResponseStatusException || e instanceof AccessDeniedException) {
+                            log.warn("Skill 提取状态或权限异常直接透传: type={}, msg={}",
+                                    e.getClass().getSimpleName(), SensitiveDataSanitizer.sanitize(e.getMessage()));
+                            return Flux.error(e);
+                        }
+                        String sanitized = SensitiveDataSanitizer.sanitize(e.getMessage());
+                        log.error("Skill 提取配置或执行异常: {}", sanitized);
+                        String msg = (e.getMessage() != null && !e.getMessage().isBlank())
+                                ? sanitized
+                                : "Skill 提取失败";
                         return Flux.just(AiChunk.error(msg), AiChunk.done());
                     });
         });

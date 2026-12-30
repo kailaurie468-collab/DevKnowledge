@@ -1,6 +1,5 @@
 package com.devknowledge.dto;
 
-import jakarta.validation.constraints.NotBlank;
 import lombok.Data;
 
 import java.util.List;
@@ -24,8 +23,7 @@ public class AiConfigRequest {
     /** 用户的 API Key（明文，后端加密后存储） */
     private String apiKey;
 
-    /** API 基础地址 */
-    @NotBlank
+    /** API 基础地址（自有配置必填，托管额度配置由服务端忽略） */
     private String baseUrl;
 
     /** 当前默认模型名称（可留空并由 models 首项自动填充） */

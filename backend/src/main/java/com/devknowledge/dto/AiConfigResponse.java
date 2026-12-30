@@ -4,6 +4,7 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -39,6 +40,27 @@ public class AiConfigResponse {
 
     /** 是否为当前激活配置 */
     private Boolean isActive;
+
+    /** 配置来源：USER（用户自有） / MANAGED_GRANT（平台托管赠送额度） */
+    private String sourceType;
+
+    /** 关联的托管额度账本 ID（仅 MANAGED_GRANT 非空） */
+    private UUID grantId;
+
+    /** 赠送总 Token 额度 */
+    private Long grantTotalTokens;
+
+    /** 已消耗 Token 额度 */
+    private Long grantUsedTokens;
+
+    /** 剩余可用 Token 额度 */
+    private Long grantRemainingTokens;
+
+    /** 额度状态：ACTIVE / EXHAUSTED / REVOKED / EXPIRED */
+    private String grantStatus;
+
+    /** 额度过期时间（为空表示长期有效） */
+    private Instant grantExpiresAt;
 
     /**
      * 连通性测试结果（含上游 usage 与 KV Cache 缓存字段探测结果）

@@ -10,6 +10,7 @@ import com.devknowledge.service.ai.AiProviderAdapter;
 import com.devknowledge.service.ai.AiProviderFactory;
 import com.devknowledge.service.ai.LlmUsageCapture;
 import com.devknowledge.service.ai.StructuredOutputHelper;
+import com.devknowledge.service.config.RuntimeConfigReader;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -109,8 +110,11 @@ public class LlmStructuredRouter {
     private final LlmUsageService llmUsageService;
     private final TokenCounterService tokenCounterService;
     private final ObjectMapper objectMapper;
-    private final String fastModel;
-    private final long llmTimeoutMs;
+    private final String baseFastModel;
+    private final long baseLlmTimeoutMs;
+    private volatile String fastModel;
+    private volatile long llmTimeoutMs;
+    private volatile RuntimeConfigReader configReader;
 
     @Autowired
     public LlmStructuredRouter(AiProviderFactory aiProviderFactory,
@@ -125,8 +129,33 @@ public class LlmStructuredRouter {
         this.llmUsageService = llmUsageService;
         this.tokenCounterService = tokenCounterService != null ? tokenCounterService : new TokenCounterService();
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
-        this.fastModel = fastModel != null ? fastModel.trim() : "";
-        this.llmTimeoutMs = llmTimeoutMs > 0 ? llmTimeoutMs : DEFAULT_TIMEOUT_MS;
+        this.baseFastModel = fastModel != null ? fastModel.trim() : "";
+        this.baseLlmTimeoutMs = llmTimeoutMs > 0 ? llmTimeoutMs : DEFAULT_TIMEOUT_MS;
+        this.fastModel = this.baseFastModel;
+        this.llmTimeoutMs = this.baseLlmTimeoutMs;
+    }
+
+    @Autowired(required = false)
+    public void setRuntimeConfigReader(RuntimeConfigReader configReader) {
+        this.configReader = configReader;
+        if (configReader != null) {
+            refreshFromConfig();
+            configReader.registerListener("router.", this::refreshFromConfig);
+        }
+    }
+
+    /**
+     * 从动态运行配置中心刷新 L3 快速模型与超时时间。
+     */
+    public void refreshFromConfig() {
+        RuntimeConfigReader reader = this.configReader;
+        if (reader == null) {
+            return;
+        }
+        String dynamicModel = reader.getString("router.fast_model", this.baseFastModel);
+        this.fastModel = dynamicModel != null ? dynamicModel.trim() : "";
+        long dynamicTimeout = reader.getLong("router.llm_timeout_ms", this.baseLlmTimeoutMs);
+        this.llmTimeoutMs = dynamicTimeout > 0 ? dynamicTimeout : this.baseLlmTimeoutMs;
     }
 
     /**
@@ -268,6 +297,13 @@ public class LlmStructuredRouter {
         return fastModel;
     }
 
+    /**
+     * 获取当前生效的 L3 路由 LLM 超时时间（毫秒）。
+     */
+    public long getLlmTimeoutMs() {
+        return llmTimeoutMs;
+    }
+
     // ==================== 内部调用与降级逻辑 ====================
 
     private Mono<UserAiConfig> resolveActiveConfig(IntentRouterService.RouteRequest request) {
@@ -372,7 +408,7 @@ public class LlmStructuredRouter {
     }
 
     /**
-     * 构造路由专用模型配置副本（不污染调用方原配置；配置了 app.router.fast-model 时自动切换轻量模型）。
+     * 构造路由专用模型配置副本（不污染调用方原配置；完整保留托管额度上下文并校验模型白名单，防止越权模型与 0 扣费）。
      */
     UserAiConfig buildRouterModelConfig(UserAiConfig source) {
         UserAiConfig copy = new UserAiConfig();
@@ -382,7 +418,15 @@ public class LlmStructuredRouter {
         copy.setName(source.getName());
         copy.setBaseUrl(source.getBaseUrl());
         copy.setApiKey(source.getApiKey());
-        copy.setModel(!fastModel.isEmpty() ? fastModel : source.getModel());
+        copy.setSourceType(source.getSourceType());
+        copy.setGrantId(source.getGrantId());
+        copy.setModels(source.getModels() != null ? new ArrayList<>(source.getModels()) : null);
+        String activeFastModel = this.fastModel;
+        boolean hasFastModel = activeFastModel != null && !activeFastModel.isEmpty();
+        boolean allowFastModel = hasFastModel
+                && (source.getGrantId() == null
+                || (source.getModels() != null && source.getModels().contains(activeFastModel)));
+        copy.setModel(allowFastModel ? activeFastModel : source.getModel());
         int cappedMaxTokens = source.getMaxTokens() != null
                 ? Math.min(source.getMaxTokens(), ROUTER_MAX_TOKENS)
                 : ROUTER_MAX_TOKENS;

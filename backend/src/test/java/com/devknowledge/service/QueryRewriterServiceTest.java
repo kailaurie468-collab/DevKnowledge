@@ -322,5 +322,37 @@ class QueryRewriterServiceTest {
             assertThat(errorResult.degradedOnError()).isTrue();
             assertThat(errorResult.effectiveQuery()).isEqualTo("它和 useCallback 有什么区别？");
         }
+
+        @Test
+        @DisplayName("S2 + B2：托管配置拷贝 grantId/sourceType/models，fastModel 不在白名单时禁止越权切换模型")
+        void managedGrantRewriteConfigPreservesGrantMetadataAndEnforcesModelWhitelist() {
+            UUID grantId = UUID.randomUUID();
+            UserAiConfig managed = new UserAiConfig();
+            managed.setId(UUID.randomUUID());
+            managed.setUserId(userId);
+            managed.setProvider("deepseek");
+            managed.setBaseUrl("https://api.deepseek.com/v1");
+            managed.setApiKey("sk-channel-secret");
+            managed.setModel("deepseek-chat");
+            managed.setModels(List.of("deepseek-chat"));
+            managed.setSourceType("MANAGED_GRANT");
+            managed.setGrantId(grantId);
+            managed.setMaxTokens(4096);
+
+            // queryRewriterService 的 fastModel 为 "gpt-4o-mini"，不在托管白名单内 -> 必须保持原模型 deepseek-chat
+            UserAiConfig blockedCopy = queryRewriterService.buildFastRewriteConfig(managed);
+            assertThat(blockedCopy.getGrantId()).isEqualTo(grantId);
+            assertThat(blockedCopy.getSourceType()).isEqualTo("MANAGED_GRANT");
+            assertThat(blockedCopy.getModels()).containsExactly("deepseek-chat");
+            assertThat(blockedCopy.getModel()).isEqualTo("deepseek-chat");
+
+            // 当 fastModel 在托管白名单内时允许切换，并完整保留 grantId/sourceType/models
+            managed.setModels(List.of("deepseek-chat", "gpt-4o-mini"));
+            UserAiConfig allowedCopy = queryRewriterService.buildFastRewriteConfig(managed);
+            assertThat(allowedCopy.getGrantId()).isEqualTo(grantId);
+            assertThat(allowedCopy.getSourceType()).isEqualTo("MANAGED_GRANT");
+            assertThat(allowedCopy.getModels()).containsExactly("deepseek-chat", "gpt-4o-mini");
+            assertThat(allowedCopy.getModel()).isEqualTo("gpt-4o-mini");
+        }
     }
 }

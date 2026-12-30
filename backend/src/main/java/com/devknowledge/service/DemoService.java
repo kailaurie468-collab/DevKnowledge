@@ -1,6 +1,7 @@
 package com.devknowledge.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.devknowledge.dto.AiConfigResponse;
 import com.devknowledge.dto.GenerateDemoRequest;
 import com.devknowledge.dto.KbChunkSearchResult;
@@ -282,6 +283,7 @@ public class DemoService {
         });
 
         AtomicBoolean errorWeakSignalReported = new AtomicBoolean(false);
+        AtomicBoolean emittedAnySseEvent = new AtomicBoolean(false);
 
         return preloadMono.flatMapMany(preloaded -> {
             String retrievalMode = req.resolveRetrievalSource();
@@ -356,103 +358,98 @@ public class DemoService {
                     useRag || useWiki,
                     preloaded.mountedSkill());
 
-            // 分支 A：RAG 知识库混合检索（严格放行 AccessDeniedException -> 403）
+            // 分支 A：RAG 知识库混合检索（严格放行 AccessDeniedException -> 403；跳过前置 hasEmbeddingConfig 查库，复用检索结果状态）
             if (useRag) {
-                return Mono.fromCallable(() -> kbService.hasEmbeddingConfig(userId))
-                        .subscribeOn(Schedulers.boundedElastic())
-                        .flatMapMany(hasEmbedding -> {
-                            if (!Boolean.TRUE.equals(hasEmbedding)) {
+                RagMetric ragMetric = new RagMetric();
+                ragMetric.setId(UUID.randomUUID());
+                ragMetric.setUserId(userId);
+                ragMetric.setKbId(req.getKbId());
+                ragMetric.setTopK(topK);
+                ragMetric.setToolCallCount(0);
+                ragMetric.setCreatedAt(Instant.now());
+
+                long startTime = System.nanoTime();
+
+                return kbService.searchKbVectorWithStats(userId, req.getKbId(), req.getPrompt(), topK)
+                        .map(outcome -> {
+                            if (Boolean.FALSE.equals(outcome.embeddingConfigured())) {
                                 warnings.add("未配置 Embedding AI，当前使用关键词搜索，检索效果可能较差。建议在设置页配置 Embedding 以获得更好的语义检索效果。");
                                 log.warn("用户 {} 使用 RAG 模式但未配置 Embedding AI", userId);
                             }
+                            List<KbChunkSearchResult> contextChunks = outcome.results();
+                            long retrievalMs = elapsedMillis(startTime);
+                            if (evalCapture != null) {
+                                evalCapture.recordRetrieval(fromKbOutcome(outcome, retrievalMs));
+                            }
+                            log.info("RAG预检索文档数量: {}（BM25={}, 向量={}, 融合={}, 精排={}）",
+                                    contextChunks != null ? contextChunks.size() : 0,
+                                    outcome.bm25Count(), outcome.vectorCount(),
+                                    outcome.mergedCount(), outcome.rerankUsed());
 
-                            RagMetric ragMetric = new RagMetric();
-                            ragMetric.setId(UUID.randomUUID());
-                            ragMetric.setUserId(userId);
-                            ragMetric.setKbId(req.getKbId());
-                            ragMetric.setTopK(topK);
-                            ragMetric.setToolCallCount(0);
-                            ragMetric.setCreatedAt(Instant.now());
+                            String promptWithContext = systemPromptBase;
+                            String sourcesJson = null;
+                            List<Map<String, Object>> retrievedChunkSummaries = List.of();
+                            if (contextChunks != null && !contextChunks.isEmpty()) {
+                                promptWithContext += buildRagContext(contextChunks);
+                                sourcesJson = buildRagSourcesJson(contextChunks);
+                                retrievedChunkSummaries = summarizeKbChunks(contextChunks);
 
-                            long startTime = System.nanoTime();
-
-                            return kbService.searchKbVectorWithStats(userId, req.getKbId(), req.getPrompt(), topK)
-                                    .map(outcome -> {
-                                        List<KbChunkSearchResult> contextChunks = outcome.results();
-                                        long retrievalMs = elapsedMillis(startTime);
-                                        if (evalCapture != null) {
-                                            evalCapture.recordRetrieval(fromKbOutcome(outcome, retrievalMs));
-                                        }
-                                        log.info("RAG预检索文档数量: {}（BM25={}, 向量={}, 融合={}, 精排={}）",
-                                                contextChunks != null ? contextChunks.size() : 0,
-                                                outcome.bm25Count(), outcome.vectorCount(),
-                                                outcome.mergedCount(), outcome.rerankUsed());
-
-                                        String promptWithContext = systemPromptBase;
-                                        String sourcesJson = null;
-                                        List<Map<String, Object>> retrievedChunkSummaries = List.of();
-                                        if (contextChunks != null && !contextChunks.isEmpty()) {
-                                            promptWithContext += buildRagContext(contextChunks);
-                                            sourcesJson = buildRagSourcesJson(contextChunks);
-                                            retrievedChunkSummaries = summarizeKbChunks(contextChunks);
-
-                                            ragMetric.setRagUsed(true);
-                                            ragMetric.setChunkCount(contextChunks.size());
-                                            // 严格仅基于真实 vectorScore 统计余弦相似度，杜绝混入 rerankScore / rrfScore
-                                            DoubleSummaryStatistics vecStats = contextChunks.stream()
-                                                    .map(KbChunkSearchResult::getVectorScore)
-                                                    .filter(v -> v != null && Double.isFinite(v))
-                                                    .mapToDouble(Double::doubleValue)
-                                                    .summaryStatistics();
-                                            if (outcome.avgVectorSimilarity() != null) {
-                                                ragMetric.setAvgSimilarity(outcome.avgVectorSimilarity());
-                                                ragMetric.setMaxSimilarity(outcome.maxVectorSimilarity());
-                                                ragMetric.setMinSimilarity(outcome.minVectorSimilarity());
-                                            } else if (vecStats.getCount() > 0) {
-                                                ragMetric.setAvgSimilarity(vecStats.getAverage());
-                                                ragMetric.setMaxSimilarity(vecStats.getMax());
-                                                ragMetric.setMinSimilarity(vecStats.getMin());
-                                            }
-                                            if (outcome.maxRerankScore() != null) {
-                                                ragMetric.setMaxRerankScore(outcome.maxRerankScore());
-                                            } else {
-                                                contextChunks.stream()
-                                                        .map(KbChunkSearchResult::getRerankScore)
-                                                        .filter(v -> v != null && Double.isFinite(v))
-                                                        .mapToDouble(Double::doubleValue)
-                                                        .max()
-                                                        .ifPresent(ragMetric::setMaxRerankScore);
-                                            }
-                                            ragMetric.setRetrievalMs((int) retrievalMs);
-                                        } else {
-                                            ragMetric.setRagUsed(false);
-                                            ragMetric.setRetrievalMs((int) retrievalMs);
-                                        }
-                                        ragMetric.setBm25Count(outcome.bm25Count());
-                                        ragMetric.setVectorCount(outcome.vectorCount());
-                                        ragMetric.setMergedCount(outcome.mergedCount());
-                                        ragMetric.setRerankUsed(outcome.rerankUsed());
-                                        ragMetric.setDemoId(demoId);
-                                        return new RetrievalPreparation(
-                                                promptWithContext, ragMetric, sourcesJson, retrievedChunkSummaries);
-                                    })
-                                    .onErrorResume(e -> {
-                                        // 归属权越权异常必须直接向上抛出返回 403，严禁静默降级
-                                        if (e instanceof AccessDeniedException || e instanceof ResponseStatusException) {
-                                            return Mono.error(e);
-                                        }
-                                        log.error("RAG 预检索失败，降级继续生成: {}",
-                                                SensitiveDataSanitizer.sanitize(e.getMessage()));
-                                        ragMetric.setRagUsed(false);
-                                        ragMetric.setDemoId(demoId);
-                                        return Mono.just(new RetrievalPreparation(systemPromptBase, ragMetric, null, List.of()));
-                                    })
-                                    .flatMapMany(prep -> runAgent(
-                                            userId, req, preloaded.config(), prep.systemPrompt(),
-                                            tools, handlers, toolCallCounts, prep.ragMetric(),
-                                            warnings, prep.sourcesJson(), prep.retrievedChunks(),
-                                            demoId, timing, evalCapture, errorWeakSignalReported));
-                        });
+                                ragMetric.setRagUsed(true);
+                                ragMetric.setChunkCount(contextChunks.size());
+                                // 严格仅基于真实 vectorScore 统计余弦相似度，杜绝混入 rerankScore / rrfScore
+                                DoubleSummaryStatistics vecStats = contextChunks.stream()
+                                        .map(KbChunkSearchResult::getVectorScore)
+                                        .filter(v -> v != null && Double.isFinite(v))
+                                        .mapToDouble(Double::doubleValue)
+                                        .summaryStatistics();
+                                if (outcome.avgVectorSimilarity() != null) {
+                                    ragMetric.setAvgSimilarity(outcome.avgVectorSimilarity());
+                                    ragMetric.setMaxSimilarity(outcome.maxVectorSimilarity());
+                                    ragMetric.setMinSimilarity(outcome.minVectorSimilarity());
+                                } else if (vecStats.getCount() > 0) {
+                                    ragMetric.setAvgSimilarity(vecStats.getAverage());
+                                    ragMetric.setMaxSimilarity(vecStats.getMax());
+                                    ragMetric.setMinSimilarity(vecStats.getMin());
+                                }
+                                if (outcome.maxRerankScore() != null) {
+                                    ragMetric.setMaxRerankScore(outcome.maxRerankScore());
+                                } else {
+                                    contextChunks.stream()
+                                            .map(KbChunkSearchResult::getRerankScore)
+                                            .filter(v -> v != null && Double.isFinite(v))
+                                            .mapToDouble(Double::doubleValue)
+                                            .max()
+                                            .ifPresent(ragMetric::setMaxRerankScore);
+                                }
+                                ragMetric.setRetrievalMs((int) retrievalMs);
+                            } else {
+                                ragMetric.setRagUsed(false);
+                                ragMetric.setRetrievalMs((int) retrievalMs);
+                            }
+                            ragMetric.setBm25Count(outcome.bm25Count());
+                            ragMetric.setVectorCount(outcome.vectorCount());
+                            ragMetric.setMergedCount(outcome.mergedCount());
+                            ragMetric.setRerankUsed(outcome.rerankUsed());
+                            ragMetric.setDemoId(demoId);
+                            return new RetrievalPreparation(
+                                    promptWithContext, ragMetric, sourcesJson, retrievedChunkSummaries);
+                        })
+                        .onErrorResume(e -> {
+                            // 归属权越权异常必须直接向上抛出返回 403，严禁静默降级
+                            if (e instanceof AccessDeniedException || e instanceof ResponseStatusException) {
+                                return Mono.error(e);
+                            }
+                            log.error("RAG 预检索失败，降级继续生成: {}",
+                                    SensitiveDataSanitizer.sanitize(e.getMessage()));
+                            ragMetric.setRagUsed(false);
+                            ragMetric.setDemoId(demoId);
+                            return Mono.just(new RetrievalPreparation(systemPromptBase, ragMetric, null, List.of()));
+                        })
+                        .flatMapMany(prep -> runAgent(
+                                userId, req, preloaded.config(), prep.systemPrompt(),
+                                tools, handlers, toolCallCounts, prep.ragMetric(),
+                                warnings, prep.sourcesJson(), prep.retrievedChunks(),
+                                demoId, timing, evalCapture, errorWeakSignalReported));
             }
 
             // 分支 B：Wiki 图谱检索（不写脏 rag_metrics，命中时推送 sources 事件）
@@ -491,8 +488,9 @@ public class DemoService {
                     userId, req, preloaded.config(), systemPromptBase,
                     tools, handlers, toolCallCounts, null,
                     warnings, null, List.of(), demoId, timing, evalCapture, errorWeakSignalReported);
-        }).doOnError(e -> {
-            // 流异常终止时异步上报 errorTerminated=true 弱信号（评测请求与鉴权越权错误不污染生产收件箱）
+        }).doOnNext(evt -> emittedAnySseEvent.set(true))
+        .doOnError(e -> {
+            // 流异常终止时异步上报 errorTerminated=true 弱信号（评测请求、鉴权越权与托管额度/并发/通道状态错误不污染生产收件箱）
             if (!evalMode && !(e instanceof AccessDeniedException) && !(e instanceof ResponseStatusException)) {
                 if (errorWeakSignalReported.compareAndSet(false, true)) {
                     captureWeakSignalSafely(buildWeakSignalCommand(
@@ -501,12 +499,24 @@ public class DemoService {
                 }
             }
         }).onErrorResume(e -> {
-            // 鉴权/越权异常直接透传给 GlobalExceptionHandler 返回精确 401/403
-            if (e instanceof AccessDeniedException || e instanceof ResponseStatusException) {
-                if (timing != null) {
-                    timing.markError(e);
-                }
+            // 鉴权/越权异常直接透传给 GlobalExceptionHandler 返回精确 403（不记错误告警）
+            if (e instanceof AccessDeniedException) {
                 return Flux.error(e);
+            }
+            if (e instanceof ResponseStatusException rse) {
+                if (isManagedQuotaOrStatusException(rse)) {
+                    // 托管额度/并发/通道状态异常不记 AI_ERROR 且不记 timing 错误告警；若尚未发 SSE 则透传原状态码
+                    if (emittedAnySseEvent.get()) {
+                        return Flux.just(
+                                errorEvent(extractCleanStatusReason(rse)),
+                                ServerSentEvent.<String>builder().event("done").data("[DONE]").build());
+                    }
+                    return Flux.error(rse);
+                }
+                if (timing != null && rse.getStatusCode().is5xxServerError()) {
+                    timing.markError(rse);
+                }
+                return Flux.error(rse);
             }
             if (timing != null) {
                 timing.markError(e);
@@ -1055,6 +1065,7 @@ public class DemoService {
         boolean evalMode = evalCapture != null;
         AtomicBoolean hasError = new AtomicBoolean(false);
         AtomicBoolean usageRecorded = new AtomicBoolean(false);
+        AtomicReference<ResponseStatusException> businessStatusErrorRef = new AtomicReference<>();
         LlmUsageCapture usageCapture = new LlmUsageCapture();
         String requestId = extractRequestId(timing);
         int maxIter = maxIterationsOverride != null
@@ -1071,6 +1082,7 @@ public class DemoService {
             RequestTiming.Stage llmStage = timing == null ? null : timing.startStage("llm_generation");
             return reactAgent.run(systemPrompt, effectiveUserPrompt, tools, handlers, config, maxIter, toolCallCounts)
                     .contextWrite(LlmUsageCapture.attach(usageCapture))
+                    .contextWrite(ReActAgent.attachBusinessStatusErrorRef(businessStatusErrorRef))
                     .doFinally(signal -> finishStage(llmStage, signal.name()));
         });
         Flux<AiChunk> aiFlux = sourcesJson != null
@@ -1100,15 +1112,17 @@ public class DemoService {
                     }
                     if (chunk.getType() == AiChunkType.ERROR) {
                         hasError.set(true);
-                        if (timing != null) {
+                        boolean isBusinessQuotaError = isManagedQuotaOrStatusException(businessStatusErrorRef.get());
+                        if (!isBusinessQuotaError && timing != null) {
+                            String sanitizedContent = SensitiveDataSanitizer.sanitize(chunk.getContent());
                             String diag = String.format(
                                     "LogicalError in DemoService.runAgent%nprovider=%s, model=%s, retrievalSource=%s, demoId=%s%nmessage=%s",
                                     config != null ? config.getProvider() : "unknown",
                                     config != null ? config.getModel() : "unknown",
                                     req != null ? req.resolveRetrievalSource() : "unknown",
                                     demoId,
-                                    chunk.getContent());
-                            timing.markLogicalError("AI_ERROR", chunk.getContent(), diag);
+                                    sanitizedContent);
+                            timing.markLogicalError("AI_ERROR", sanitizedContent, diag);
                         }
                     }
 
@@ -1121,8 +1135,9 @@ public class DemoService {
                         List<Map<String, Object>> trajectorySnap = snapshotToolTrajectory(toolTrajectory);
                         boolean shouldPersist = !hasError.get() && !fullOutput.isEmpty() && userId != null;
                         if (!shouldPersist) {
-                            // 逻辑错误终止（ReActAgent 发出 ERROR + DONE）时异步上报 errorTerminated=true 弱信号
-                            if (hasError.get() && errorWeakSignalReported.compareAndSet(false, true)) {
+                            // 逻辑错误终止（ReActAgent 发出 ERROR + DONE）时异步上报 errorTerminated=true 弱信号（托管额度/并发/通道状态异常不入箱）
+                            boolean isBusinessQuotaError = isManagedQuotaOrStatusException(businessStatusErrorRef.get());
+                            if (hasError.get() && !isBusinessQuotaError && errorWeakSignalReported.compareAndSet(false, true)) {
                                 captureWeakSignalSafely(buildWeakSignalCommand(
                                         userId, req, demoId, requestId, fullOutput,
                                         finalRagMetric, toolCallCounts, routePlan,
@@ -1291,7 +1306,8 @@ public class DemoService {
         String data = switch (chunk.getType()) {
             case TOOL_CALL -> serializeToolCallSseData(chunk);
             case TOOL_RESULT -> serializeToolResultSseData(chunk);
-            case ERROR, WARNING, TEXT, THOUGHT, SOURCES -> chunk.getContent();
+            case ERROR -> SensitiveDataSanitizer.sanitize(chunk.getContent());
+            case WARNING, TEXT, THOUGHT, SOURCES -> chunk.getContent();
             case DONE -> "[DONE]";
         };
         return ServerSentEvent.<String>builder()
@@ -1760,10 +1776,39 @@ public class DemoService {
         return timing != null ? timing.getRequestId() : null;
     }
 
+    /**
+     * 判断是否为托管额度/并发/通道相关的预期业务状态异常（402/403/429/503）：
+     * 此类异常不记为 AI_ERROR 逻辑崩溃，也不写入 eval_badcase_inbox 弱信号收件箱。
+     */
+    static boolean isManagedQuotaOrStatusException(Throwable e) {
+        if (e instanceof ResponseStatusException rse) {
+            int code = rse.getStatusCode().value();
+            return code == 402 || code == 403 || code == 429 || code == 503;
+        }
+        return false;
+    }
+
+    static String extractCleanStatusReason(ResponseStatusException rse) {
+        if (rse == null) {
+            return "请求受限，请稍后再试";
+        }
+        String reason = rse.getReason();
+        if (reason != null && !reason.isBlank()) {
+            return SensitiveDataSanitizer.sanitize(reason);
+        }
+        return switch (rse.getStatusCode().value()) {
+            case 402 -> "可用额度已用尽，请切换其他 AI 配置";
+            case 403 -> "当前 AI 配置权限受限或已过期，请切换其他配置";
+            case 429 -> "当前请求过于频繁或并发已达上限，请稍后再试";
+            case 503 -> "AI 服务通道暂不可用，请稍后再试或切换其他配置";
+            default -> "请求受限，请稍后再试";
+        };
+    }
+
     private ServerSentEvent<String> errorEvent(String message) {
         return ServerSentEvent.<String>builder()
                 .event("error")
-                .data(message)
+                .data(SensitiveDataSanitizer.sanitize(message))
                 .build();
     }
 
@@ -2245,7 +2290,9 @@ public class DemoService {
                     ? llmUsageService.getEarliestUsageTimeSync(userId)
                     : null;
             if (earliestLlmUsageAt == null || earliestLlmUsageAt.isAfter(sevenDaysAgo)) {
-                LambdaQueryWrapper<Demo> legacyQuery = new LambdaQueryWrapper<Demo>()
+                LambdaQueryWrapper<Demo> legacyQuery = new QueryWrapper<Demo>()
+                        .select("created_at", "tokens_used")
+                        .lambda()
                         .eq(Demo::getUserId, userId)
                         .ge(Demo::getCreatedAt, sevenDaysAgo)
                         .orderByAsc(Demo::getCreatedAt);
@@ -2294,7 +2341,12 @@ public class DemoService {
                 .collect(Collectors.toSet());
         Map<UUID, String> titleByDemoId = new HashMap<>();
         if (!demoIds.isEmpty()) {
-            List<Demo> demos = demoMapper.selectBatchIds(demoIds);
+            // 仅投影 id 与 title，避免拉取全量 explanation / codeContent 大字段
+            List<Demo> demos = demoMapper.selectList(
+                    new QueryWrapper<Demo>()
+                            .select("id", "title")
+                            .lambda()
+                            .in(Demo::getId, demoIds));
             if (demos != null) {
                 for (Demo d : demos) {
                     if (d != null && d.getId() != null) {

@@ -51,6 +51,13 @@ public class UserAiConfig {
     /** 单次最大输出 token 数 */
     private Integer maxTokens;
 
+    /** 配置来源：USER（用户自有配置） / MANAGED_GRANT（平台托管赠送额度） */
+    private String sourceType;
+
+    /** 关联的平台托管赠送额度账本 ID（仅 sourceType=MANAGED_GRANT 时非空） */
+    @TableField(value = "grant_id", typeHandler = UuidTypeHandler.class)
+    private UUID grantId;
+
     private Instant createdAt;
 
     private Instant updatedAt;

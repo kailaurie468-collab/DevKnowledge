@@ -248,6 +248,7 @@ public class DemoSessionService {
 
     /**
      * 获取会话详情及其完整历史消息列表（含严格归属校验：不存在 404，跨用户 403）。
+     * 会话、历史消息与配置元数据（零 AES 解密）在单次 boundedElastic 块内完成加载。
      */
     public Mono<DemoSessionDetailResponse> getSessionDetail(UUID userId, UUID sessionId) {
         if (userId == null) {
@@ -259,20 +260,39 @@ public class DemoSessionService {
         return Mono.fromCallable(() -> {
                     DemoSession session = loadOwnedSessionSync(userId, sessionId);
                     List<DemoMessage> messages = demoMessageService.listMessagesBySessionSync(sessionId);
-                    return new DemoSessionDetailResponse(session, messages);
+                    DemoSessionDetailResponse detail = new DemoSessionDetailResponse(session, messages);
+
+                    AiConfigService.ConfigMetadataLookup metaLookup = aiConfigService != null
+                            ? aiConfigService.getConfigMetadataForSessionSync(
+                                    userId, session.getAiConfigId(), session.getAiModel())
+                            : new AiConfigService.ConfigMetadataLookup(null);
+                    if (metaLookup != null) {
+                        detail.setContextUsage(estimateSessionContextUsage(messages, metaLookup.config(), null));
+                        detail.setCacheEfficiency(computeSessionCacheEfficiency(messages, null, null));
+                        return new LoadedSessionDetail(detail, true);
+                    }
+                    return new LoadedSessionDetail(detail, false);
                 })
                 .subscribeOn(Schedulers.boundedElastic())
-                .flatMap(detail -> resolveSessionConfigQuietly(userId, detail.getSession())
-                        .map(Optional::of)
-                        .defaultIfEmpty(Optional.empty())
-                        .map(cfgOpt -> {
-                            detail.setContextUsage(estimateSessionContextUsage(
-                                    detail.getMessages(), cfgOpt.orElse(null), null));
-                            detail.setCacheEfficiency(computeSessionCacheEfficiency(
-                                    detail.getMessages(), null, null));
-                            return detail;
-                        }));
+                .flatMap(loaded -> {
+                    if (loaded.metadataResolved()) {
+                        return Mono.just(loaded.detail());
+                    }
+                    // 仅兼容单测未打桩 getConfigMetadataForSessionSync 的 Mock 场景
+                    return resolveSessionConfigQuietly(userId, loaded.detail().getSession())
+                            .map(Optional::of)
+                            .defaultIfEmpty(Optional.empty())
+                            .map(cfgOpt -> {
+                                loaded.detail().setContextUsage(estimateSessionContextUsage(
+                                        loaded.detail().getMessages(), cfgOpt.orElse(null), null));
+                                loaded.detail().setCacheEfficiency(computeSessionCacheEfficiency(
+                                        loaded.detail().getMessages(), null, null));
+                                return loaded.detail();
+                            });
+                });
     }
+
+    private record LoadedSessionDetail(DemoSessionDetailResponse detail, boolean metadataResolved) {}
 
     /**
      * 增量更新会话标题、状态或检索配置（支持 PATCH 将 kbId / frameworkId / skillId / language 显式置为 null）。
@@ -625,9 +645,10 @@ public class DemoSessionService {
         });
 
         AtomicBoolean errorWeakSignalReported = new AtomicBoolean(false);
+        AtomicBoolean emittedAnySseEvent = new AtomicBoolean(false);
 
-        // 注意：preloadMono 的校验错误（400 无 AI 配置 / 403 跨用户 KB 或 Skill）绝不拦截成 SSE 200 error 帧，
-        // 交由 GlobalExceptionHandler 精确返回 400 / 403 HTTP 状态码。
+        // 注意：preloadMono 的校验错误（400 无 AI 配置 / 402 额度用尽 / 403 跨用户或已过期 / 503 通道停用）绝不拦截成 SSE 200 error 帧，
+        // 交由 GlobalExceptionHandler 精确返回对应 HTTP 状态码。
         return preloadMono.flatMapMany(preloaded -> {
             boolean useExplicitCag = spec.cagMode()
                     && !"none".equals(spec.retrievalSource())
@@ -649,6 +670,7 @@ public class DemoSessionService {
                                 turnStartedAt,
                                 timing,
                                 errorWeakSignalReported)
+                                .doOnNext(evt -> emittedAnySseEvent.set(true))
                                 .doOnError(e -> {
                                     if (!(e instanceof AccessDeniedException) && !(e instanceof ResponseStatusException)) {
                                         if (errorWeakSignalReported.compareAndSet(false, true)) {
@@ -662,11 +684,28 @@ public class DemoSessionService {
                                     }
                                 })
                                 .onErrorResume(e -> {
-                                    if (e instanceof AccessDeniedException || e instanceof ResponseStatusException) {
-                                        if (timing != null) {
-                                            timing.markError(e);
-                                        }
+                                    if (e instanceof AccessDeniedException) {
                                         return Flux.error(e);
+                                    }
+                                    if (e instanceof ResponseStatusException rse) {
+                                        if (DemoService.isManagedQuotaOrStatusException(rse)) {
+                                            if (emittedAnySseEvent.get()) {
+                                                return Flux.just(
+                                                        ServerSentEvent.<String>builder()
+                                                                .event("error")
+                                                                .data(DemoService.extractCleanStatusReason(rse))
+                                                                .build(),
+                                                        ServerSentEvent.<String>builder()
+                                                                .event("done")
+                                                                .data("[DONE]")
+                                                                .build());
+                                            }
+                                            return Flux.error(rse);
+                                        }
+                                        if (timing != null && rse.getStatusCode().is5xxServerError()) {
+                                            timing.markError(rse);
+                                        }
+                                        return Flux.error(rse);
                                     }
                                     if (timing != null) {
                                         timing.markError(e);
@@ -770,93 +809,89 @@ public class DemoSessionService {
         SessionToolBundle toolBundle = assembleStableSessionTools(spec, allowExternalTools, useRag);
         String stableSystemPrompt = stableSessionSystemPrompt;
 
-        // 2. 显式 RAG 知识库检索分支（<reference_data> 仅尾置到当轮 user 消息，不污染 systemPrompt 与数据库）
+        // 2. 显式 RAG 知识库检索分支（<reference_data> 仅尾置到当轮 user 消息，不污染 systemPrompt 与数据库；跳过冗余前置查库）
         if (useRag) {
-            return Mono.fromCallable(() -> kbService.hasEmbeddingConfig(spec.userId()))
-                    .subscribeOn(Schedulers.boundedElastic())
-                    .flatMapMany(hasEmb -> {
-                        if (!Boolean.TRUE.equals(hasEmb)) {
+            RagMetric ragMetric = new RagMetric();
+            ragMetric.setId(UUID.randomUUID());
+            ragMetric.setUserId(spec.userId());
+            ragMetric.setKbId(spec.kbId());
+            ragMetric.setTopK(spec.topK());
+            ragMetric.setToolCallCount(0);
+            ragMetric.setDemoId(demoId);
+            ragMetric.setCreatedAt(Instant.now());
+
+            long ragStart = System.nanoTime();
+            return kbService.searchKbVectorWithStats(spec.userId(), spec.kbId(), effectiveSearchQuery, spec.topK())
+                    .map(outcome -> {
+                        if (Boolean.FALSE.equals(outcome.embeddingConfigured())) {
                             warnings.add("未配置 Embedding AI，当前使用关键词搜索，检索效果可能较差。建议在设置页配置 Embedding 以获得更好的语义检索效果。");
                         }
-                        RagMetric ragMetric = new RagMetric();
-                        ragMetric.setId(UUID.randomUUID());
-                        ragMetric.setUserId(spec.userId());
-                        ragMetric.setKbId(spec.kbId());
-                        ragMetric.setTopK(spec.topK());
-                        ragMetric.setToolCallCount(0);
-                        ragMetric.setDemoId(demoId);
-                        ragMetric.setCreatedAt(Instant.now());
+                        List<KbChunkSearchResult> chunks = outcome.results();
+                        long retrievalMs = elapsedMillis(ragStart);
+                        String referenceBlock = null;
+                        String sourcesJson = null;
+                        List<Map<String, Object>> retrievedSummaries = List.of();
 
-                        long ragStart = System.nanoTime();
-                        return kbService.searchKbVectorWithStats(spec.userId(), spec.kbId(), effectiveSearchQuery, spec.topK())
-                                .map(outcome -> {
-                                    List<KbChunkSearchResult> chunks = outcome.results();
-                                    long retrievalMs = elapsedMillis(ragStart);
-                                    String referenceBlock = null;
-                                    String sourcesJson = null;
-                                    List<Map<String, Object>> retrievedSummaries = List.of();
+                        if (chunks != null && !chunks.isEmpty()) {
+                            referenceBlock = demoService.buildRagContext(chunks);
+                            sourcesJson = demoService.buildRagSourcesJson(chunks);
+                            retrievedSummaries = DemoService.summarizeKbChunks(chunks);
 
-                                    if (chunks != null && !chunks.isEmpty()) {
-                                        referenceBlock = demoService.buildRagContext(chunks);
-                                        sourcesJson = demoService.buildRagSourcesJson(chunks);
-                                        retrievedSummaries = DemoService.summarizeKbChunks(chunks);
+                            ragMetric.setRagUsed(true);
+                            ragMetric.setChunkCount(chunks.size());
+                            DoubleSummaryStatistics vecStats = chunks.stream()
+                                    .map(KbChunkSearchResult::getVectorScore)
+                                    .filter(v -> v != null && Double.isFinite(v))
+                                    .mapToDouble(Double::doubleValue)
+                                    .summaryStatistics();
+                            if (outcome.avgVectorSimilarity() != null) {
+                                ragMetric.setAvgSimilarity(outcome.avgVectorSimilarity());
+                                ragMetric.setMaxSimilarity(outcome.maxVectorSimilarity());
+                                ragMetric.setMinSimilarity(outcome.minVectorSimilarity());
+                            } else if (vecStats.getCount() > 0) {
+                                ragMetric.setAvgSimilarity(vecStats.getAverage());
+                                ragMetric.setMaxSimilarity(vecStats.getMax());
+                                ragMetric.setMinSimilarity(vecStats.getMin());
+                            }
+                            if (outcome.maxRerankScore() != null) {
+                                ragMetric.setMaxRerankScore(outcome.maxRerankScore());
+                            } else {
+                                chunks.stream()
+                                        .map(KbChunkSearchResult::getRerankScore)
+                                        .filter(v -> v != null && Double.isFinite(v))
+                                        .mapToDouble(Double::doubleValue)
+                                        .max()
+                                        .ifPresent(ragMetric::setMaxRerankScore);
+                            }
+                        } else {
+                            ragMetric.setRagUsed(false);
+                        }
+                        ragMetric.setRetrievalMs((int) retrievalMs);
+                        ragMetric.setBm25Count(outcome.bm25Count());
+                        ragMetric.setVectorCount(outcome.vectorCount());
+                        ragMetric.setMergedCount(outcome.mergedCount());
+                        ragMetric.setRerankUsed(outcome.rerankUsed());
 
-                                        ragMetric.setRagUsed(true);
-                                        ragMetric.setChunkCount(chunks.size());
-                                        DoubleSummaryStatistics vecStats = chunks.stream()
-                                                .map(KbChunkSearchResult::getVectorScore)
-                                                .filter(v -> v != null && Double.isFinite(v))
-                                                .mapToDouble(Double::doubleValue)
-                                                .summaryStatistics();
-                                        if (outcome.avgVectorSimilarity() != null) {
-                                            ragMetric.setAvgSimilarity(outcome.avgVectorSimilarity());
-                                            ragMetric.setMaxSimilarity(outcome.maxVectorSimilarity());
-                                            ragMetric.setMinSimilarity(outcome.minVectorSimilarity());
-                                        } else if (vecStats.getCount() > 0) {
-                                            ragMetric.setAvgSimilarity(vecStats.getAverage());
-                                            ragMetric.setMaxSimilarity(vecStats.getMax());
-                                            ragMetric.setMinSimilarity(vecStats.getMin());
-                                        }
-                                        if (outcome.maxRerankScore() != null) {
-                                            ragMetric.setMaxRerankScore(outcome.maxRerankScore());
-                                        } else {
-                                            chunks.stream()
-                                                    .map(KbChunkSearchResult::getRerankScore)
-                                                    .filter(v -> v != null && Double.isFinite(v))
-                                                    .mapToDouble(Double::doubleValue)
-                                                    .max()
-                                                    .ifPresent(ragMetric::setMaxRerankScore);
-                                        }
-                                    } else {
-                                        ragMetric.setRagUsed(false);
-                                    }
-                                    ragMetric.setRetrievalMs((int) retrievalMs);
-                                    ragMetric.setBm25Count(outcome.bm25Count());
-                                    ragMetric.setVectorCount(outcome.vectorCount());
-                                    ragMetric.setMergedCount(outcome.mergedCount());
-                                    ragMetric.setRerankUsed(outcome.rerankUsed());
-
-                                    Boolean embCacheHit = outcome.embeddingQueried() ? outcome.embeddingCacheHit() : null;
-                                    Boolean semCacheHit = outcome.embeddingQueried() ? outcome.semanticCacheHit() : null;
-                                    return new TurnRetrievalOutcome(
-                                            referenceBlock, sourcesJson, retrievedSummaries, ragMetric,
-                                            new RetrievalCacheSignal(embCacheHit, semCacheHit));
-                                })
-                                .onErrorResume(e -> {
-                                    if (e instanceof AccessDeniedException || e instanceof ResponseStatusException) {
-                                        return Mono.error(e);
-                                    }
-                                    log.error("多轮对话 RAG 检索失败，降级继续生成: {}",
-                                            SensitiveDataSanitizer.sanitize(e.getMessage()));
-                                    ragMetric.setRagUsed(false);
-                                    return Mono.just(new TurnRetrievalOutcome(null, null, List.of(), ragMetric));
-                                })
-                                .flatMapMany(ret -> runMultiTurnAgent(
-                                        spec, preloaded, synthReq, stableSystemPrompt, ret.referenceDataBlock(),
-                                        displayedRewrittenQuery, toolBundle, ret.ragMetric(), warnings,
-                                        ret.sourcesJson(), ret.retrievedSummaries(), null, null, spec.maxIterations(),
-                                        false, ret.cacheSignal(), demoId, turnStartNanos, turnStartedAt, timing, errorWeakSignalReported));
-                    });
+                        Boolean embCacheHit = outcome.embeddingQueried() ? outcome.embeddingCacheHit() : null;
+                        Boolean semCacheHit = outcome.embeddingQueried() ? outcome.semanticCacheHit() : null;
+                        return new TurnRetrievalOutcome(
+                                referenceBlock, sourcesJson, retrievedSummaries, ragMetric,
+                                new RetrievalCacheSignal(embCacheHit, semCacheHit));
+                    })
+                    .onErrorResume(e -> {
+                        if (e instanceof AccessDeniedException || e instanceof ResponseStatusException) {
+                            return Mono.error(e);
+                        }
+                        log.error("多轮对话 RAG 检索失败，降级继续生成: {}",
+                                SensitiveDataSanitizer.sanitize(e.getMessage()));
+                        ragMetric.setRagUsed(false);
+                        return Mono.just(new TurnRetrievalOutcome(null, null, List.of(), ragMetric));
+                    })
+                    .flatMapMany(ret -> runMultiTurnAgent(
+                            spec, preloaded, synthReq, stableSystemPrompt, ret.referenceDataBlock(),
+                            displayedRewrittenQuery, toolBundle, ret.ragMetric(), warnings,
+                            ret.sourcesJson(), ret.retrievedSummaries(), null, null, spec.maxIterations(),
+                            false, ret.cacheSignal(), demoId, turnStartNanos, turnStartedAt, timing, errorWeakSignalReported));
         }
 
         // 3. 显式 Wiki 知识图谱检索分支
@@ -1214,6 +1249,7 @@ public class DemoSessionService {
         AtomicBoolean hasError = new AtomicBoolean(false);
         AtomicBoolean usageRecorded = new AtomicBoolean(false);
         AtomicReference<ContextOrchestrator.OrchestrationResult> lastOrchestrationRef = new AtomicReference<>();
+        AtomicReference<ResponseStatusException> businessStatusErrorRef = new AtomicReference<>();
         LlmUsageCapture usageCapture = new LlmUsageCapture();
         String requestId = timing != null ? timing.getRequestId() : null;
 
@@ -1244,6 +1280,7 @@ public class DemoSessionService {
                             contextOrchestrator)
                     .contextWrite(LlmUsageCapture.attach(usageCapture))
                     .contextWrite(ContextOrchestrator.attachCapture(lastOrchestrationRef))
+                    .contextWrite(ReActAgent.attachBusinessStatusErrorRef(businessStatusErrorRef))
                     .doFinally(sig -> finishStage(llmStage, sig.name()));
         });
         Flux<AiChunk> aiFlux = sourcesJson != null
@@ -1284,8 +1321,11 @@ public class DemoSessionService {
                     }
                     if (chunk.getType() == AiChunkType.ERROR) {
                         hasError.set(true);
-                        if (timing != null) {
-                            timing.markLogicalError("AI_ERROR", chunk.getContent(), chunk.getContent());
+                        boolean isBusinessQuotaError =
+                                DemoService.isManagedQuotaOrStatusException(businessStatusErrorRef.get());
+                        if (!isBusinessQuotaError && timing != null) {
+                            String sanitizedErr = SensitiveDataSanitizer.sanitize(chunk.getContent());
+                            timing.markLogicalError("AI_ERROR", sanitizedErr, sanitizedErr);
                         }
                     }
 
@@ -1296,7 +1336,9 @@ public class DemoSessionService {
                         boolean shouldPersist = !hasError.get() && !fullOutput.isEmpty() && spec.userId() != null;
 
                         if (!shouldPersist) {
-                            if (hasError.get() && errorWeakSignalReported.compareAndSet(false, true)) {
+                            boolean isBusinessQuotaError =
+                                    DemoService.isManagedQuotaOrStatusException(businessStatusErrorRef.get());
+                            if (hasError.get() && !isBusinessQuotaError && errorWeakSignalReported.compareAndSet(false, true)) {
                                 demoService.captureWeakSignalSafely(demoService.buildWeakSignalCommand(
                                         spec.userId(), synthReq, demoId, requestId, fullOutput,
                                         finalRagMetric, toolCallCounts, routePlan,
@@ -1962,7 +2004,7 @@ public class DemoSessionService {
                 .onErrorResume(e -> Mono.empty());
     }
 
-    private DemoSessionDetailResponse.ContextUsageSummary estimatePostTurnContextUsage(
+    DemoSessionDetailResponse.ContextUsageSummary estimatePostTurnContextUsage(
             List<DemoMessage> historyBeforeTurn,
             String rawUserPrompt,
             String assistantOutput,
@@ -1981,7 +2023,7 @@ public class DemoSessionService {
         return buildContextUsageSummary(nextHistory, config, roundOrchestration);
     }
 
-    private DemoSessionDetailResponse.ContextUsageSummary estimateSessionContextUsage(
+    DemoSessionDetailResponse.ContextUsageSummary estimateSessionContextUsage(
             List<DemoMessage> messages,
             UserAiConfig config,
             ContextOrchestrator.OrchestrationResult roundOrchestration) {
@@ -1990,7 +2032,7 @@ public class DemoSessionService {
         return buildContextUsageSummary(chatHistory, config, roundOrchestration);
     }
 
-    private DemoSessionDetailResponse.ContextUsageSummary buildContextUsageSummary(
+    DemoSessionDetailResponse.ContextUsageSummary buildContextUsageSummary(
             List<AiProviderAdapter.ChatMessage> chatHistory,
             UserAiConfig config,
             ContextOrchestrator.OrchestrationResult roundOrchestration) {
@@ -2001,19 +2043,31 @@ public class DemoSessionService {
                 ? config.getModel()
                 : null;
         int contextWindow = contextOrchestrator.resolveContextWindow(modelName);
-        int inputBudget = roundOrchestration != null && roundOrchestration.inputBudget() > 0
-                ? roundOrchestration.inputBudget()
+        ContextOrchestrator.OrchestrationResult effective = roundOrchestration != null
+                ? roundOrchestration
+                : contextOrchestrator.previewOrchestration("", chatHistory, List.of(), config);
+        int inputBudget = effective != null && effective.inputBudget() > 0
+                ? effective.inputBudget()
                 : contextOrchestrator.resolveInputBudget(config);
-        int usedTokens = contextOrchestrator.countTotalInputTokens("", chatHistory, List.of(), modelName);
-        if (roundOrchestration != null && roundOrchestration.finalTokens() > usedTokens) {
-            // 保留当轮实际包含检索/工具开销的更高水位，确保用户感知真实峰值
-            usedTokens = roundOrchestration.finalTokens();
+        int usedTokens;
+        if (effective != null && (effective.compacted() || effective.folded())) {
+            // 已触发折叠或压缩时直接使用编排后的真实低水位，避免被未压缩的 DB 原始历史重新拉高
+            usedTokens = Math.max(0, effective.finalTokens());
+        } else if (roundOrchestration == null && effective != null) {
+            // 预览编排未触发减负时，finalTokens 即等于当前纯历史 Token 数，避免重复分词计数
+            usedTokens = Math.max(0, effective.finalTokens());
+        } else {
+            usedTokens = contextOrchestrator.countTotalInputTokens("", chatHistory, List.of(), modelName);
+            if (effective != null && effective.finalTokens() > usedTokens) {
+                // 未触发折叠/压缩时保留当轮实际包含检索/工具开销的更高水位，确保用户感知真实峰值
+                usedTokens = effective.finalTokens();
+            }
         }
         double ratio = inputBudget > 0 ? Math.min(1.0, (double) usedTokens / inputBudget) : 0.0;
-        boolean folded = roundOrchestration != null && roundOrchestration.folded();
-        int foldedCount = roundOrchestration != null ? roundOrchestration.foldedToolCount() : 0;
-        boolean compacted = roundOrchestration != null && roundOrchestration.compacted();
-        int compactedCount = roundOrchestration != null ? roundOrchestration.compactedGroupCount() : 0;
+        boolean folded = effective != null && effective.folded();
+        int foldedCount = effective != null ? effective.foldedToolCount() : 0;
+        boolean compacted = effective != null && effective.compacted();
+        int compactedCount = effective != null ? effective.compactedGroupCount() : 0;
         return new DemoSessionDetailResponse.ContextUsageSummary(
                 usedTokens,
                 inputBudget,

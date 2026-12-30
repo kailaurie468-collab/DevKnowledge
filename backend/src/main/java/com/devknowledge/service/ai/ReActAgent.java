@@ -9,9 +9,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Component;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.util.context.Context;
 
 import java.time.Duration;
 import java.util.*;
@@ -37,6 +40,16 @@ import java.util.regex.Pattern;
 public class ReActAgent {
 
     private static final Logger log = LoggerFactory.getLogger(ReActAgent.class);
+    /** Reactor Context key：记录流式阶段捕获到的托管额度/业务状态异常（402/403/429/503），供上游免记 AI_ERROR 与弱信号 */
+    public static final String BUSINESS_STATUS_ERROR_CONTEXT_KEY =
+            ReActAgent.class.getName() + ".businessStatusError";
+
+    public static Context attachBusinessStatusErrorRef(AtomicReference<ResponseStatusException> ref) {
+        return ref != null
+                ? Context.of(BUSINESS_STATUS_ERROR_CONTEXT_KEY, ref)
+                : Context.empty();
+    }
+
     private static final int DEFAULT_MAX_ITERATIONS = 5;
     private static final int ABSOLUTE_MAX_ITERATIONS = 8;
     private static final int TOOL_RESULT_PREVIEW_LIMIT = 500;
@@ -185,63 +198,109 @@ public class ReActAgent {
         int effectiveMax = Math.max(1, Math.min(maxRounds, ABSOLUTE_MAX_ITERATIONS));
         ContextOrchestrator effectiveOrchestrator = orchestrator != null ? orchestrator : this.contextOrchestrator;
 
-        return Flux.defer(() -> {
+        return Flux.deferContextual(ctx -> {
             if (config == null) {
                 return Flux.just(AiChunk.error("AI 配置不能为空"), AiChunk.done());
             }
 
-            log.info("ReAct Agent 启动，maxRounds={}, historySize={}",
-                    effectiveMax, history != null ? history.size() : 0);
-            AiProviderAdapter adapter = aiProviderFactory.getAdapter(config.getProvider());
+            AtomicInteger currentRoundRef = new AtomicInteger(0);
+            AtomicBoolean hasEmittedOutput = new AtomicBoolean(false);
 
-            List<AiProviderAdapter.ChatMessage> messages = Collections.synchronizedList(new ArrayList<>());
-            if (history != null && !history.isEmpty()) {
-                for (AiProviderAdapter.ChatMessage h : history) {
-                    if (h != null) {
-                        messages.add(h);
+            return Flux.defer(() -> {
+                log.info("ReAct Agent 启动，maxRounds={}, historySize={}",
+                        effectiveMax, history != null ? history.size() : 0);
+                AiProviderAdapter adapter = aiProviderFactory.getAdapter(config.getProvider());
+
+                List<AiProviderAdapter.ChatMessage> messages = Collections.synchronizedList(new ArrayList<>());
+                if (history != null && !history.isEmpty()) {
+                    for (AiProviderAdapter.ChatMessage h : history) {
+                        if (h != null) {
+                            messages.add(h);
+                        }
                     }
                 }
-            }
-            if (userMessage != null) {
-                messages.add(AiProviderAdapter.ChatMessage.user(userMessage));
-            } else if (messages.isEmpty()) {
-                messages.add(AiProviderAdapter.ChatMessage.user(""));
-            }
+                if (userMessage != null) {
+                    messages.add(AiProviderAdapter.ChatMessage.user(userMessage));
+                } else if (messages.isEmpty()) {
+                    messages.add(AiProviderAdapter.ChatMessage.user(""));
+                }
 
-            List<AiFunction> safeTools = tools != null ? tools : List.of();
-            Map<String, ToolHandler> safeHandlers = handlers != null ? handlers : Map.of();
+                List<AiFunction> safeTools = tools != null ? tools : List.of();
+                Map<String, ToolHandler> safeHandlers = handlers != null ? handlers : Map.of();
 
-            // 全会话已执行工具签名集合（拦截跨轮重复与 A->B->A->B 交替死循环）
-            Set<String> seenSignatures = ConcurrentHashMap.newKeySet();
-            // 连续全失败轮次计数（连续 2 轮全部工具未返回有效结果则硬停止）
-            AtomicInteger consecutiveAllFail = new AtomicInteger(0);
+                // 全会话已执行工具签名集合（拦截跨轮重复与 A->B->A->B 交替死循环）
+                Set<String> seenSignatures = ConcurrentHashMap.newKeySet();
+                // 连续全失败轮次计数（连续 2 轮全部工具未返回有效结果则硬停止）
+                AtomicInteger consecutiveAllFail = new AtomicInteger(0);
 
-            return executeRound(
-                    0,
-                    effectiveMax,
-                    adapter,
-                    systemPrompt != null ? systemPrompt : "",
-                    messages,
-                    safeTools,
-                    safeHandlers,
-                    config,
-                    seenSignatures,
-                    consecutiveAllFail,
-                    toolCallCounts,
-                    effectiveOrchestrator,
-                    lastOrchestrationRef
-            );
-        }).onErrorResume(e -> {
-            String rawMsg = e.getMessage();
-            log.error("ReAct 推理终止异常: type={}, message={}",
-                    e.getClass().getSimpleName(), SensitiveDataSanitizer.sanitize(rawMsg));
-            String displayMsg;
-            if (e instanceof ReActTerminalException) {
-                displayMsg = rawMsg != null ? rawMsg : "AI 工具调用异常";
-            } else {
-                displayMsg = "AI 调用异常: " + (rawMsg != null ? rawMsg : e.getClass().getSimpleName());
-            }
-            return Flux.just(AiChunk.error(displayMsg), AiChunk.done());
+                return executeRound(
+                        0,
+                        effectiveMax,
+                        adapter,
+                        systemPrompt != null ? systemPrompt : "",
+                        messages,
+                        safeTools,
+                        safeHandlers,
+                        config,
+                        seenSignatures,
+                        consecutiveAllFail,
+                        toolCallCounts,
+                        effectiveOrchestrator,
+                        lastOrchestrationRef,
+                        currentRoundRef,
+                        hasEmittedOutput
+                );
+            }).onErrorResume(e -> {
+                boolean canPropagateStatusError = currentRoundRef.get() == 0 && !hasEmittedOutput.get();
+                if (e instanceof ResponseStatusException rse) {
+                    if (canPropagateStatusError) {
+                        log.warn("ReAct 推理前置状态异常直接透传: status={}, reason={}",
+                                rse.getStatusCode().value(),
+                                SensitiveDataSanitizer.sanitize(rse.getReason()));
+                        return Flux.error(rse);
+                    }
+                    int statusCode = rse.getStatusCode().value();
+                    if ((statusCode == 402 || statusCode == 403 || statusCode == 429 || statusCode == 503)
+                            && ctx.hasKey(BUSINESS_STATUS_ERROR_CONTEXT_KEY)) {
+                        AtomicReference<ResponseStatusException> ref = ctx.get(BUSINESS_STATUS_ERROR_CONTEXT_KEY);
+                        if (ref != null) {
+                            ref.set(rse);
+                        }
+                    }
+                    String rawReason = rse.getReason();
+                    String cleanReason = (rawReason != null && !rawReason.isBlank())
+                            ? SensitiveDataSanitizer.sanitize(rawReason)
+                            : defaultStatusReason(statusCode);
+                    log.warn("ReAct 流式阶段状态异常: status={}, reason={}", statusCode, cleanReason);
+                    return Flux.just(AiChunk.error(cleanReason), AiChunk.done());
+                }
+                if (e instanceof AccessDeniedException ade) {
+                    if (canPropagateStatusError) {
+                        log.warn("ReAct 推理前置权限异常直接透传: message={}",
+                                SensitiveDataSanitizer.sanitize(ade.getMessage()));
+                        return Flux.error(ade);
+                    }
+                    String cleanMsg = (ade.getMessage() != null && !ade.getMessage().isBlank())
+                            ? SensitiveDataSanitizer.sanitize(ade.getMessage())
+                            : "无权访问该资源";
+                    log.warn("ReAct 流式阶段权限异常: message={}", cleanMsg);
+                    return Flux.just(AiChunk.error(cleanMsg), AiChunk.done());
+                }
+
+                String rawMsg = e.getMessage();
+                String sanitizedMsg = (rawMsg != null && !rawMsg.isBlank())
+                        ? SensitiveDataSanitizer.sanitize(rawMsg)
+                        : null;
+                log.error("ReAct 推理终止异常: type={}, message={}",
+                        e.getClass().getSimpleName(), sanitizedMsg != null ? sanitizedMsg : "未知错误");
+                String displayMsg;
+                if (e instanceof ReActTerminalException) {
+                    displayMsg = sanitizedMsg != null ? sanitizedMsg : "AI 工具调用异常";
+                } else {
+                    displayMsg = "AI 调用异常: " + (sanitizedMsg != null ? sanitizedMsg : e.getClass().getSimpleName());
+                }
+                return Flux.just(AiChunk.error(displayMsg), AiChunk.done());
+            });
         });
     }
 
@@ -260,8 +319,11 @@ public class ReActAgent {
                                        AtomicInteger consecutiveAllFail,
                                        Map<String, AtomicInteger> toolCallCounts,
                                        ContextOrchestrator orchestrator,
-                                       AtomicReference<ContextOrchestrator.OrchestrationResult> lastOrchestrationRef) {
+                                       AtomicReference<ContextOrchestrator.OrchestrationResult> lastOrchestrationRef,
+                                       AtomicInteger currentRoundRef,
+                                       AtomicBoolean hasEmittedOutput) {
         return Flux.deferContextual(ctx -> {
+            currentRoundRef.set(currentRound);
             // 每轮调用前经 ContextOrchestrator 检查预算，未达 70% 水位保持 Append-Only 原样不改写
             List<AiProviderAdapter.ChatMessage> rawSnapshot;
             synchronized (messages) {
@@ -302,6 +364,7 @@ public class ReActAgent {
                             AiChunk validated = validateAndNormalizeToolCall(
                                     chunk, handlers, currentRound, idx, fallbackThought);
                             toolCallChunks.add(validated);
+                            hasEmittedOutput.set(true);
                             // 下发携带 toolCallId 的标准 tool_call 事件供 SSE 与前端精确配对
                             sink.next(AiChunk.toolCall(
                                     validated.getToolCallId(),
@@ -311,27 +374,30 @@ public class ReActAgent {
                             return;
                         }
                         if (chunk.getType() == AiChunkType.TEXT) {
-                            if (chunk.getContent() != null) {
+                            if (chunk.getContent() != null && !chunk.getContent().isEmpty()) {
                                 roundTextCollector.append(chunk.getContent());
+                                hasEmittedOutput.set(true);
                             }
                             sink.next(chunk);
                             return;
                         }
                         if (chunk.getType() == AiChunkType.THOUGHT) {
                             sawThought.set(true);
-                            if (chunk.getContent() != null) {
+                            if (chunk.getContent() != null && !chunk.getContent().isEmpty()) {
                                 roundThoughtCollector.append(chunk.getContent());
+                                hasEmittedOutput.set(true);
                             }
                             sink.next(chunk);
                             return;
                         }
                         if (chunk.getType() == AiChunkType.WARNING) {
+                            hasEmittedOutput.set(true);
                             sink.next(chunk);
                             return;
                         }
                         if (chunk.getType() == AiChunkType.ERROR) {
                             String errMsg = chunk.getContent() != null && !chunk.getContent().isBlank()
-                                    ? chunk.getContent()
+                                    ? SensitiveDataSanitizer.sanitize(chunk.getContent())
                                     : "AI 流式响应错误";
                             sink.error(new ReActTerminalException(errMsg));
                         }
@@ -418,7 +484,9 @@ public class ReActAgent {
                             consecutiveAllFail,
                             toolCallCounts,
                             orchestrator,
-                            lastOrchestrationRef
+                            lastOrchestrationRef,
+                            currentRoundRef,
+                            hasEmittedOutput
                     );
                 });
 
@@ -633,6 +701,16 @@ public class ReActAgent {
         return text.length() <= TOOL_RESULT_PREVIEW_LIMIT
                 ? text
                 : text.substring(0, TOOL_RESULT_PREVIEW_LIMIT) + "...";
+    }
+
+    private static String defaultStatusReason(int statusCode) {
+        return switch (statusCode) {
+            case 402 -> "可用额度已用尽，请切换其他 AI 配置";
+            case 403 -> "当前 AI 配置权限受限或已过期，请切换其他配置";
+            case 429 -> "当前请求过于频繁或并发已达上限，请稍后再试";
+            case 503 -> "AI 服务通道暂不可用，请稍后再试或切换其他配置";
+            default -> "AI 请求受限，请稍后再试";
+        };
     }
 
     private record IndexedToolCall(int seq, AiChunk toolCall) {}

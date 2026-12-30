@@ -3,6 +3,7 @@ package com.devknowledge.service;
 import com.devknowledge.model.DemoMessage;
 import com.devknowledge.model.UserAiConfig;
 import com.devknowledge.service.ai.StructuredOutputHelper;
+import com.devknowledge.service.config.RuntimeConfigReader;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.Data;
@@ -139,8 +140,11 @@ public class QueryRewriterService {
     private final StructuredOutputHelper structuredOutputHelper;
     private final AiConfigService aiConfigService;
     private final TokenCounterService tokenCounterService;
-    private final String fastModel;
-    private final Duration rewriteTimeout;
+    private final String baseFastModel;
+    private final Duration baseRewriteTimeout;
+    private volatile String fastModel;
+    private volatile Duration rewriteTimeout;
+    private volatile RuntimeConfigReader configReader;
 
     @Autowired
     public QueryRewriterService(StructuredOutputHelper structuredOutputHelper,
@@ -158,10 +162,43 @@ public class QueryRewriterService {
         this.structuredOutputHelper = structuredOutputHelper;
         this.aiConfigService = aiConfigService;
         this.tokenCounterService = tokenCounterService != null ? tokenCounterService : new TokenCounterService();
-        this.fastModel = fastModel != null ? fastModel.trim() : "";
-        this.rewriteTimeout = (rewriteTimeout != null && !rewriteTimeout.isNegative() && !rewriteTimeout.isZero())
+        this.baseFastModel = fastModel != null ? fastModel.trim() : "";
+        this.baseRewriteTimeout = (rewriteTimeout != null && !rewriteTimeout.isNegative() && !rewriteTimeout.isZero())
                 ? rewriteTimeout
                 : DEFAULT_REWRITE_TIMEOUT;
+        this.fastModel = this.baseFastModel;
+        this.rewriteTimeout = this.baseRewriteTimeout;
+    }
+
+    @Autowired(required = false)
+    public void setRuntimeConfigReader(RuntimeConfigReader configReader) {
+        this.configReader = configReader;
+        if (configReader != null) {
+            refreshFromConfig();
+            configReader.registerListener("router.", this::refreshFromConfig);
+        }
+    }
+
+    /**
+     * 从动态运行配置中心刷新查询改写快速模型与超时时间。
+     */
+    public void refreshFromConfig() {
+        RuntimeConfigReader reader = this.configReader;
+        if (reader == null) {
+            return;
+        }
+        String dynamicModel = reader.getString("router.fast_model", this.baseFastModel);
+        this.fastModel = dynamicModel != null ? dynamicModel.trim() : "";
+        long dynamicTimeoutMs = reader.getLong("router.llm_timeout_ms", this.baseRewriteTimeout.toMillis());
+        this.rewriteTimeout = dynamicTimeoutMs > 0 ? Duration.ofMillis(dynamicTimeoutMs) : this.baseRewriteTimeout;
+    }
+
+    public String getFastModel() {
+        return this.fastModel;
+    }
+
+    public Duration getRewriteTimeout() {
+        return this.rewriteTimeout;
     }
 
     /**
@@ -191,6 +228,7 @@ public class QueryRewriterService {
                     }
                     UserAiConfig rewriteConfig = buildFastRewriteConfig(baseConfig);
                     String userPrompt = buildRewriteUserPrompt(truncatedContext, safeOriginal, extractedSymbols);
+                    Duration effectiveTimeout = this.rewriteTimeout;
 
                     return structuredOutputHelper.generate(
                                     userId,
@@ -201,8 +239,8 @@ public class QueryRewriterService {
                                     REWRITE_JSON_SCHEMA,
                                     RewritePayload.class,
                                     REWRITE_MAX_TOKENS,
-                                    rewriteTimeout)
-                            .timeout(rewriteTimeout)
+                                    effectiveTimeout)
+                            .timeout(effectiveTimeout)
                             .map(payload -> {
                                 String candidate = payload != null && payload.getRewrittenQuery() != null
                                         ? payload.getRewrittenQuery().trim()
@@ -413,7 +451,15 @@ public class QueryRewriterService {
         copy.setName(source.getName());
         copy.setBaseUrl(source.getBaseUrl());
         copy.setApiKey(source.getApiKey());
-        copy.setModel(!fastModel.isEmpty() ? fastModel : source.getModel());
+        copy.setSourceType(source.getSourceType());
+        copy.setGrantId(source.getGrantId());
+        copy.setModels(source.getModels() != null ? new ArrayList<>(source.getModels()) : null);
+        String activeFastModel = this.fastModel;
+        boolean hasFastModel = activeFastModel != null && !activeFastModel.isEmpty();
+        boolean allowFastModel = hasFastModel
+                && (source.getGrantId() == null
+                || (source.getModels() != null && source.getModels().contains(activeFastModel)));
+        copy.setModel(allowFastModel ? activeFastModel : source.getModel());
         copy.setMaxTokens(REWRITE_MAX_TOKENS);
         copy.setIsActive(source.getIsActive());
         return copy;

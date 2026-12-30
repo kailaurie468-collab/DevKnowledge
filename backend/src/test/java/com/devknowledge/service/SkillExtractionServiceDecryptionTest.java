@@ -16,7 +16,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.web.server.ResponseStatusException;
@@ -218,5 +220,38 @@ class SkillExtractionServiceDecryptionTest {
                 .containsExactly("text", "saved", "done");
         assertThat(events.get(1).data()).contains(savedSkillId.toString());
         assertThat(events.get(2).data()).isEqualTo("[DONE]");
+    }
+
+    @Test
+    @DisplayName("B5 + S6：extractSkill 遇 ResponseStatusException/AccessDeniedException 直接透传，其余异常先脱敏")
+    void extractSkillPropagatesStatusErrorsAndSanitizesOtherErrors() {
+        AiConfigService mockConfigSvc = mock(AiConfigService.class);
+        SkillExtractionService svc = new SkillExtractionService(reactAgent, mockConfigSvc, skillService, objectMapper);
+
+        ExtractSkillRequest req = new ExtractSkillRequest();
+        req.setDescription("提取 Skill 流程");
+
+        // 1. 402 ResponseStatusException 直接透传
+        when(mockConfigSvc.getActiveDecryptedConfig(userId))
+                .thenReturn(Mono.error(new ResponseStatusException(HttpStatus.PAYMENT_REQUIRED, "官方赠送额度已用完")));
+        assertThatThrownBy(() -> svc.extractSkill(userId, req).collectList().block(Duration.ofSeconds(2)))
+                .isInstanceOf(ResponseStatusException.class)
+                .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                        .isEqualTo(HttpStatus.PAYMENT_REQUIRED));
+
+        // 2. AccessDeniedException 直接透传
+        when(mockConfigSvc.getActiveDecryptedConfig(userId))
+                .thenReturn(Mono.error(new AccessDeniedException("无权访问")));
+        assertThatThrownBy(() -> svc.extractSkill(userId, req).collectList().block(Duration.ofSeconds(2)))
+                .isInstanceOf(AccessDeniedException.class);
+
+        // 3. 普通异常先过 SensitiveDataSanitizer 再发 AiChunk.error
+        when(mockConfigSvc.getActiveDecryptedConfig(userId))
+                .thenReturn(Mono.error(new RuntimeException("upstream failed api_key=sk-secret-abc123")));
+        List<AiChunk> chunks = svc.extractSkill(userId, req).collectList().block(Duration.ofSeconds(2));
+        assertThat(chunks).extracting(AiChunk::getType).containsExactly(AiChunkType.ERROR, AiChunkType.DONE);
+        assertThat(chunks.get(0).getContent())
+                .contains("[REDACTED]")
+                .doesNotContain("sk-secret-abc123");
     }
 }

@@ -1364,5 +1364,40 @@ class IntentRouterAccuracyTest {
             assertThat(captured.getQuery()).isEqualTo("帮我写个响应式客户端");
             assertThat(captured.getErrorTerminated()).isTrue();
         }
+
+        @Test
+        @DisplayName("S2 + B2：LlmStructuredRouter.buildRouterModelConfig 完整保留托管字段并按 models 白名单管控 fastModel")
+        void llmStructuredRouterPreservesManagedGrantAndEnforcesModelWhitelist() {
+            LlmStructuredRouter router = new LlmStructuredRouter(
+                    null, null, null, new TokenCounterService(), objectMapper, "gpt-4o-mini", 8000L);
+
+            UUID grantId = UUID.randomUUID();
+            UserAiConfig managed = new UserAiConfig();
+            managed.setId(UUID.randomUUID());
+            managed.setUserId(UUID.randomUUID());
+            managed.setProvider("deepseek");
+            managed.setBaseUrl("https://api.deepseek.com/v1");
+            managed.setApiKey("sk-platform-secret");
+            managed.setModel("deepseek-chat");
+            managed.setModels(List.of("deepseek-chat"));
+            managed.setSourceType("MANAGED_GRANT");
+            managed.setGrantId(grantId);
+            managed.setMaxTokens(4096);
+
+            // fastModel 不在托管白名单内 -> 保持 source.getModel() 且完整拷贝 grantId/sourceType/models
+            UserAiConfig restricted = router.buildRouterModelConfig(managed);
+            assertThat(restricted.getGrantId()).isEqualTo(grantId);
+            assertThat(restricted.getSourceType()).isEqualTo("MANAGED_GRANT");
+            assertThat(restricted.getModels()).containsExactly("deepseek-chat");
+            assertThat(restricted.getModel()).isEqualTo("deepseek-chat");
+
+            // fastModel 在托管白名单内 -> 允许切换为 fastModel 并保持托管计费信息
+            managed.setModels(List.of("deepseek-chat", "gpt-4o-mini"));
+            UserAiConfig allowed = router.buildRouterModelConfig(managed);
+            assertThat(allowed.getGrantId()).isEqualTo(grantId);
+            assertThat(allowed.getSourceType()).isEqualTo("MANAGED_GRANT");
+            assertThat(allowed.getModels()).containsExactly("deepseek-chat", "gpt-4o-mini");
+            assertThat(allowed.getModel()).isEqualTo("gpt-4o-mini");
+        }
     }
 }

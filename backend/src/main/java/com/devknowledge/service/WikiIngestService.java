@@ -1,6 +1,7 @@
 package com.devknowledge.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.devknowledge.mapper.KbSectionMapper;
 import com.devknowledge.mapper.WikiDocumentMapper;
@@ -23,6 +24,7 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -77,6 +79,7 @@ public class WikiIngestService {
     private UnifiedTextPreprocessor unifiedTextPreprocessor = UnifiedTextPreprocessor.getSharedInstance();
     private TokenCounterService tokenCounterService = new TokenCounterService();
     private TransactionTemplate transactionTemplate;
+    private volatile AiConfigService aiConfigService;
 
     /**
      * 保留 7 参构造兼容既有单元测试直接实例化
@@ -137,6 +140,14 @@ public class WikiIngestService {
         this.transactionTemplate = transactionManager != null
                 ? new TransactionTemplate(transactionManager)
                 : null;
+    }
+
+    /**
+     * 可选注入 AI 配置服务，用于在创建 wiki_documents(processing) 记录前前置校验配置与托管额度状态。
+     */
+    @Autowired(required = false)
+    public void setAiConfigService(AiConfigService aiConfigService) {
+        this.aiConfigService = aiConfigService;
     }
 
     public record CompileOutcome(
@@ -237,7 +248,14 @@ public class WikiIngestService {
                                                         String sourceType,
                                                         int estimatedTokens) {
         String safeFilename = (filename == null || filename.isBlank()) ? "unnamed.md" : filename;
-        return Mono.fromCallable(() -> {
+        AiConfigService configService = this.aiConfigService;
+        Mono<Void> preCheckMono = (configService == null)
+                ? Mono.empty()
+                : configService.getActiveDecryptedConfig(userId)
+                        .switchIfEmpty(Mono.error(new IllegalArgumentException("请先配置 AI 服务商")))
+                        .then();
+
+        return preCheckMono.then(Mono.fromCallable(() -> {
                     WikiDocument doc = new WikiDocument();
                     doc.setId(UUID.randomUUID());
                     doc.setUserId(userId);
@@ -250,12 +268,28 @@ public class WikiIngestService {
                     doc.setCreatedAt(Instant.now());
                     wikiDocumentMapper.insert(doc);
                     return doc;
-                })
-                .subscribeOn(Schedulers.boundedElastic())
+                }).subscribeOn(Schedulers.boundedElastic()))
                 .flatMap(doc -> wikiLlmService.analyzeEntities(userId, doc.getContent(), doc.getFilename())
                         .flatMap(analysis -> persistAnalysisToPgSingleMaster(
                                 userId, doc, kbDocId, analysis, false, estimatedTokens))
                         .onErrorResume(e -> {
+                            if (e instanceof ResponseStatusException || e instanceof AccessDeniedException) {
+                                String errMsg = SensitiveDataSanitizer.sanitize(
+                                        e instanceof ResponseStatusException rse && rse.getReason() != null
+                                                ? rse.getReason()
+                                                : e.getMessage());
+                                log.warn("Wiki 知识编译遇到状态或权限异常，清理瞬态记录并直接透传: type={}, msg={}",
+                                        e.getClass().getSimpleName(), errMsg);
+                                return Mono.fromRunnable(() -> {
+                                            try {
+                                                wikiDocumentMapper.deleteById(doc.getId());
+                                            } catch (Exception cleanupEx) {
+                                                log.debug("清理未完成 Wiki 编译记录跳过: {}", cleanupEx.getMessage());
+                                            }
+                                        })
+                                        .subscribeOn(Schedulers.boundedElastic())
+                                        .then(Mono.error(e));
+                            }
                             String errMsg = SensitiveDataSanitizer.sanitize(e.getMessage());
                             log.error("Wiki 知识编译失败: {}", errMsg);
                             doc.setStatus("error");
@@ -422,7 +456,9 @@ public class WikiIngestService {
 
     private void cleanupPgDocumentArtifactsSync(UUID userId, UUID docId) {
         List<WikiEntity> entities = wikiEntityMapper.selectList(
-                new LambdaQueryWrapper<WikiEntity>()
+                new QueryWrapper<WikiEntity>()
+                        .select("id")
+                        .lambda()
                         .eq(WikiEntity::getUserId, userId)
                         .eq(WikiEntity::getDocId, docId));
         if (entities != null) {
@@ -440,7 +476,10 @@ public class WikiIngestService {
                         .eq(WikiEntity::getDocId, docId));
 
         List<WikiIndex> indices = wikiIndexMapper.selectList(
-                new LambdaQueryWrapper<WikiIndex>().eq(WikiIndex::getUserId, userId));
+                new QueryWrapper<WikiIndex>()
+                        .select("id", "doc_ids")
+                        .lambda()
+                        .eq(WikiIndex::getUserId, userId));
         if (indices != null) {
             for (WikiIndex idx : indices) {
                 UUID[] docIds = idx.getDocIds();

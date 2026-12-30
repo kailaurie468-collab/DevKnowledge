@@ -57,18 +57,11 @@ public class DemoController {
     }
 
     /**
-     * 流式生成 Demo（响应式前置鉴权与 AI 配置检查）
+     * 流式生成 Demo（DemoService 内部在加载 AI 配置阶段已执行相同的非空校验，避免重复查库）
      */
     @PostMapping(value = "/generate", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<String>> generate(@RequestBody GenerateDemoRequest req) {
         return Mono.defer(this::resolveCurrentUserId)
-                .flatMap(userId -> demoService.hasAiConfig(userId)
-                        .flatMap(hasConfig -> {
-                            if (!Boolean.TRUE.equals(hasConfig)) {
-                                return Mono.error(new IllegalArgumentException("请先在设置页配置 AI 服务商"));
-                            }
-                            return Mono.just(userId);
-                        }))
                 .flatMapMany(userId -> demoService.generateDemo(userId, req));
     }
 
