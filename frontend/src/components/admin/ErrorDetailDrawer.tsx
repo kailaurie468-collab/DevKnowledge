@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { FiX } from 'react-icons/fi'
+import { FiArchive, FiRotateCcw, FiX } from 'react-icons/fi'
 import { adminApi, type AdminError, type AdminTraceDetail } from '@/api/admin'
-import { Badge } from '@/components/ui'
+import { Badge, Button } from '@/components/ui'
+import { useNotify } from '@/stores/notify'
+import { formatDate, notifyAdminError } from './shared'
 
 function formatMs(ms: number): string {
   if (ms >= 1000) return `${(ms / 1000).toFixed(ms >= 10000 ? 1 : 2)} s`
@@ -16,28 +18,50 @@ function spanBarTone(status: string): string {
   return 'bg-[var(--accent-primary)]'
 }
 
-/** 错误详情抽屉：完整堆栈 + 关联请求链路 + 环境信息 */
+/** 错误详情抽屉：完整堆栈 + 归档/恢复操作 + 关联请求链路 + 环境信息 */
 export function ErrorDetailDrawer({
   error,
   onClose,
+  onUpdated,
 }: {
   error: AdminError
   onClose: () => void
+  onUpdated?: (updated: AdminError) => void
 }) {
+  const { notify } = useNotify()
   const [detail, setDetail] = useState<AdminError | null>(null)
-  const [traceDetail, setTraceDetail] = useState<AdminTraceDetail | null>(null)
+  const [traceState, setTraceState] = useState<{
+    requestId: string
+    detail: AdminTraceDetail | null
+  } | null>(null)
+  const [draftNote, setDraftNote] = useState<{ errorId: string; value: string } | null>(null)
+  const [archiving, setArchiving] = useState(false)
 
   useEffect(() => {
+    let active = true
     // 详情以 id 精确拉取（列表项不含 errorDetail，避免列表响应过大）
     adminApi
       .errorDetail(error.id)
-      .then(setDetail)
-      .catch(() => setDetail(error))
+      .then(fetched => {
+        if (!active) return
+        setDetail(fetched)
+      })
+      .catch(() => {
+        if (active) setDetail(error)
+      })
     if (error.requestId) {
+      const reqId = error.requestId
       adminApi
-        .traceDetail(error.requestId)
-        .then(setTraceDetail)
-        .catch(() => setTraceDetail(null))
+        .traceDetail(reqId)
+        .then(trace => {
+          if (active) setTraceState({ requestId: reqId, detail: trace })
+        })
+        .catch(() => {
+          if (active) setTraceState({ requestId: reqId, detail: null })
+        })
+    }
+    return () => {
+      active = false
     }
   }, [error])
 
@@ -49,7 +73,34 @@ export function ErrorDetailDrawer({
     return () => window.removeEventListener('keydown', handleKey)
   }, [onClose])
 
-  const merged = detail ?? error
+  const merged = detail?.id === error.id ? detail : error
+  const traceDetail =
+    merged.requestId && traceState?.requestId === merged.requestId ? traceState.detail : null
+  const archiveNoteInput =
+    draftNote?.errorId === merged.id ? draftNote.value : (merged.archiveNote ?? '')
+  const isArchived = Boolean(merged.archived)
+
+  const handleArchiveToggle = async (nextArchived: boolean) => {
+    if (archiving) return
+    setArchiving(true)
+    try {
+      const notePayload = nextArchived ? archiveNoteInput.trim() || undefined : undefined
+      const updated = await adminApi.archiveError(merged.id, nextArchived, notePayload)
+      const nextDetail: AdminError = {
+        ...merged,
+        ...updated,
+        errorDetail: updated?.errorDetail ?? merged.errorDetail,
+      }
+      setDetail(nextDetail)
+      setDraftNote(null)
+      notify(nextArchived ? '已归档该错误记录' : '已恢复为待处理', 'success')
+      onUpdated?.(nextDetail)
+    } catch (err) {
+      notifyAdminError(err, nextArchived ? '归档错误失败' : '恢复错误失败', notify)
+    } finally {
+      setArchiving(false)
+    }
+  }
 
   return createPortal(
     <div
@@ -69,6 +120,9 @@ export function ErrorDetailDrawer({
               {merged.errorType || 'UnknownError'}
             </h2>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+              <Badge variant={isArchived ? 'sage' : 'danger'} size="sm" pill>
+                {isArchived ? '已归档' : '待处理'}
+              </Badge>
               <Badge variant="neutral" size="sm">
                 {merged.source}
               </Badge>
@@ -78,7 +132,7 @@ export function ErrorDetailDrawer({
                 </Badge>
               )}
               <span className="text-[var(--text-muted)] tabular-nums">
-                {new Date(merged.createdAt).toLocaleString('zh-CN')}
+                {formatDate(merged.createdAt)}
               </span>
             </div>
           </div>
@@ -91,6 +145,59 @@ export function ErrorDetailDrawer({
             <FiX className="w-4 h-4" />
           </button>
         </div>
+
+        {/* 归档状态与快捷处置区 */}
+        <section className="rounded-xl bg-[var(--surface-card)] border border-[var(--border-default)] p-4 space-y-3">
+          {isArchived ? (
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1 text-xs min-w-0">
+                <p className="font-medium text-[var(--text-primary)]">
+                  该错误已归档
+                  {merged.archivedAt && (
+                    <span className="ml-2 font-normal text-[var(--text-muted)] tabular-nums">
+                      {formatDate(merged.archivedAt)}
+                    </span>
+                  )}
+                </p>
+                {merged.archiveNote && (
+                  <p className="text-[var(--text-secondary)] break-words">
+                    归档备注：{merged.archiveNote}
+                  </p>
+                )}
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={archiving}
+                onClick={() => handleArchiveToggle(false)}
+              >
+                <FiRotateCcw className="w-3.5 h-3.5 mr-1.5" />
+                {archiving ? '处理中…' : '恢复为待处理'}
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+              <input
+                type="text"
+                value={archiveNoteInput}
+                onChange={e => setDraftNote({ errorId: merged.id, value: e.target.value })}
+                maxLength={500}
+                placeholder="可选：填写归档备注（如已修复 / 已知忽略）"
+                aria-label="归档备注"
+                className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-elevated)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] transition-colors"
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={archiving}
+                onClick={() => handleArchiveToggle(true)}
+              >
+                <FiArchive className="w-3.5 h-3.5 mr-1.5" />
+                {archiving ? '归档中…' : '归档此错误'}
+              </Button>
+            </div>
+          )}
+        </section>
 
         <p className="rounded-xl bg-[var(--accent-danger-soft)] border border-[var(--accent-danger-border)] p-3.5 text-sm text-[var(--accent-danger)] leading-relaxed break-words">
           {merged.errorSummary}

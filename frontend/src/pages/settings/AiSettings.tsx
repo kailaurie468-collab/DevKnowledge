@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, type KeyboardEvent } from 'react'
+import { useState, useEffect, useCallback, useRef, type KeyboardEvent } from 'react'
 import {
   FiAlertTriangle,
   FiCheck,
@@ -7,13 +7,16 @@ import {
   FiEye,
   FiEyeOff,
   FiPlus,
+  FiShield,
   FiTrash2,
   FiX,
 } from 'react-icons/fi'
 import { settingsApi } from '@/api/settings'
+import { formatGrantTokens, grantStatusMeta } from '@/api/tokenGrants'
 import { useNotify } from '@/stores/notify'
 import { CustomSelect } from '@/components/effects/CustomSelect'
 import { Badge, Button, Card, ConfirmDialog } from '@/components/ui'
+import { onAiConfigsChanged } from '@/utils/aiConfigEvents'
 import type {
   AiConfig,
   AiConfigRequest,
@@ -90,6 +93,37 @@ export function AiSettings() {
 
   // Token 消耗
   const [tokenUsage, setTokenUsage] = useState<TokenUsage[]>([])
+  const providersRef = useRef<ProviderInfo[]>([])
+  const formGuardRef = useRef({
+    isNew: false,
+    hasUnsavedChanges: false,
+    hasNewDraftInput: false,
+    hadConfigs: false,
+    selectedId: null as string | null,
+  })
+
+  useEffect(() => {
+    providersRef.current = providers
+  }, [providers])
+
+  const resetToEmptyForm = useCallback(() => {
+    const defaultProvider = providersRef.current.find(p => p.name === 'openai')
+    setSelectedId(null)
+    setIsNew(true)
+    setName('')
+    setProvider('openai')
+    setApiKey('')
+    setShowApiKey(false)
+    setBaseUrl(defaultProvider?.defaultBaseUrl || '')
+    setModel('')
+    setModels([])
+    setModelDraft('')
+    setEditingModelId(null)
+    setEditingModelValue('')
+    setMaxTokens(10000)
+    setMaskedKey('')
+    setTestResult(null)
+  }, [])
 
   // 仅填充表单用于查看/编辑，不触发激活切换（避免误触）
   const applyConfigToForm = useCallback((config: AiConfig) => {
@@ -117,8 +151,7 @@ export function AiSettings() {
         const list = await settingsApi.getAllConfigs()
         setConfigs(list)
         if (list.length === 0) {
-          setSelectedId(null)
-          setIsNew(true)
+          resetToEmptyForm()
           return
         }
         const target =
@@ -132,7 +165,7 @@ export function AiSettings() {
         console.error(err)
       }
     },
-    [applyConfigToForm]
+    [applyConfigToForm, resetToEmptyForm]
   )
 
   useEffect(() => {
@@ -141,23 +174,40 @@ export function AiSettings() {
     loadConfigs()
   }, [loadConfigs])
 
+  // 监听跨组件 AI 配置变更（如信封领取托管额度、后台对话流扣减余额）：
+  // 始终静默刷新列表与余额展示，但用户正在新建或有未保存表单修改时绝不覆盖表单内容
+  useEffect(() => {
+    return onAiConfigsChanged(() => {
+      void (async () => {
+        try {
+          const list = await settingsApi.getAllConfigs()
+          setConfigs(list)
+          const guard = formGuardRef.current
+          const userEditingNewForm = guard.isNew && (guard.hadConfigs || guard.hasNewDraftInput)
+          const userEditingExistingForm = !guard.isNew && guard.hasUnsavedChanges
+          if (userEditingNewForm || userEditingExistingForm) {
+            return
+          }
+          if (list.length === 0) {
+            resetToEmptyForm()
+            return
+          }
+          const target =
+            (guard.selectedId && list.find(c => c.id === guard.selectedId)) ||
+            list.find(c => c.isActive) ||
+            list[0]
+          if (target) {
+            applyConfigToForm(target)
+          }
+        } catch (err) {
+          console.error(err)
+        }
+      })()
+    })
+  }, [applyConfigToForm, resetToEmptyForm])
+
   const handleNew = () => {
-    setSelectedId(null)
-    setIsNew(true)
-    setName('')
-    setProvider('openai')
-    setApiKey('')
-    setShowApiKey(false)
-    const defaultProvider = providers.find(p => p.name === 'openai')
-    setBaseUrl(defaultProvider?.defaultBaseUrl || '')
-    setModel('')
-    setModels([])
-    setModelDraft('')
-    setEditingModelId(null)
-    setEditingModelValue('')
-    setMaxTokens(10000)
-    setMaskedKey('')
-    setTestResult(null)
+    resetToEmptyForm()
   }
 
   const addModelIds = (raw: string) => {
@@ -285,6 +335,10 @@ export function AiSettings() {
       notify('请至少添加一个模型 ID', 'warning')
       return
     }
+    if (!Number.isFinite(maxTokens) || !Number.isInteger(maxTokens) || maxTokens < 1) {
+      notify('最大 Token 数必须为大于等于 1 的整数', 'warning')
+      return
+    }
     if (!mergedModels.includes(effectiveModel)) {
       mergedModels.unshift(effectiveModel)
     }
@@ -363,6 +417,15 @@ export function AiSettings() {
 
   const activeConfig = configs.find(c => c.isActive)
   const selectedConfig = configs.find(c => c.id === selectedId)
+  const isManagedGrant = Boolean(!isNew && selectedConfig?.sourceType === 'MANAGED_GRANT')
+  const selectedGrantStatus = isManagedGrant ? grantStatusMeta(selectedConfig?.grantStatus) : null
+  const selectedGrantUsedPct =
+    isManagedGrant && selectedConfig?.grantTotalTokens && selectedConfig.grantTotalTokens > 0
+      ? Math.min(
+          100,
+          Math.round(((selectedConfig.grantUsedTokens ?? 0) / selectedConfig.grantTotalTokens) * 100)
+        )
+      : 0
   const savedModels = normalizeConfigModels(selectedConfig)
   const modelsChanged =
     models.length !== savedModels.length ||
@@ -373,12 +436,24 @@ export function AiSettings() {
     isNew ||
     !selectedConfig ||
     name.trim() !== (selectedConfig.name || '').trim() ||
-    provider !== selectedConfig.provider ||
-    baseUrl.trim() !== (selectedConfig.baseUrl || '').trim() ||
+    (!isManagedGrant && provider !== selectedConfig.provider) ||
+    (!isManagedGrant && baseUrl.trim() !== (selectedConfig.baseUrl || '').trim()) ||
     model.trim() !== (selectedConfig.model || '').trim() ||
-    modelsChanged ||
+    (!isManagedGrant && modelsChanged) ||
     Number(maxTokens) !== Number(selectedConfig.maxTokens) ||
-    Boolean(apiKey.trim())
+    (!isManagedGrant && Boolean(apiKey.trim()))
+  const hasNewDraftInput = Boolean(
+    name.trim() || apiKey.trim() || model.trim() || models.length > 0 || modelDraft.trim()
+  )
+  useEffect(() => {
+    formGuardRef.current = {
+      isNew,
+      hasUnsavedChanges,
+      hasNewDraftInput,
+      hadConfigs: configs.length > 0,
+      selectedId,
+    }
+  }, [isNew, hasUnsavedChanges, hasNewDraftInput, configs.length, selectedId])
   const canTestConnection = Boolean(!isNew && selectedConfig?.id && !hasUnsavedChanges)
   const providerOptions =
     providers.length > 0
@@ -399,6 +474,11 @@ export function AiSettings() {
               <Badge variant="sage" size="md" dot pill>
                 {activeConfig.name || activeConfig.provider}
               </Badge>
+              {activeConfig.sourceType === 'MANAGED_GRANT' && (
+                <Badge variant="accent" size="sm" pill>
+                  官方赠送 · 余 {formatGrantTokens(activeConfig.grantRemainingTokens)}
+                </Badge>
+              )}
               <span className="text-xs font-mono text-[var(--text-secondary)] truncate">
                 {activeConfig.model || '未指定模型'}
               </span>
@@ -426,6 +506,13 @@ export function AiSettings() {
             {configs.map(config => {
               const isSelected = !isNew && selectedId === config.id
               const cfgModels = normalizeConfigModels(config)
+              const isActiveManagedGrant =
+                config.sourceType === 'MANAGED_GRANT' &&
+                (config.grantStatus || 'ACTIVE').toUpperCase() === 'ACTIVE' &&
+                (config.grantRemainingTokens == null || config.grantRemainingTokens > 0)
+              const isLastProtectedConfig =
+                configs.length <= 1 &&
+                (config.sourceType !== 'MANAGED_GRANT' || isActiveManagedGrant)
               return (
                 <div
                   key={config.id}
@@ -445,11 +532,18 @@ export function AiSettings() {
                       <span className="text-sm font-medium text-[var(--text-primary)] truncate">
                         {config.name || config.provider}
                       </span>
-                      {config.isActive && (
-                        <Badge variant="sage" size="sm" dot pill className="shrink-0">
-                          使用中
-                        </Badge>
-                      )}
+                      <div className="flex items-center gap-1 shrink-0">
+                        {config.sourceType === 'MANAGED_GRANT' && (
+                          <Badge variant="accent" size="sm" pill>
+                            官方赠送
+                          </Badge>
+                        )}
+                        {config.isActive && (
+                          <Badge variant="sage" size="sm" dot pill>
+                            使用中
+                          </Badge>
+                        )}
+                      </div>
                     </div>
                     <div className="flex items-center gap-1.5 mt-1 min-w-0">
                       <p className="text-xs font-mono text-[var(--text-muted)] truncate">
@@ -461,16 +555,28 @@ export function AiSettings() {
                         </span>
                       )}
                     </div>
+                    {config.sourceType === 'MANAGED_GRANT' && config.grantTotalTokens != null && (
+                      <p className="mt-1 text-[11px] font-mono text-[var(--accent-primary)] tabular-nums">
+                        余 {formatGrantTokens(config.grantRemainingTokens)} /{' '}
+                        {formatGrantTokens(config.grantTotalTokens)}
+                      </p>
+                    )}
                   </button>
                   <button
                     type="button"
+                    disabled={isLastProtectedConfig}
                     onClick={e => {
                       e.stopPropagation()
+                      if (isLastProtectedConfig) return
                       setDeleteTarget(config)
                     }}
-                    title="删除配置"
+                    title={
+                      isLastProtectedConfig
+                        ? '至少保留一条可用 AI 配置，如需移除请先新增其他配置'
+                        : '删除配置'
+                    }
                     aria-label={`删除配置 ${config.name || config.provider}`}
-                    className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] transition-colors duration-150 shrink-0 cursor-pointer"
+                    className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-danger)] hover:bg-[var(--accent-danger-soft)] transition-colors duration-150 shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-[var(--text-muted)] disabled:hover:bg-transparent"
                   >
                     <FiTrash2 className="w-3.5 h-3.5" />
                   </button>
@@ -497,6 +603,11 @@ export function AiSettings() {
               <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                 {isNew ? '新建配置' : '配置详情'}
               </h3>
+              {isManagedGrant && (
+                <Badge variant="accent" size="sm" pill>
+                  官方赠送 · 平台托管
+                </Badge>
+              )}
               {!isNew && selectedConfig?.isActive && (
                 <Badge variant="sage" size="sm" pill>
                   默认使用中
@@ -518,6 +629,60 @@ export function AiSettings() {
           </div>
 
           <div className="space-y-4">
+            {isManagedGrant && selectedConfig && (
+              <div
+                data-testid="managed-grant-banner"
+                className="rounded-xl p-4 bg-[var(--accent-primary-soft)]/50 border border-[var(--accent-primary-border)] space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                    <FiShield className="w-4 h-4 text-[var(--accent-primary)]" />
+                    <span>平台托管赠送额度（免配置 API Key）</span>
+                  </div>
+                  {selectedGrantStatus && (
+                    <Badge variant={selectedGrantStatus.variant} size="sm" dot>
+                      {selectedGrantStatus.label}
+                    </Badge>
+                  )}
+                </div>
+
+                {selectedConfig.grantTotalTokens != null && selectedConfig.grantTotalTokens > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        剩余 {formatGrantTokens(selectedConfig.grantRemainingTokens)} Tokens
+                      </span>
+                      <span className="text-[var(--text-secondary)]">
+                        已消耗 {formatGrantTokens(selectedConfig.grantUsedTokens)} / 总计{' '}
+                        {formatGrantTokens(selectedConfig.grantTotalTokens)}
+                      </span>
+                    </div>
+                    <div className="h-2 w-full rounded-full bg-[var(--surface-card)] overflow-hidden border border-[var(--border-subtle)]">
+                      <div
+                        className={`h-full rounded-full transition-all ${
+                          selectedGrantUsedPct >= 90
+                            ? 'bg-[var(--accent-danger)]'
+                            : selectedGrantUsedPct >= 70
+                              ? 'bg-[var(--accent-amber)]'
+                              : 'bg-[var(--accent-sage)]'
+                        }`}
+                        style={{ width: `${selectedGrantUsedPct}%` }}
+                      />
+                    </div>
+                    {selectedConfig.grantExpiresAt && (
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        有效期至：{new Date(selectedConfig.grantExpiresAt).toLocaleString('zh-CN')}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                  请求由后端经平台赞助通道安全代理发送并按实际消耗自动扣减，API Key 与上游地址均锁定不可编辑；你可以在下方切换授权模型或修改配置显示名称。
+                </p>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
@@ -536,11 +701,21 @@ export function AiSettings() {
                 <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
                   服务商协议
                 </label>
-                <CustomSelect
-                  value={provider}
-                  onChange={handleProviderChange}
-                  options={providerOptions}
-                />
+                {isManagedGrant ? (
+                  <input
+                    type="text"
+                    readOnly
+                    disabled
+                    value={provider}
+                    className={`${INPUT_CLS} opacity-75 cursor-not-allowed font-mono`}
+                  />
+                ) : (
+                  <CustomSelect
+                    value={provider}
+                    onChange={handleProviderChange}
+                    options={providerOptions}
+                  />
+                )}
               </div>
             </div>
 
@@ -549,29 +724,40 @@ export function AiSettings() {
                 <label className="text-xs font-medium text-[var(--text-secondary)]">
                   API Key
                 </label>
-                {maskedKey && !isNew && (
+                {maskedKey && !isNew && !isManagedGrant && (
                   <span className="text-[11px] font-mono text-[var(--text-muted)]">
                     当前：{maskedKey}
                   </span>
                 )}
               </div>
-              <div className="relative">
+              {isManagedGrant ? (
                 <input
-                  type={showApiKey ? 'text' : 'password'}
-                  value={apiKey}
-                  onChange={e => setApiKey(e.target.value)}
-                  placeholder={isNew ? '输入 API Key' : '留空则保持现有密钥不变'}
-                  className={`${INPUT_CLS} pr-9 font-mono`}
+                  type="text"
+                  readOnly
+                  disabled
+                  aria-label="托管 API Key 状态"
+                  value={maskedKey || '平台托管额度 · 无需填写'}
+                  className={`${INPUT_CLS} opacity-75 cursor-not-allowed font-mono`}
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowApiKey(prev => !prev)}
-                  aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  {showApiKey ? <FiEyeOff className="w-4 h-4" /> : <FiEye className="w-4 h-4" />}
-                </button>
-              </div>
+              ) : (
+                <div className="relative">
+                  <input
+                    type={showApiKey ? 'text' : 'password'}
+                    value={apiKey}
+                    onChange={e => setApiKey(e.target.value)}
+                    placeholder={isNew ? '输入 API Key' : '留空则保持现有密钥不变'}
+                    className={`${INPUT_CLS} pr-9 font-mono`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowApiKey(prev => !prev)}
+                    aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {showApiKey ? <FiEyeOff className="w-4 h-4" /> : <FiEye className="w-4 h-4" />}
+                  </button>
+                </div>
+              )}
             </div>
 
             <div>
@@ -580,10 +766,12 @@ export function AiSettings() {
               </label>
               <input
                 type="text"
+                readOnly={isManagedGrant}
+                disabled={isManagedGrant}
                 value={baseUrl}
                 onChange={e => setBaseUrl(e.target.value)}
                 placeholder="https://api.openai.com/v1"
-                className={`${INPUT_CLS} font-mono`}
+                className={`${INPUT_CLS} font-mono ${isManagedGrant ? 'opacity-75 cursor-not-allowed' : ''}`}
               />
             </div>
 
@@ -591,7 +779,9 @@ export function AiSettings() {
               <div className="sm:col-span-2 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                    模型 ID 列表（支持多个模型，点击设为当前默认）
+                    {isManagedGrant
+                      ? '平台授权模型列表（点击切换当前默认模型）'
+                      : '模型 ID 列表（支持多个模型，点击设为当前默认）'}
                   </label>
                   <span className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
                     {models.length} 个模型
@@ -603,7 +793,7 @@ export function AiSettings() {
                   <div className="flex flex-wrap gap-1.5">
                     {models.map(itemId => {
                       const isCurrent = itemId === model
-                      const isEditing = editingModelId === itemId
+                      const isEditing = !isManagedGrant && editingModelId === itemId
                       if (isEditing) {
                         return (
                           <div
@@ -653,8 +843,18 @@ export function AiSettings() {
                           <button
                             type="button"
                             onClick={() => setModel(itemId)}
-                            onDoubleClick={() => startEditModelId(itemId)}
-                            title={isCurrent ? '当前默认模型（双击可修改）' : '点击设为当前默认模型（双击可修改）'}
+                            onDoubleClick={() => {
+                              if (!isManagedGrant) startEditModelId(itemId)
+                            }}
+                            title={
+                              isManagedGrant
+                                ? isCurrent
+                                  ? '当前默认模型'
+                                  : '点击设为当前默认模型'
+                                : isCurrent
+                                  ? '当前默认模型（双击可修改）'
+                                  : '点击设为当前默认模型（双击可修改）'
+                            }
                             className="inline-flex items-center gap-1 cursor-pointer"
                           >
                             {isCurrent && <FiCheck className="w-3 h-3 shrink-0" />}
@@ -663,16 +863,18 @@ export function AiSettings() {
                               <span className="text-[10px] font-sans opacity-80">默认</span>
                             )}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => startEditModelId(itemId)}
-                            aria-label={`修改模型 ${itemId}`}
-                            title="修改模型 ID"
-                            className="p-0.5 rounded opacity-70 hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
-                          >
-                            <FiEdit2 className="w-3 h-3" />
-                          </button>
-                          {models.length > 1 && (
+                          {!isManagedGrant && (
+                            <button
+                              type="button"
+                              onClick={() => startEditModelId(itemId)}
+                              aria-label={`修改模型 ${itemId}`}
+                              title="修改模型 ID"
+                              className="p-0.5 rounded opacity-70 hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                            >
+                              <FiEdit2 className="w-3 h-3" />
+                            </button>
+                          )}
+                          {!isManagedGrant && models.length > 1 && (
                             <button
                               type="button"
                               onClick={() => removeModelId(itemId)}
@@ -689,26 +891,28 @@ export function AiSettings() {
                   </div>
                 )}
 
-                {/* 新增模型 ID 输入框（支持 Enter 或逗号批量粘贴） */}
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={modelDraft}
-                    onChange={e => setModelDraft(e.target.value)}
-                    onKeyDown={handleModelDraftKeyDown}
-                    placeholder="输入模型 ID（支持逗号批量添加，按 Enter 加入），如 gpt-4o"
-                    className={`${INPUT_CLS} font-mono flex-1`}
-                  />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => addModelIds(modelDraft)}
-                    disabled={!modelDraft.trim()}
-                    icon={<FiPlus className="w-3.5 h-3.5" />}
-                  >
-                    添加
-                  </Button>
-                </div>
+                {/* 新增模型 ID 输入框（仅用户自有配置展示） */}
+                {!isManagedGrant && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={modelDraft}
+                      onChange={e => setModelDraft(e.target.value)}
+                      onKeyDown={handleModelDraftKeyDown}
+                      placeholder="输入模型 ID（支持逗号批量添加，按 Enter 加入），如 gpt-4o"
+                      className={`${INPUT_CLS} font-mono flex-1`}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => addModelIds(modelDraft)}
+                      disabled={!modelDraft.trim()}
+                      icon={<FiPlus className="w-3.5 h-3.5" />}
+                    >
+                      添加
+                    </Button>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -717,6 +921,7 @@ export function AiSettings() {
                 </label>
                 <input
                   type="number"
+                  min={1}
                   value={maxTokens}
                   onChange={e => setMaxTokens(Number(e.target.value))}
                   className={`${INPUT_CLS} font-mono tabular-nums`}

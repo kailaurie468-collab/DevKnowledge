@@ -280,7 +280,7 @@ export class ApiClient {
         method,
         path: pathOnly,
       })
-      if (response.status >= 500 || response.status === 408 || response.status === 429) {
+      if (response.status >= 500 || response.status === 408) {
         reportClientError({
           requestId,
           errorSummary: message,

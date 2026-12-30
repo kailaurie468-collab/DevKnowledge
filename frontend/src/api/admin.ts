@@ -39,6 +39,10 @@ export interface AdminError {
   environment?: string
   durationMs?: number
   createdAt: string
+  archived?: boolean
+  archivedAt?: string
+  archivedBy?: string
+  archiveNote?: string
 }
 
 export interface AdminFeedback {
@@ -86,10 +90,36 @@ export interface AdminUser {
   totalTokens: number
   demoCount: number
   feedbackCount: number
+  registerIp?: string
+  lastLoginIp?: string
+  lastLoginAt?: string
 }
 
 export type FeedbackStatus = 'NEW' | 'IN_PROGRESS' | 'RESOLVED'
 export type TraceFilter = 'issues' | 'error' | 'slow' | 'ai' | 'all'
+export type ErrorArchivedStatus = 'active' | 'archived' | 'all'
+export type ErrorSourceFilter = '' | 'FRONTEND' | 'BACKEND'
+
+export interface AdminErrorsPageParams {
+  archived?: ErrorArchivedStatus
+  source?: ErrorSourceFilter
+  errorType?: string
+  keyword?: string
+  requestId?: string
+  page?: number
+  size?: number
+}
+
+export interface BatchArchiveErrorsPayload {
+  ids?: string[]
+  before?: string
+  source?: 'FRONTEND' | 'BACKEND'
+  note?: string
+}
+
+export interface BatchArchiveErrorsResponse {
+  archivedCount: number
+}
 
 export interface AdminPageResponse<T> {
   items: T[]
@@ -138,14 +168,36 @@ export const adminApi = {
       ...(options?.keyword?.trim() ? { keyword: options.keyword.trim() } : {}),
       ...(options?.slowMs ? { slowMs: String(options.slowMs) } : {}),
     }),
-  errors: (limit = 50) => api.get<AdminError[]>('/admin/errors', { limit: String(limit) }),
+  errors: (limit = 50, archived?: ErrorArchivedStatus) =>
+    api.get<AdminError[]>('/admin/errors', {
+      limit: String(limit),
+      ...(archived ? { archived } : {}),
+    }),
+  errorsPage: (params?: AdminErrorsPageParams) =>
+    api.get<AdminPageResponse<AdminError>>('/admin/errors/page', {
+      archived: params?.archived ?? 'active',
+      page: String(params?.page ?? 1),
+      size: String(params?.size ?? 20),
+      ...(params?.source ? { source: params.source } : {}),
+      ...(params?.errorType?.trim() ? { errorType: params.errorType.trim() } : {}),
+      ...(params?.keyword?.trim() ? { keyword: params.keyword.trim() } : {}),
+      ...(params?.requestId?.trim() ? { requestId: params.requestId.trim() } : {}),
+    }),
+  archiveError: (id: string, archived: boolean, note?: string) =>
+    api.patch<AdminError>(`/admin/errors/${id}/archive`, {
+      archived,
+      ...(note !== undefined ? { note } : {}),
+    }),
+  batchArchiveErrors: (payload: BatchArchiveErrorsPayload) =>
+    api.post<BatchArchiveErrorsResponse>('/admin/errors/archive-batch', payload),
   errorDetail: (id: string) => api.get<AdminError>(`/admin/errors/${id}`),
   traceDetail: (requestId: string) =>
     api.get<AdminTraceDetail>('/admin/traces/detail', { requestId }),
-  users: (page = 1, size = 20) =>
+  users: (page = 1, size = 20, keyword?: string) =>
     api.get<AdminPageResponse<AdminUser>>('/admin/users', {
       page: String(page),
       size: String(size),
+      ...(keyword?.trim() ? { keyword: keyword.trim() } : {}),
     }),
   feedback: (page = 1, size = 20, status?: FeedbackStatus) =>
     api.get<AdminPageResponse<AdminFeedback>>('/admin/feedback', {

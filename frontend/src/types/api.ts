@@ -275,7 +275,7 @@ export type WikiEntityStatus = 'active' | 'deprecated' | 'conflicting'
 export interface AiConfig {
   id?: string
   name?: string
-  provider: 'openai' | 'anthropic' | 'deepseek' | 'custom'
+  provider: 'openai' | 'anthropic' | 'deepseek' | 'custom' | string
   apiKeyMasked: string
   baseUrl: string
   model: string
@@ -283,6 +283,15 @@ export interface AiConfig {
   models?: string[]
   maxTokens: number
   isActive?: boolean
+  /** 配置来源：USER（自有） / MANAGED_GRANT（平台托管赠送额度） */
+  sourceType?: 'USER' | 'MANAGED_GRANT'
+  /** 关联的平台托管额度账本 ID */
+  grantId?: string | null
+  grantTotalTokens?: number | null
+  grantUsedTokens?: number | null
+  grantRemainingTokens?: number | null
+  grantStatus?: 'ACTIVE' | 'EXHAUSTED' | 'REVOKED' | 'EXPIRED' | string | null
+  grantExpiresAt?: string | null
 }
 
 export interface AiConfigRequest {

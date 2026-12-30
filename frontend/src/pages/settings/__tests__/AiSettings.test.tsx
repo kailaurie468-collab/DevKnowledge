@@ -2,14 +2,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { AiSettings } from '@/pages/settings/AiSettings'
 import { settingsApi } from '@/api/settings'
+import { emitAiConfigsChanged } from '@/utils/aiConfigEvents'
+
+const notifyMock = vi.fn()
 
 vi.mock('@/stores/notify', () => ({
-  useNotify: () => ({ notify: vi.fn() }),
+  useNotify: () => ({ notify: (...args: unknown[]) => notifyMock(...args) }),
 }))
 
 describe('AiSettings 多模型 ID 与连接测试 KV Cache 探测提示', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
+    notifyMock.mockReset()
     vi.spyOn(settingsApi, 'getProviders').mockResolvedValue([
       {
         name: 'openai',
@@ -98,5 +102,204 @@ describe('AiSettings 多模型 ID 与连接测试 KV Cache 探测提示', () => 
         })
       )
     })
+  })
+
+  it('平台托管赠送配置展示剩余额度进度条、锁定 API Key 与 Base URL，仅允许切换授权模型', async () => {
+    vi.spyOn(settingsApi, 'getAllConfigs').mockResolvedValue([
+      {
+        id: 'cfg-managed',
+        name: '幸运转盘 · 1M 进阶额度',
+        provider: 'deepseek',
+        apiKeyMasked: '平台托管额度 · 无需填写',
+        baseUrl: '平台安全托管',
+        model: 'deepseek-chat',
+        models: ['deepseek-chat', 'deepseek-reasoner'],
+        maxTokens: 8192,
+        isActive: true,
+        sourceType: 'MANAGED_GRANT',
+        grantId: 'grant-99',
+        grantTotalTokens: 1_000_000,
+        grantUsedTokens: 200_000,
+        grantRemainingTokens: 800_000,
+        grantStatus: 'ACTIVE',
+      },
+    ])
+
+    render(<AiSettings />)
+
+    const banner = await screen.findByTestId('managed-grant-banner')
+    expect(banner).toHaveTextContent('剩余 800K Tokens')
+    expect(banner).toHaveTextContent('生效中')
+    expect(screen.getByLabelText('托管 API Key 状态')).toBeDisabled()
+    expect(screen.queryByPlaceholderText(/输入模型 ID/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /修改模型/ })).not.toBeInTheDocument()
+    // 仅剩 1 条生效中托管配置时禁用删除按钮并附 tooltip 说明
+    const delBtn = screen.getByRole('button', { name: '删除配置 幸运转盘 · 1M 进阶额度' })
+    expect(delBtn).toBeDisabled()
+    expect(delBtn).toHaveAttribute('title', expect.stringContaining('至少保留一条可用'))
+  })
+
+  it('F4+F6: 监听 ai-configs-changed 自动刷新，仅剩 1 条已用尽托管配置允许删除并在清空后重置表单，maxTokens <= 0 校验拦截', async () => {
+    const getAllSpy = vi
+      .spyOn(settingsApi, 'getAllConfigs')
+      .mockResolvedValueOnce([
+        {
+          id: 'cfg-exhausted',
+          name: '已耗尽赠额',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管额度 · 无需填写',
+          baseUrl: '平台安全托管',
+          model: 'deepseek-chat',
+          models: ['deepseek-chat'],
+          maxTokens: 4096,
+          isActive: true,
+          sourceType: 'MANAGED_GRANT',
+          grantId: 'grant-old',
+          grantTotalTokens: 100_000,
+          grantUsedTokens: 100_000,
+          grantRemainingTokens: 0,
+          grantStatus: 'EXHAUSTED',
+        },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: 'cfg-claimed',
+          name: '新领取 1M 额度',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管额度 · 无需填写',
+          baseUrl: '平台安全托管',
+          model: 'deepseek-chat',
+          models: ['deepseek-chat'],
+          maxTokens: 8192,
+          isActive: true,
+          sourceType: 'MANAGED_GRANT',
+          grantId: 'grant-new',
+          grantTotalTokens: 1_000_000,
+          grantUsedTokens: 0,
+          grantRemainingTokens: 1_000_000,
+          grantStatus: 'ACTIVE',
+        },
+      ])
+    const updateSpy = vi.spyOn(settingsApi, 'updateAiConfig')
+    const deleteSpy = vi.spyOn(settingsApi, 'deleteConfig').mockResolvedValue(undefined)
+
+    render(<AiSettings />)
+
+    const delBtn = await screen.findByRole('button', { name: '删除配置 已耗尽赠额' })
+
+    // 1. maxTokens <= 0 校验拦截
+    const maxTokensInput = screen.getByDisplayValue('4096')
+    fireEvent.change(maxTokensInput, { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(updateSpy).not.toHaveBeenCalled()
+    expect(notifyMock).toHaveBeenCalledWith(expect.stringContaining('最大 Token 数'), 'warning')
+
+    // 2. 已耗尽的最后一条托管配置允许删除，删除后列表为空时完整重置表单字段
+    expect(delBtn).not.toBeDisabled()
+    fireEvent.click(delBtn)
+    fireEvent.click(await screen.findByRole('button', { name: '确认删除' }))
+
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith('cfg-exhausted'))
+    await waitFor(() => expect(screen.getByText('新建配置')).toBeInTheDocument())
+    expect(screen.getByPlaceholderText(/例如：Claude 主力/)).toHaveValue('')
+    expect(screen.getByDisplayValue('10000')).toBeInTheDocument()
+
+    // 3. 收到跨组件 ai-configs-changed 事件后自动重拉配置列表
+    emitAiConfigsChanged()
+    expect(
+      await screen.findByRole('button', { name: '删除配置 新领取 1M 额度' })
+    ).toBeInTheDocument()
+    expect(getAllSpy).toHaveBeenCalledTimes(3)
+  })
+
+  it('P1 回归：正在新建或编辑未保存表单时收到 ai-configs-changed 仅刷新列表余额，绝不覆盖用户输入', async () => {
+    const getAllSpy = vi
+      .spyOn(settingsApi, 'getAllConfigs')
+      .mockResolvedValueOnce([
+        {
+          id: 'cfg-grant-1',
+          name: '官方赠额',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管额度 · 无需填写',
+          baseUrl: '平台安全托管',
+          model: 'deepseek-chat',
+          models: ['deepseek-chat'],
+          maxTokens: 8192,
+          isActive: true,
+          sourceType: 'MANAGED_GRANT',
+          grantId: 'grant-1',
+          grantTotalTokens: 1_000_000,
+          grantUsedTokens: 100_000,
+          grantRemainingTokens: 900_000,
+          grantStatus: 'ACTIVE',
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: 'cfg-grant-1',
+          name: '官方赠额',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管额度 · 无需填写',
+          baseUrl: '平台安全托管',
+          model: 'deepseek-chat',
+          models: ['deepseek-chat'],
+          maxTokens: 8192,
+          isActive: true,
+          sourceType: 'MANAGED_GRANT',
+          grantId: 'grant-1',
+          grantTotalTokens: 1_000_000,
+          grantUsedTokens: 250_000,
+          grantRemainingTokens: 750_000,
+          grantStatus: 'ACTIVE',
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: 'cfg-grant-1',
+          name: '官方赠额',
+          provider: 'deepseek',
+          apiKeyMasked: '平台托管额度 · 无需填写',
+          baseUrl: '平台安全托管',
+          model: 'deepseek-chat',
+          models: ['deepseek-chat'],
+          maxTokens: 8192,
+          isActive: true,
+          sourceType: 'MANAGED_GRANT',
+          grantId: 'grant-1',
+          grantTotalTokens: 1_000_000,
+          grantUsedTokens: 300_000,
+          grantRemainingTokens: 700_000,
+          grantStatus: 'ACTIVE',
+        },
+      ])
+
+    render(<AiSettings />)
+
+    await screen.findByTestId('managed-grant-banner')
+
+    // 1. 点击「添加新配置」并输入草稿 -> 后台流结束触发 ai-configs-changed 必须刷新列表余额但保留新建表单
+    fireEvent.click(screen.getByRole('button', { name: /添加新配置/ }))
+    const nameInput = screen.getByPlaceholderText(/例如：Claude 主力/)
+    const keyInput = screen.getByPlaceholderText('输入 API Key')
+    fireEvent.change(nameInput, { target: { value: '我的自定义 Claude' } })
+    fireEvent.change(keyInput, { target: { value: 'sk-user-typing-secret' } })
+
+    emitAiConfigsChanged()
+    await waitFor(() => expect(getAllSpy).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText(/官方赠送 · 余 750K/)).toBeInTheDocument()
+    expect(screen.getByText('新建配置')).toBeInTheDocument()
+    expect(nameInput).toHaveValue('我的自定义 Claude')
+    expect(keyInput).toHaveValue('sk-user-typing-secret')
+
+    // 2. 返回编辑已有配置并修改名称（未保存）-> 再次收到 ai-configs-changed 也不覆盖已编辑名称
+    fireEvent.click(screen.getByRole('button', { name: /返回详情/ }))
+    const editNameInput = screen.getByPlaceholderText(/例如：Claude 主力/)
+    fireEvent.change(editNameInput, { target: { value: '改名中的赠额' } })
+
+    emitAiConfigsChanged()
+    await waitFor(() => expect(getAllSpy).toHaveBeenCalledTimes(3))
+    expect(await screen.findByText(/官方赠送 · 余 700K/)).toBeInTheDocument()
+    expect(editNameInput).toHaveValue('改名中的赠额')
   })
 })

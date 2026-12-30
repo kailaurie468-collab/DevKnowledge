@@ -192,6 +192,30 @@ describe('ApiClient 401 自动 Refresh 队列与扩展方法', () => {
     expect(typeof telemetryBody.durationMs).toBe('number')
   })
 
+  it('F13: HTTP 429 业务限流不上报到管理员错误收件箱，HTTP 408 仍正常上报', async () => {
+    const client = new ApiClient()
+    const captured: Array<Record<string, unknown>> = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url === '/api/telemetry/errors') {
+        captured.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>)
+        return new Response(null, { status: 202 })
+      }
+      if (url === '/api/demos/limited') {
+        return jsonResponse({ message: '请求过于频繁，请稍后再试' }, 429)
+      }
+      return jsonResponse({ message: 'Request timeout' }, 408)
+    })
+
+    await expect(client.get('/demos/limited')).rejects.toMatchObject({ status: 429 })
+    expect(captured).toHaveLength(0)
+
+    await expect(client.get('/demos/slow')).rejects.toMatchObject({ status: 408 })
+    expect(captured).toHaveLength(1)
+    expect(captured[0].errorType).toBe('Http408')
+  })
+
   it('公开页（/、/login、/knowledge）与受保护页路径识别准确，且会话过期同步清理 authStore', async () => {
     expect(isPublicPathname('/')).toBe(true)
     expect(isPublicPathname('/login')).toBe(true)

@@ -50,6 +50,8 @@ export function AdminUsersSection() {
                 <th className="py-2.5 pr-4 font-medium">昵称</th>
                 <th className="py-2.5 pr-4 font-medium">注册时间</th>
                 <th className="py-2.5 pr-4 font-medium">最近活跃</th>
+                <th className="py-2.5 pr-4 font-medium">注册 IP</th>
+                <th className="py-2.5 pr-4 font-medium">最近登录 IP</th>
                 <th className="py-2.5 pr-4 font-medium">累计 Token</th>
                 <th className="py-2.5 pr-4 font-medium">Demo</th>
                 <th className="py-2.5 pr-5 font-medium">反馈</th>
@@ -72,6 +74,15 @@ export function AdminUsersSection() {
                   </td>
                   <td className="whitespace-nowrap py-2.5 pr-4 text-xs text-[var(--text-secondary)]">
                     {u.lastActiveAt ? formatDate(u.lastActiveAt) : '从未'}
+                  </td>
+                  <td className="whitespace-nowrap py-2.5 pr-4 font-mono text-xs text-[var(--text-secondary)]">
+                    {u.registerIp || '—'}
+                  </td>
+                  <td
+                    className="whitespace-nowrap py-2.5 pr-4 font-mono text-xs text-[var(--text-secondary)]"
+                    title={u.lastLoginAt ? `最近登录时间：${formatDate(u.lastLoginAt)}` : undefined}
+                  >
+                    {u.lastLoginIp || '—'}
                   </td>
                   <td className="py-2.5 pr-4 font-mono text-[var(--text-primary)]">
                     {u.totalTokens.toLocaleString()}
