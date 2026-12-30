@@ -47,7 +47,8 @@ export function LoginPage() {
   const navigate = useNavigate()
   const location = useLocation()
   const [searchParams] = useSearchParams()
-  const { login, register } = useAuthStore()
+  const login = useAuthStore((s) => s.login)
+  const register = useAuthStore((s) => s.register)
   const { notify } = useNotify()
 
   const redirectTarget = resolvePostLoginRedirect(
@@ -61,6 +62,11 @@ export function LoginPage() {
     try {
       if (isRegister) {
         await register(email, password, displayName || undefined)
+        try {
+          sessionStorage.setItem('devknowledge.lucky_wheel.just_registered', '1')
+        } catch {
+          // 隐私模式禁用 sessionStorage 时静默跳过新注册转盘标记
+        }
       } else {
         await login(email, password, remember)
       }

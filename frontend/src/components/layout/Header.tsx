@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { FiHelpCircle, FiLogOut, FiMenu, FiSettings } from 'react-icons/fi'
+import {
+  FiGift,
+  FiHelpCircle,
+  FiLogOut,
+  FiMail,
+  FiMenu,
+  FiMessageCircle,
+  FiSettings,
+} from 'react-icons/fi'
 import { useAuthStore } from '@/stores/authStore'
+import { useCommunicationStore } from '@/stores/communicationStore'
+import { useFeatureConfigStore } from '@/stores/featureConfigStore'
 import { useTourStore } from '@/stores/tourStore'
 import { ThemeToggle } from '@/components/effects/ThemeToggle'
 import { FeedbackDialog } from '@/components/FeedbackDialog'
@@ -31,13 +41,21 @@ function resolveBreadcrumb(pathname: string): BreadcrumbMeta {
 
 export interface HeaderProps {
   onOpenMobileMenu?: () => void
+  onOpenLuckyWheel?: () => void
 }
 
 /**
- * 精简 48px 顶栏：页面面包屑、Guided Tour 引导、反馈、主题与快捷操作
+ * 精简 48px 顶栏：页面面包屑、Guided Tour 引导、反馈、站内通信、主题与快捷操作
  */
-export function Header({ onOpenMobileMenu }: HeaderProps) {
-  const { user, isAuthenticated, logout } = useAuthStore()
+export function Header({ onOpenMobileMenu, onOpenLuckyWheel }: HeaderProps) {
+  const user = useAuthStore((s) => s.user)
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const logout = useAuthStore((s) => s.logout)
+  const supportChatEnabled = useFeatureConfigStore((s) => s.supportChatEnabled)
+  const inboxEnabled = useFeatureConfigStore((s) => s.inboxEnabled)
+  const luckyWheelEnabled = useFeatureConfigStore((s) => s.luckyWheelEnabled)
+  const chatUnreadCount = useCommunicationStore((s) => s.chatUnreadCount)
+  const inboxUnreadCount = useCommunicationStore((s) => s.inboxUnreadCount)
   const location = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -102,6 +120,58 @@ export function Header({ onOpenMobileMenu }: HeaderProps) {
         </button>
 
         <FeedbackDialog />
+
+        {isAuthenticated && supportChatEnabled && (
+          <button
+            type="button"
+            onClick={() => useCommunicationStore.getState().toggleChat()}
+            title="联系开发者"
+            aria-label="联系开发者"
+            className="relative p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors duration-150 cursor-pointer"
+          >
+            <FiMessageCircle className="w-[17px] h-[17px]" strokeWidth={1.75} />
+            {chatUnreadCount > 0 && (
+              <span
+                aria-label={`${chatUnreadCount} 条未读消息`}
+                className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--accent-primary)] text-[var(--text-inverse)] text-[10px] font-semibold leading-none inline-flex items-center justify-center tabular-nums ring-2 ring-[var(--surface-elevated)]"
+              >
+                {chatUnreadCount > 99 ? '99+' : chatUnreadCount}
+              </span>
+            )}
+          </button>
+        )}
+
+        {isAuthenticated && inboxEnabled && (
+          <button
+            type="button"
+            onClick={() => useCommunicationStore.getState().toggleInbox()}
+            title="开发者信封"
+            aria-label="开发者信封"
+            className="relative p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors duration-150 cursor-pointer"
+          >
+            <FiMail className="w-[17px] h-[17px]" strokeWidth={1.75} />
+            {inboxUnreadCount > 0 && (
+              <span
+                aria-label={`${inboxUnreadCount} 封未读信封`}
+                className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--accent-primary)] text-[var(--text-inverse)] text-[10px] font-semibold leading-none inline-flex items-center justify-center tabular-nums ring-2 ring-[var(--surface-elevated)]"
+              >
+                {inboxUnreadCount > 99 ? '99+' : inboxUnreadCount}
+              </span>
+            )}
+          </button>
+        )}
+
+        {isAuthenticated && luckyWheelEnabled && onOpenLuckyWheel && (
+          <button
+            type="button"
+            onClick={onOpenLuckyWheel}
+            title="新人转盘抽 Token"
+            aria-label="新人转盘抽 Token"
+            className="p-1.5 rounded-lg text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] transition-colors duration-150 cursor-pointer"
+          >
+            <FiGift className="w-[17px] h-[17px]" strokeWidth={1.75} />
+          </button>
+        )}
 
         <span className="h-4 w-px bg-[var(--border-default)] mx-0.5" aria-hidden="true" />
 

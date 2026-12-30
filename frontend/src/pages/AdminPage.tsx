@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { Navigate, NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import { AdminEvalInboxTab } from '@/components/admin/AdminEvalInboxTab'
 import { AdminFeedbackSection } from '@/components/admin/AdminFeedbackSection'
@@ -6,15 +6,43 @@ import { AdminOverviewSection } from '@/components/admin/AdminOverviewSection'
 import { AdminTracesSection } from '@/components/admin/AdminTracesSection'
 import { AdminUsersSection } from '@/components/admin/AdminUsersSection'
 import { useAuthStore } from '@/stores/authStore'
+import { useCommunicationStore } from '@/stores/communicationStore'
 import { useNotify } from '@/stores/notify'
+import { lazyWithRetry } from '@/utils/lazyWithRetry'
+
+/** 新增运维子模块按需懒加载，避免拉重后台首屏主包 */
+const AdminRuntimeConfigSection = lazyWithRetry(() =>
+  import('@/components/admin/AdminRuntimeConfigSection').then((m) => ({
+    default: m.AdminRuntimeConfigSection,
+  }))
+)
+const AdminChatInboxSection = lazyWithRetry(() =>
+  import('@/components/admin/AdminChatInboxSection').then((m) => ({
+    default: m.AdminChatInboxSection,
+  }))
+)
+const AdminLuckyWheelSection = lazyWithRetry(() =>
+  import('@/components/admin/AdminLuckyWheelSection').then((m) => ({
+    default: m.AdminLuckyWheelSection,
+  }))
+)
 
 const ADMIN_TABS = [
-  { to: '/admin', label: '概览', end: true },
-  { to: '/admin/users', label: '用户', end: false },
-  { to: '/admin/traces', label: '请求与错误', end: false },
-  { to: '/admin/feedback', label: '反馈', end: false },
-  { to: '/admin/eval-inbox', label: '评测收件箱', end: false },
+  { key: 'overview', to: '/admin', label: '概览', end: true },
+  { key: 'users', to: '/admin/users', label: '用户', end: false },
+  { key: 'traces', to: '/admin/traces', label: '请求与错误', end: false },
+  { key: 'feedback', to: '/admin/feedback', label: '反馈', end: false },
+  { key: 'eval-inbox', to: '/admin/eval-inbox', label: '评测收件箱', end: false },
+  { key: 'configs', to: '/admin/configs', label: '运行配置', end: false },
+  { key: 'comm', to: '/admin/comm', label: '站内通信', end: false },
+  { key: 'wheel', to: '/admin/wheel', label: '幸运转盘', end: false },
 ]
+
+const SECTION_FALLBACK = (
+  <div className="flex items-center justify-center min-h-[200px] w-full text-sm text-[var(--text-muted)]">
+    正在加载模块…
+  </div>
+)
 
 /**
  * 开发者后台壳：温暖纸感下划线 tab 导航 + 子路由。
@@ -23,7 +51,11 @@ const ADMIN_TABS = [
  */
 export function AdminPage() {
   const location = useLocation()
-  const { isAuthenticated, user, isLoading, loadProfile } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const user = useAuthStore((s) => s.user)
+  const isLoading = useAuthStore((s) => s.isLoading)
+  const loadProfile = useAuthStore((s) => s.loadProfile)
+  const adminChatUnreadCount = useCommunicationStore((s) => s.adminChatUnreadCount)
   const { notify } = useNotify()
   const [accessDenied, setAccessDenied] = useState(false)
   const notifiedRef = useRef(false)
@@ -91,14 +123,22 @@ export function AdminPage() {
             end={tab.end}
             className={({ isActive }) =>
               [
-                'px-3.5 py-2.5 text-sm whitespace-nowrap border-b-2 -mb-px transition-colors duration-150',
+                'inline-flex items-center gap-1.5 px-3.5 py-2.5 text-sm whitespace-nowrap border-b-2 -mb-px transition-colors duration-150',
                 isActive
                   ? 'border-[var(--accent-primary)] text-[var(--accent-primary)] font-medium'
                   : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]',
               ].join(' ')
             }
           >
-            {tab.label}
+            <span>{tab.label}</span>
+            {tab.key === 'comm' && adminChatUnreadCount > 0 && (
+              <span
+                aria-label={`${adminChatUnreadCount} 条未读站内消息`}
+                className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-[var(--accent-primary)] text-[var(--text-inverse)] text-[11px] font-medium leading-none tabular-nums"
+              >
+                {adminChatUnreadCount > 99 ? '99+' : adminChatUnreadCount}
+              </span>
+            )}
           </NavLink>
         ))}
       </nav>
@@ -110,6 +150,30 @@ export function AdminPage() {
           <Route path="traces" element={<AdminTracesSection />} />
           <Route path="feedback" element={<AdminFeedbackSection />} />
           <Route path="eval-inbox" element={<AdminEvalInboxTab />} />
+          <Route
+            path="configs"
+            element={
+              <Suspense fallback={SECTION_FALLBACK}>
+                <AdminRuntimeConfigSection />
+              </Suspense>
+            }
+          />
+          <Route
+            path="comm"
+            element={
+              <Suspense fallback={SECTION_FALLBACK}>
+                <AdminChatInboxSection />
+              </Suspense>
+            }
+          />
+          <Route
+            path="wheel"
+            element={
+              <Suspense fallback={SECTION_FALLBACK}>
+                <AdminLuckyWheelSection />
+              </Suspense>
+            }
+          />
           <Route path="*" element={<Navigate to="/admin" replace />} />
         </Routes>
       </div>

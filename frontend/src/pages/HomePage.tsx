@@ -6,17 +6,21 @@ import {
   FiArrowUpRight,
   FiCode,
   FiDatabase,
+  FiGift,
   FiGitBranch,
   FiLayers,
   FiSearch,
   FiSliders,
 } from 'react-icons/fi'
 import { useAuthStore } from '@/stores/authStore'
+import { useFeatureConfigStore } from '@/stores/featureConfigStore'
 import { settingsApi } from '@/api/settings'
 import { demosApi } from '@/api/demos'
 import { kbApi } from '@/api/kb'
+import { luckyWheelApi } from '@/api/luckyWheel'
 import { Badge } from '@/components/ui/Badge'
 import { Card } from '@/components/ui/Card'
+import { onAiConfigsChanged } from '@/utils/aiConfigEvents'
 import type { Demo, KnowledgeBase } from '@/types/api'
 
 type ComposerMode = 'demo' | 'search'
@@ -87,11 +91,14 @@ function getTimeGreeting(): string {
 
 export function HomePage() {
   const navigate = useNavigate()
-  const { user, isAuthenticated } = useAuthStore()
+  const user = useAuthStore((s) => s.user)
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const luckyWheelEnabled = useFeatureConfigStore((s) => s.luckyWheelEnabled)
 
   const [mode, setMode] = useState<ComposerMode>('demo')
   const [input, setInput] = useState('')
   const [missingAiConfig, setMissingAiConfig] = useState(false)
+  const [showWheelBanner, setShowWheelBanner] = useState(false)
   const [recentDemos, setRecentDemos] = useState<Demo[]>([])
   const [recentKbs, setRecentKbs] = useState<KnowledgeBase[]>([])
 
@@ -129,6 +136,53 @@ export function HomePage() {
       cancelled = true
     }
   }, [isAuthenticated])
+
+  // 监听跨组件 AI 配置变更（如信封领取托管额度/导入 Key），实时更新缺失提示条
+  useEffect(() => {
+    if (!isAuthenticated) return
+    let active = true
+    const unsub = onAiConfigsChanged(() => {
+      settingsApi
+        .getAllConfigs()
+        .then((configs) => {
+          if (active) setMissingAiConfig(configs.length === 0)
+        })
+        .catch(() => {})
+    })
+    return () => {
+      active = false
+      unsub()
+    }
+  }, [isAuthenticated])
+
+  // 登录后若新人转盘开启，单次探测参与资格以决定是否展示邀请横幅
+  useEffect(() => {
+    if (!isAuthenticated || !luckyWheelEnabled) {
+      const timer = window.setTimeout(() => setShowWheelBanner(false), 0)
+      return () => window.clearTimeout(timer)
+    }
+    let cancelled = false
+    luckyWheelApi
+      .getStatus()
+      .then((status) => {
+        if (!cancelled) {
+          setShowWheelBanner(Boolean(status.enabled && status.eligible && !status.hasSpun))
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setShowWheelBanner(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isAuthenticated, luckyWheelEnabled])
+
+  // 完成抽奖后即时收起横幅，无需刷新页面
+  useEffect(() => {
+    const handleSpun = () => setShowWheelBanner(false)
+    window.addEventListener('devknowledge:lucky-wheel-spun', handleSpun)
+    return () => window.removeEventListener('devknowledge:lucky-wheel-spun', handleSpun)
+  }, [])
 
   const submitQuery = () => {
     const trimmed = input.trim()
@@ -178,6 +232,28 @@ export function HomePage() {
             <span>前往配置</span>
             <FiArrowRight className="w-3.5 h-3.5" />
           </Link>
+        </div>
+      )}
+
+      {/* 新人幸运大转盘温和邀请条 */}
+      {isAuthenticated && luckyWheelEnabled && showWheelBanner && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[var(--accent-primary-soft)] border border-[var(--accent-primary-border)] text-sm">
+          <div className="flex items-center gap-2.5 text-[var(--text-primary)] min-w-0">
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[var(--surface-card)] border border-[var(--accent-primary-border)] text-[var(--accent-primary)] shrink-0">
+              <FiGift className="w-3.5 h-3.5" />
+            </span>
+            <span className="leading-snug">
+              新人转盘活动：抽最高 1 亿 Token API Key，中奖后通过右上角信封发放
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('devknowledge:open-lucky-wheel'))}
+            className="inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-medium bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-[var(--text-inverse)] transition-colors duration-150 shrink-0 cursor-pointer"
+          >
+            <span>去抽奖</span>
+            <FiArrowRight className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
