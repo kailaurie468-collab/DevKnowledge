@@ -1,5 +1,6 @@
 package com.devknowledge.security;
 
+import com.devknowledge.service.config.RuntimeConfigReader;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -29,8 +30,11 @@ public class OutboundUrlValidator {
         InetAddress[] resolve(String host) throws UnknownHostException;
     }
 
-    private final Set<String> allowedHosts;
-    private final boolean allowFakeIp;
+    private final String baseAllowedHostsConfig;
+    private final boolean baseAllowFakeIp;
+    private volatile Set<String> allowedHosts;
+    private volatile boolean allowFakeIp;
+    private volatile RuntimeConfigReader configReader;
     private final HostResolver hostResolver;
 
     @Autowired
@@ -49,9 +53,41 @@ public class OutboundUrlValidator {
     }
 
     OutboundUrlValidator(String allowedHostsConfig, boolean allowFakeIp, HostResolver hostResolver) {
-        this.allowedHosts = parseAllowedHosts(allowedHostsConfig);
+        this.baseAllowedHostsConfig = allowedHostsConfig != null ? allowedHostsConfig : "";
+        this.baseAllowFakeIp = allowFakeIp;
+        this.allowedHosts = parseAllowedHosts(this.baseAllowedHostsConfig);
         this.allowFakeIp = allowFakeIp;
         this.hostResolver = Objects.requireNonNull(hostResolver, "hostResolver 不能为空");
+    }
+
+    @Autowired(required = false)
+    public void setRuntimeConfigReader(RuntimeConfigReader configReader) {
+        this.configReader = configReader;
+        if (configReader != null) {
+            refreshFromConfig();
+            configReader.registerListener("security.", this::refreshFromConfig);
+        }
+    }
+
+    /**
+     * 从动态运行配置中心刷新出站白名单主机与 Fake-IP 放行开关。
+     */
+    public void refreshFromConfig() {
+        RuntimeConfigReader reader = this.configReader;
+        if (reader == null) {
+            return;
+        }
+        this.allowFakeIp = reader.getBoolean("security.outbound_allow_fake_ip", this.baseAllowFakeIp);
+        String hosts = reader.getString("security.outbound_allowed_hosts", this.baseAllowedHostsConfig);
+        this.allowedHosts = parseAllowedHosts(hosts);
+    }
+
+    public boolean isAllowFakeIp() {
+        return this.allowFakeIp;
+    }
+
+    public Set<String> getAllowedHosts() {
+        return this.allowedHosts;
     }
 
     /**

@@ -1,6 +1,7 @@
 package com.devknowledge.service;
 
 import com.devknowledge.dto.KbChunkSearchResult;
+import com.devknowledge.service.config.RuntimeConfigReader;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -23,8 +24,11 @@ public class RrfRanker {
     public static final int DEFAULT_K = 60;
     public static final double DEFAULT_WEIGHT = 1.0;
 
-    private final double defaultBm25Weight;
-    private final double defaultVectorWeight;
+    private final double baseBm25Weight;
+    private final double baseVectorWeight;
+    private volatile double defaultBm25Weight;
+    private volatile double defaultVectorWeight;
+    private volatile RuntimeConfigReader configReader;
 
     public RrfRanker() {
         this(DEFAULT_WEIGHT, DEFAULT_WEIGHT);
@@ -33,12 +37,37 @@ public class RrfRanker {
     @Autowired
     public RrfRanker(@Value("${app.rag.rrf.bm25-weight:1.0}") double defaultBm25Weight,
                      @Value("${app.rag.rrf.vector-weight:1.0}") double defaultVectorWeight) {
-        this.defaultBm25Weight = (Double.isFinite(defaultBm25Weight) && defaultBm25Weight >= 0.0)
+        this.baseBm25Weight = (Double.isFinite(defaultBm25Weight) && defaultBm25Weight >= 0.0)
                 ? defaultBm25Weight
                 : DEFAULT_WEIGHT;
-        this.defaultVectorWeight = (Double.isFinite(defaultVectorWeight) && defaultVectorWeight >= 0.0)
+        this.baseVectorWeight = (Double.isFinite(defaultVectorWeight) && defaultVectorWeight >= 0.0)
                 ? defaultVectorWeight
                 : DEFAULT_WEIGHT;
+        this.defaultBm25Weight = this.baseBm25Weight;
+        this.defaultVectorWeight = this.baseVectorWeight;
+    }
+
+    @Autowired(required = false)
+    public void setRuntimeConfigReader(RuntimeConfigReader configReader) {
+        this.configReader = configReader;
+        if (configReader != null) {
+            refreshFromConfig();
+            configReader.registerListener("rag.", this::refreshFromConfig);
+        }
+    }
+
+    /**
+     * 从动态运行配置中心刷新 RRF 默认 BM25 / 向量通道权重。
+     */
+    public void refreshFromConfig() {
+        RuntimeConfigReader reader = this.configReader;
+        if (reader == null) {
+            return;
+        }
+        double bm25 = reader.getDouble("rag.bm25_weight", this.baseBm25Weight);
+        double vec = reader.getDouble("rag.vector_weight", this.baseVectorWeight);
+        this.defaultBm25Weight = (Double.isFinite(bm25) && bm25 >= 0.0) ? bm25 : this.baseBm25Weight;
+        this.defaultVectorWeight = (Double.isFinite(vec) && vec >= 0.0) ? vec : this.baseVectorWeight;
     }
 
     public double getDefaultBm25Weight() {

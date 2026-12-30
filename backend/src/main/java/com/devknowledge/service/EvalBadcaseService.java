@@ -8,6 +8,7 @@ import com.devknowledge.mapper.DemoMapper;
 import com.devknowledge.mapper.EvalBadcaseInboxMapper;
 import com.devknowledge.model.Demo;
 import com.devknowledge.model.EvalBadcaseInbox;
+import com.devknowledge.service.config.RuntimeConfigReader;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.AllArgsConstructor;
@@ -94,7 +95,9 @@ public class EvalBadcaseService {
 
     private final EvalBadcaseInboxMapper inboxMapper;
     private final DemoMapper demoMapper;
-    private final boolean weakSignalCaptureEnabled;
+    private final boolean baseWeakSignalCaptureEnabled;
+    private volatile boolean weakSignalCaptureEnabled;
+    private volatile RuntimeConfigReader configReader;
 
     @Autowired
     public EvalBadcaseService(
@@ -103,7 +106,33 @@ public class EvalBadcaseService {
             @Value("${app.eval.weak-signal-capture-enabled:true}") boolean weakSignalCaptureEnabled) {
         this.inboxMapper = inboxMapper;
         this.demoMapper = demoMapper;
+        this.baseWeakSignalCaptureEnabled = weakSignalCaptureEnabled;
         this.weakSignalCaptureEnabled = weakSignalCaptureEnabled;
+    }
+
+    @Autowired(required = false)
+    public void setRuntimeConfigReader(RuntimeConfigReader configReader) {
+        this.configReader = configReader;
+        if (configReader != null) {
+            refreshFromConfig();
+            configReader.registerListener("eval.", this::refreshFromConfig);
+        }
+    }
+
+    /**
+     * 从动态运行配置中心刷新线上弱信号采集开关。
+     */
+    public void refreshFromConfig() {
+        RuntimeConfigReader reader = this.configReader;
+        if (reader == null) {
+            return;
+        }
+        this.weakSignalCaptureEnabled = reader.getBoolean(
+                "eval.weak_signal_capture_enabled", this.baseWeakSignalCaptureEnabled);
+    }
+
+    public boolean isWeakSignalCaptureEnabled() {
+        return this.weakSignalCaptureEnabled;
     }
 
     /**

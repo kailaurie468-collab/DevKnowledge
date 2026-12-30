@@ -60,7 +60,7 @@ public class RedisStreamQueue {
      */
     private static final DefaultRedisScript<String> XAUTOCLAIM_LUA_SCRIPT = createAutoClaimScript();
 
-    private final ReactiveStringRedisTemplate redisTemplate;
+    private volatile ReactiveStringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
     private final LocalBoundedStreamQueue localFallback;
     private final Disposable.Composite activeSubscriptions = Disposables.composite();
@@ -128,7 +128,14 @@ public class RedisStreamQueue {
     // ==================== 公开队列 API ====================
 
     public boolean isRedisEnabled() {
-        return redisTemplate != null;
+        return this.redisTemplate != null;
+    }
+
+    /**
+     * 运行期热切换 Redis Streams 客户端（传 {@code null} 时自动退化为本地有界内存队列）。
+     */
+    public void updateRedisTemplate(ReactiveStringRedisTemplate redisTemplate) {
+        this.redisTemplate = redisTemplate;
     }
 
     public LocalBoundedStreamQueue getLocalFallback() {
@@ -146,11 +153,12 @@ public class RedisStreamQueue {
         if (stream == null || stream.isBlank()) {
             return Mono.error(new IllegalArgumentException("stream name must not be blank"));
         }
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return localFallback.publish(stream, payload);
         }
         Map<String, String> safePayload = payload == null ? Map.of() : payload;
-        return redisTemplate.opsForStream()
+        return tpl.opsForStream()
                 .add(StreamRecords.string(safePayload).withStreamKey(stream))
                 .map(RecordId::getValue);
     }
@@ -159,11 +167,12 @@ public class RedisStreamQueue {
      * 幂等创建消费组（{@code XGROUP CREATE <stream> <group> 0-0 MKSTREAM}），组已存在（BUSYGROUP）时静默忽略。
      */
     public Mono<Void> ensureConsumerGroup(String stream, String group) {
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return Mono.empty();
         }
         ByteBuffer keyBuf = ByteBuffer.wrap(stream.getBytes(StandardCharsets.UTF_8));
-        return redisTemplate.execute(connection ->
+        return tpl.execute(connection ->
                         connection.streamCommands().xGroupCreate(keyBuf, group, ReadOffset.from("0-0"), true))
                 .then()
                 .onErrorResume(ex -> {
@@ -197,7 +206,7 @@ public class RedisStreamQueue {
         Objects.requireNonNull(handler, "handler must not be null");
         ConsumerOptions opts = options != null ? options : ConsumerOptions.defaults();
 
-        if (redisTemplate == null) {
+        if (this.redisTemplate == null) {
             Disposable localSub = localFallback.registerConsumer(stream, group, consumerName, opts, handler);
             activeSubscriptions.add(localSub);
             return localSub;
@@ -241,10 +250,11 @@ public class RedisStreamQueue {
         if (stream == null || group == null || messageId == null) {
             return Mono.just(0L);
         }
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return localFallback.ack(stream, group, messageId);
         }
-        return redisTemplate.opsForStream()
+        return tpl.opsForStream()
                 .acknowledge(stream, group, messageId)
                 .defaultIfEmpty(0L);
     }
@@ -261,7 +271,8 @@ public class RedisStreamQueue {
             ConsumerOptions options,
             StreamMessageHandler handler) {
         ConsumerOptions opts = options != null ? options : ConsumerOptions.defaults();
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return localFallback.reclaimIdlePending(stream, group, consumerName, opts, handler);
         }
 
@@ -273,7 +284,7 @@ public class RedisStreamQueue {
                 String.valueOf(opts.batchSize())
         );
 
-        return redisTemplate.execute(XAUTOCLAIM_LUA_SCRIPT, List.of(stream), args)
+        return tpl.execute(XAUTOCLAIM_LUA_SCRIPT, List.of(stream), args)
                 .next()
                 .flatMap(rawJson -> {
                     List<StreamMessage> claimed = parseAutoClaimJson(stream, rawJson);
@@ -300,11 +311,12 @@ public class RedisStreamQueue {
         if (stream == null || stream.isBlank() || limit <= 0) {
             return Mono.just(List.of());
         }
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return localFallback.readDlq(stream, limit);
         }
         String dlq = dlqStreamName(stream);
-        return redisTemplate.opsForStream()
+        return tpl.opsForStream()
                 .reverseRange(dlq, Range.unbounded(), Limit.limit().count(limit))
                 .map(record -> toStreamMessage(dlq, record, parseIntOrDefault(record.getValue().get("_dlq_attempts"), 1)))
                 .collectList();
@@ -317,10 +329,11 @@ public class RedisStreamQueue {
         if (stream == null || stream.isBlank()) {
             return Mono.just(0L);
         }
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return localFallback.getDlqSize(stream);
         }
-        return redisTemplate.opsForStream()
+        return tpl.opsForStream()
                 .size(dlqStreamName(stream))
                 .defaultIfEmpty(0L);
     }
@@ -339,8 +352,12 @@ public class RedisStreamQueue {
             String consumerName,
             ConsumerOptions opts,
             StreamMessageHandler handler) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
+            return Mono.empty();
+        }
         StreamReadOptions readOptions = StreamReadOptions.empty().count(opts.batchSize());
-        return redisTemplate.opsForStream()
+        return tpl.opsForStream()
                 .read(Consumer.from(group, consumerName), readOptions, StreamOffset.create(stream, ReadOffset.lastConsumed()))
                 .concatMap(record -> {
                     StreamMessage msg = toStreamMessage(stream, record, 1);
@@ -378,7 +395,11 @@ public class RedisStreamQueue {
             String consumerName,
             ConsumerOptions opts,
             StreamMessageHandler handler) {
-        return redisTemplate.opsForStream()
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
+            return Mono.just(0);
+        }
+        return tpl.opsForStream()
                 .pending(stream, group, Range.unbounded(), opts.batchSize())
                 .flatMap(pendingMessages -> {
                     List<RecordId> idleIds = new ArrayList<>();
@@ -390,7 +411,7 @@ public class RedisStreamQueue {
                     if (idleIds.isEmpty()) {
                         return Mono.just(0);
                     }
-                    return redisTemplate.opsForStream()
+                    return tpl.opsForStream()
                             .claim(stream, group, consumerName, opts.autoClaimIdleTime(), idleIds.toArray(RecordId[]::new))
                             .map(record -> toStreamMessage(stream, record, 2))
                             .collectList()
@@ -400,7 +421,11 @@ public class RedisStreamQueue {
     }
 
     private Mono<Integer> lookupDeliveryCount(String stream, String group, String messageId) {
-        return redisTemplate.opsForStream()
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
+            return Mono.just(1);
+        }
+        return tpl.opsForStream()
                 .pending(stream, group, Range.closed(messageId, messageId), 1L)
                 .map(pending -> {
                     for (PendingMessage pm : pending) {
@@ -466,7 +491,11 @@ public class RedisStreamQueue {
         dlqPayload.put("_dlq_at", Instant.now().toString());
 
         String dlqStream = dlqStreamName(stream);
-        return redisTemplate.opsForStream()
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
+            return Mono.empty();
+        }
+        return tpl.opsForStream()
                 .add(StreamRecords.string(dlqPayload).withStreamKey(dlqStream))
                 .then(ack(stream, group, msg.id()))
                 .then();

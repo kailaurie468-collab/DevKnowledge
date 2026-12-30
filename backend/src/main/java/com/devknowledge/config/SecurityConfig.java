@@ -5,6 +5,7 @@ import com.devknowledge.security.JwtTokenProvider;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.config.annotation.web.reactive.EnableWebFluxSecurity;
 import org.springframework.security.config.web.server.SecurityWebFiltersOrder;
@@ -31,11 +32,13 @@ public class SecurityConfig {
                         .authenticationEntryPoint(new HttpStatusServerEntryPoint(HttpStatus.UNAUTHORIZED))
                 )
                 .authorizeExchange(exchanges -> exchanges
+                        .pathMatchers(HttpMethod.GET, "/api/config/features").permitAll()
                         .pathMatchers("/api/auth/login", "/api/auth/register", "/api/auth/refresh",
                                 "/api/providers", "/api/frameworks", "/api/frameworks/*/links",
                                 "/api/links/search", "/api/links/web-search",
                                 "/api/demos/generate", "/api/telemetry/errors",
-                                "/api/feedback", "/api/public/landing/fun-clicks").permitAll()
+                                "/api/feedback", "/api/public/landing/fun-clicks",
+                                "/api/ws/connect").permitAll()
                         .pathMatchers("/api/**").authenticated()
                         .anyExchange().permitAll()
                 )

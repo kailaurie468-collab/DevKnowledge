@@ -1,5 +1,6 @@
 package com.devknowledge.security;
 
+import com.devknowledge.service.config.RuntimeConfigReader;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -18,16 +19,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 轻量内存 IP 滑动窗口限流器，用于保护公开接口（联网搜索、未登录错误上报、用户反馈等）。
- * 默认不信任可伪造的 X-Forwarded-For 请求头，仅在显式配置 app.security.trust-forwarded-headers=true 时读取代理头。
+ * 默认不信任可伪造的代理转发头，仅在静态配置或运行期动态配置 security.trust_forwarded_headers=true 时读取代理头。
  */
 @Component
 public class IpRateLimiter {
 
     private static final int CLEANUP_INTERVAL_OPS = 512;
     private static final int MAX_TRACKED_BUCKETS = 10_000;
+    private static final int MAX_CLIENT_IP_LENGTH = 64;
+    private static final String CONFIG_TRUST_FORWARDED_HEADERS = "security.trust_forwarded_headers";
 
     private final Clock clock;
     private final boolean trustForwardedHeaders;
+    private volatile RuntimeConfigReader runtimeConfigReader;
     private final ConcurrentHashMap<String, WindowBucket> buckets = new ConcurrentHashMap<>();
     private final AtomicInteger opCounter = new AtomicInteger(0);
 
@@ -40,6 +44,14 @@ public class IpRateLimiter {
     public IpRateLimiter(Clock clock, boolean trustForwardedHeaders) {
         this.clock = Objects.requireNonNull(clock, "clock 不能为空");
         this.trustForwardedHeaders = trustForwardedHeaders;
+    }
+
+    /**
+     * 可选注入动态运行配置读取器，用于热切换 security.trust_forwarded_headers。
+     */
+    @Autowired(required = false)
+    public void setRuntimeConfigReader(RuntimeConfigReader runtimeConfigReader) {
+        this.runtimeConfigReader = runtimeConfigReader;
     }
 
     /**
@@ -99,33 +111,134 @@ public class IpRateLimiter {
     }
 
     /**
-     * 提取客户端 IP。默认取底层连接的 RemoteAddress，防止客户端伪造 X-Forwarded-For 绕过限流。
+     * 提取客户端 IP。
+     * 默认取底层连接的 RemoteAddress，防止客户端伪造代理头绕过限流；
+     * 当静态配置或运行期配置 security.trust_forwarded_headers=true 时，按优先级读取：
+     * CF-Connecting-IP → True-Client-IP → X-Forwarded-For（首跳）→ X-Real-IP → RemoteAddress，
+     * 并清洗为安全 IP 字符且截断至 64 字符以内。
      */
     public String extractClientIp(ServerHttpRequest request) {
         if (request == null) {
             return "unknown";
         }
-        if (trustForwardedHeaders) {
+        if (shouldTrustForwardedHeaders()) {
+            String cfIp = sanitizeHeaderIp(request.getHeaders().getFirst("CF-Connecting-IP"));
+            if (cfIp != null) {
+                return cfIp;
+            }
+            String trueClientIp = sanitizeHeaderIp(request.getHeaders().getFirst("True-Client-IP"));
+            if (trueClientIp != null) {
+                return trueClientIp;
+            }
             String forwardedFor = request.getHeaders().getFirst("X-Forwarded-For");
             if (forwardedFor != null && !forwardedFor.isBlank()) {
-                String firstIp = forwardedFor.split(",")[0].trim();
-                if (!firstIp.isEmpty()) {
-                    return firstIp;
+                for (String hop : forwardedFor.split(",")) {
+                    String candidate = sanitizeHeaderIp(hop);
+                    if (candidate != null) {
+                        return candidate;
+                    }
                 }
             }
-            String realIp = request.getHeaders().getFirst("X-Real-IP");
-            if (realIp != null && !realIp.isBlank()) {
-                return realIp.trim();
+            String realIp = sanitizeHeaderIp(request.getHeaders().getFirst("X-Real-IP"));
+            if (realIp != null) {
+                return realIp;
             }
         }
         InetSocketAddress remoteAddress = request.getRemoteAddress();
         if (remoteAddress == null) {
             return "unknown";
         }
-        if (remoteAddress.getAddress() != null) {
-            return remoteAddress.getAddress().getHostAddress();
+        String rawRemote = remoteAddress.getAddress() != null
+                ? remoteAddress.getAddress().getHostAddress()
+                : remoteAddress.getHostString();
+        String sanitizedRemote = sanitizeRemoteIp(rawRemote);
+        return sanitizedRemote != null ? sanitizedRemote : "unknown";
+    }
+
+    private boolean shouldTrustForwardedHeaders() {
+        RuntimeConfigReader reader = this.runtimeConfigReader;
+        if (reader != null) {
+            return reader.getBoolean(CONFIG_TRUST_FORWARDED_HEADERS, trustForwardedHeaders);
         }
-        return remoteAddress.getHostString() != null ? remoteAddress.getHostString() : "unknown";
+        return trustForwardedHeaders;
+    }
+
+    /**
+     * 清洗代理头中的客户端 IP：剥离引号、IPv6 方括号/端口与 IPv4 端口，仅允许合法 IP 字符 [0-9a-fA-F:.] 并截断至 64 字符。
+     * 包含非法字符或不含 ./: 分隔符的脏值返回 null，以便降级至下一优先级头或 RemoteAddress。
+     */
+    private String sanitizeHeaderIp(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String candidate = raw.trim();
+        if (candidate.length() >= 2 && candidate.startsWith("\"") && candidate.endsWith("\"")) {
+            candidate = candidate.substring(1, candidate.length() - 1).trim();
+        }
+        if (candidate.startsWith("[")) {
+            int closeIdx = candidate.indexOf(']');
+            if (closeIdx <= 1) {
+                return null;
+            }
+            candidate = candidate.substring(1, closeIdx).trim();
+        } else if (candidate.indexOf('.') >= 0) {
+            int firstColon = candidate.indexOf(':');
+            if (firstColon > 0 && firstColon == candidate.lastIndexOf(':')) {
+                candidate = candidate.substring(0, firstColon).trim();
+            }
+        }
+        int zoneIdx = candidate.indexOf('%');
+        if (zoneIdx > 0) {
+            candidate = candidate.substring(0, zoneIdx);
+        }
+        if (candidate.isEmpty()) {
+            return null;
+        }
+        boolean hasSeparator = false;
+        for (int i = 0; i < candidate.length(); i++) {
+            char c = candidate.charAt(i);
+            boolean valid = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F')
+                    || c == '.'
+                    || c == ':';
+            if (!valid) {
+                return null;
+            }
+            if (c == '.' || c == ':') {
+                hasSeparator = true;
+            }
+        }
+        if (!hasSeparator) {
+            return null;
+        }
+        return candidate.length() > MAX_CLIENT_IP_LENGTH
+                ? candidate.substring(0, MAX_CLIENT_IP_LENGTH)
+                : candidate;
+    }
+
+    private String sanitizeRemoteIp(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String candidate = raw.trim();
+        int zoneIdx = candidate.indexOf('%');
+        if (zoneIdx > 0) {
+            candidate = candidate.substring(0, zoneIdx);
+        }
+        StringBuilder sb = new StringBuilder(Math.min(candidate.length(), MAX_CLIENT_IP_LENGTH));
+        for (int i = 0; i < candidate.length() && sb.length() < MAX_CLIENT_IP_LENGTH; i++) {
+            char c = candidate.charAt(i);
+            if ((c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || c == '.'
+                    || c == ':'
+                    || c == '-') {
+                sb.append(c);
+            }
+        }
+        return sb.isEmpty() ? null : sb.toString();
     }
 
     int trackedBucketCount() {

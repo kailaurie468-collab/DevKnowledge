@@ -42,6 +42,7 @@ public class ReactiveCacheClient {
 
     private static final long DEFAULT_MAX_ENTRIES = 10_000L;
     private static final Duration DEFAULT_TTL = Duration.ofMinutes(10);
+    private static final Duration DEFAULT_L2_BACKFILL_TTL = Duration.ofSeconds(30);
     private static final Duration DEFAULT_NULL_TTL = Duration.ofSeconds(30);
     private static final String REDIS_KEY_PREFIX = "dk:cache:";
     private static final String REDIS_LOCK_PREFIX = "dk:lock:";
@@ -52,7 +53,7 @@ public class ReactiveCacheClient {
      */
     private static final DefaultRedisScript<Long> UNLOCK_LUA_SCRIPT = createUnlockScript();
 
-    private final ReactiveStringRedisTemplate redisTemplate;
+    private volatile ReactiveStringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
     private final Duration defaultNullTtl;
     private final AsyncCache<String, CacheEnvelope> l1Cache;
@@ -89,7 +90,19 @@ public class ReactiveCacheClient {
     }
 
     public boolean isRedisEnabled() {
-        return redisTemplate != null;
+        return this.redisTemplate != null;
+    }
+
+    /**
+     * 运行期热切换 L2 Redis 客户端（传 {@code null} 即刻回退至纯本地 Caffeine 与本地锁）。
+     * 客户端实例发生变更时立即清空 L1 本地缓存，防止残留旧实例/切换窗口脏数据。
+     */
+    public void updateRedisTemplate(ReactiveStringRedisTemplate redisTemplate) {
+        ReactiveStringRedisTemplate previous = this.redisTemplate;
+        this.redisTemplate = redisTemplate;
+        if (previous != redisTemplate) {
+            l1Cache.synchronous().invalidateAll();
+        }
     }
 
     // ==================== 缓存读写 API ====================
@@ -149,10 +162,11 @@ public class ReactiveCacheClient {
             return Mono.empty();
         }
         l1Cache.synchronous().invalidate(key);
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return Mono.empty();
         }
-        return redisTemplate.delete(redisCacheKey(key))
+        return tpl.delete(redisCacheKey(key))
                 .onErrorResume(ex -> {
                     log.warn("L2 Redis 缓存删除失败(已降级忽略): key={}, err={}",
                             key, SensitiveDataSanitizer.sanitize(ex.getMessage()));
@@ -174,14 +188,15 @@ public class ReactiveCacheClient {
         if (!matchingL1Keys.isEmpty()) {
             l1Cache.synchronous().invalidateAll(matchingL1Keys);
         }
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return Mono.empty();
         }
         String pattern = redisCacheKey(prefix) + "*";
         ScanOptions scanOptions = ScanOptions.scanOptions().match(pattern).count(200).build();
-        return redisTemplate.scan(scanOptions)
+        return tpl.scan(scanOptions)
                 .buffer(100)
-                .concatMap(batch -> redisTemplate.delete(batch.toArray(String[]::new)))
+                .concatMap(batch -> tpl.delete(batch.toArray(String[]::new)))
                 .onErrorResume(ex -> {
                     log.warn("L2 Redis 按前缀清理缓存失败(已降级忽略): prefix={}, err={}",
                             prefix, SensitiveDataSanitizer.sanitize(ex.getMessage()));
@@ -202,11 +217,12 @@ public class ReactiveCacheClient {
             return Mono.just(false);
         }
         Duration effectiveTtl = normalizeTtl(ttl, Duration.ofSeconds(30));
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return Mono.fromSupplier(() -> tryLocalLock(lockKey, ownerToken, effectiveTtl));
         }
         String fullKey = redisLockKey(lockKey);
-        return redisTemplate.opsForValue()
+        return tpl.opsForValue()
                 .setIfAbsent(fullKey, ownerToken, effectiveTtl)
                 .map(Boolean.TRUE::equals)
                 .onErrorResume(ex -> {
@@ -232,14 +248,17 @@ public class ReactiveCacheClient {
         if (lockKey == null || lockKey.isBlank() || ownerToken == null || ownerToken.isBlank()) {
             return Mono.just(false);
         }
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return Mono.fromSupplier(() -> unlockLocal(lockKey, ownerToken));
         }
         String fullKey = redisLockKey(lockKey);
-        return redisTemplate.execute(UNLOCK_LUA_SCRIPT, List.of(fullKey), List.of(ownerToken))
+        return tpl.execute(UNLOCK_LUA_SCRIPT, List.of(fullKey), List.of(ownerToken))
                 .next()
                 .map(deleted -> deleted != null && deleted > 0L)
                 .defaultIfEmpty(false)
+                // 热切换窗口内可能存在“本地加锁、Redis 解锁”的跨界锁：Redis 未命中时兜底清理本地锁
+                .map(releasedInRedis -> Boolean.TRUE.equals(releasedInRedis) || unlockLocal(lockKey, ownerToken))
                 .onErrorResume(ex -> {
                     log.warn("Redis unlock 失败，回退清理本地锁: key={}, err={}",
                             lockKey, SensitiveDataSanitizer.sanitize(ex.getMessage()));
@@ -258,19 +277,24 @@ public class ReactiveCacheClient {
             return Mono.fromFuture(() -> l1Future.thenApply(Function.identity()))
                     .flatMap(env -> unwrapEnvelope(env, javaType));
         }
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return Mono.empty();
         }
         return readFromL2(key, javaType)
                 .flatMap(l2Hit -> {
-                    if (l2Hit.absent()) {
-                        l1Cache.put(key, CompletableFuture.completedFuture(
-                                CacheEnvelope.absent(defaultNullTtl.toNanos())));
-                        return Mono.empty();
-                    }
-                    l1Cache.put(key, CompletableFuture.completedFuture(
-                            CacheEnvelope.present(l2Hit.value(), DEFAULT_TTL.toNanos())));
-                    return Mono.justOrEmpty(this.<T>convertValue(l2Hit.value(), javaType));
+                    Duration capTtl = l2Hit.absent() ? defaultNullTtl : DEFAULT_L2_BACKFILL_TTL;
+                    return resolveL2BackfillTtl(tpl, redisCacheKey(key), capTtl)
+                            .flatMap(backfillTtl -> {
+                                if (l2Hit.absent()) {
+                                    l1Cache.put(key, CompletableFuture.completedFuture(
+                                            CacheEnvelope.absent(backfillTtl.toNanos())));
+                                    return Mono.empty();
+                                }
+                                l1Cache.put(key, CompletableFuture.completedFuture(
+                                        CacheEnvelope.present(l2Hit.value(), backfillTtl.toNanos())));
+                                return Mono.justOrEmpty(this.<T>convertValue(l2Hit.value(), javaType));
+                            });
                 });
     }
 
@@ -311,22 +335,59 @@ public class ReactiveCacheClient {
                 .switchIfEmpty(Mono.defer(() -> writeToL2(key, null, nullTtl)
                         .thenReturn(CacheEnvelope.absent(nullTtl.toNanos()))));
 
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return fromSource;
         }
 
         return readFromL2(key, javaType)
-                .map(hit -> hit.absent()
-                        ? CacheEnvelope.absent(nullTtl.toNanos())
-                        : CacheEnvelope.present(hit.value(), ttl.toNanos()))
+                .flatMap(hit -> {
+                    Duration capTtl = hit.absent() ? nullTtl : ttl;
+                    return resolveL2BackfillTtl(tpl, redisCacheKey(key), capTtl)
+                            .map(backfillTtl -> hit.absent()
+                                    ? CacheEnvelope.absent(backfillTtl.toNanos())
+                                    : CacheEnvelope.present(hit.value(), backfillTtl.toNanos()));
+                })
                 .switchIfEmpty(fromSource);
     }
 
+    /**
+     * 读取 Redis 键剩余 TTL 以限制 L1 回填生存时间，避免回填超过 L2 剩余有效期或退化为过长默认 TTL。
+     */
+    private Mono<Duration> resolveL2BackfillTtl(
+            ReactiveStringRedisTemplate tpl,
+            String redisKey,
+            Duration capTtl) {
+        Duration fallbackCap = normalizeTtl(capTtl, DEFAULT_L2_BACKFILL_TTL);
+        if (tpl == null) {
+            return Mono.just(fallbackCap);
+        }
+        Mono<Duration> expireMono;
+        try {
+            expireMono = tpl.getExpire(redisKey);
+        } catch (RuntimeException ex) {
+            return Mono.just(fallbackCap);
+        }
+        if (expireMono == null) {
+            return Mono.just(fallbackCap);
+        }
+        return expireMono
+                .map(remaining -> {
+                    if (remaining == null || remaining.isZero() || remaining.isNegative()) {
+                        return fallbackCap;
+                    }
+                    return remaining.compareTo(fallbackCap) < 0 ? remaining : fallbackCap;
+                })
+                .defaultIfEmpty(fallbackCap)
+                .onErrorReturn(fallbackCap);
+    }
+
     private Mono<L2LookupResult> readFromL2(String key, JavaType javaType) {
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return Mono.empty();
         }
-        return redisTemplate.opsForValue().get(redisCacheKey(key))
+        return tpl.opsForValue().get(redisCacheKey(key))
                 .flatMap(rawJson -> {
                     if (rawJson == null) {
                         return Mono.empty();
@@ -353,7 +414,8 @@ public class ReactiveCacheClient {
     }
 
     private Mono<Void> writeToL2(String key, Object value, Duration ttl) {
-        if (redisTemplate == null) {
+        ReactiveStringRedisTemplate tpl = this.redisTemplate;
+        if (tpl == null) {
             return Mono.empty();
         }
         String payload;
@@ -368,7 +430,7 @@ public class ReactiveCacheClient {
                 return Mono.empty();
             }
         }
-        return redisTemplate.opsForValue().set(redisCacheKey(key), payload, ttl)
+        return tpl.opsForValue().set(redisCacheKey(key), payload, ttl)
                 .onErrorResume(ex -> {
                     log.warn("L2 Redis 写入失败(仅保留 L1): key={}, err={}",
                             key, SensitiveDataSanitizer.sanitize(ex.getMessage()));

@@ -5,6 +5,7 @@ import com.devknowledge.service.RequestTiming;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.stereotype.Component;
@@ -34,11 +35,22 @@ public class RequestObservabilityFilter implements WebFilter {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
         ServerHttpRequest request = exchange.getRequest();
+        HttpMethod httpMethod = request.getMethod();
+        String path = request.getPath().value();
+        // 跳过 CORS OPTIONS 预检、非 /api/ 路径及 /api/ws/** 长连接，避免无效 trace 写库争抢连接池
+        if (HttpMethod.OPTIONS.equals(httpMethod)
+                || path == null
+                || !path.startsWith("/api/")
+                || "/api/ws".equals(path)
+                || path.startsWith("/api/ws/")) {
+            return chain.filter(exchange);
+        }
+
         String requestId = resolveRequestId(request.getHeaders().getFirst(REQUEST_ID_HEADER));
         RequestTiming timing = new RequestTiming(
                 requestId,
-                request.getMethod() != null ? request.getMethod().name() : "UNKNOWN",
-                request.getPath().value(),
+                httpMethod != null ? httpMethod.name() : "UNKNOWN",
+                path,
                 request.getHeaders().getFirst("User-Agent"),
                 request.getHeaders().getFirst(CLIENT_VERSION_HEADER));
 
